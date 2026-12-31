@@ -33,7 +33,7 @@ GROUP_LABELS: dict[str, tuple[str, str]] = {
     "git": ("Git", "See what changed in a project, and commit it."),
     "workspace": ("Project copies", "Try changes in a copy of a project first."),
     "subagent": ("Helpers", "Hand parts of a job to a helper."),
-    "teams": ("Teams", "Set up helpers that stay and write to each other."),
+    "teams": ("Teams", "Set up helpers that stay, each with a role of its own."),
     "system": ("Skills and settings", "Use skills, and look up or change its own settings."),
 }
 # Under "More" on that page: how Cagentic works, not what it is for.
@@ -94,16 +94,27 @@ _LABELS: dict[str, tuple[str, str]] = {
     "note_search": ("Searched notes", "Ran {n} note searches"),
     "note_delete": ("Deleted a note", "Deleted {n} notes"),
     # -- tasks -------------------------------------------------------------
-    "task_create": ("Started a task", "Started {n} tasks"),
+    "task_create": ("Added a task", "Added {n} tasks"),
     "task_list": ("Listed tasks", "Listed tasks {n} times"),
     "task_get": ("Checked a task", "Checked {n} tasks"),
-    "task_status": ("Checked a task", "Checked {n} tasks"),
-    "task_output": ("Read task output", "Read output from {n} tasks"),
+    # These four are about a server or a helper in the background, not about the list of tasks.
+    "task_status": ("Checked on a background job", "Checked on background jobs {n} times"),
+    "task_output": ("Checked on a background job", "Checked on background jobs {n} times"),
     "task_update": ("Updated a task", "Updated {n} tasks"),
     "task_delete": ("Deleted a task", "Deleted {n} tasks"),
-    "task_stop": ("Stopped a task", "Stopped {n} tasks"),
-    "task_wait": ("Waited for a task", "Waited for {n} tasks"),
-    "todo_write": ("Updated the todo list", "Updated the todo list {n} times"),
+    "task_stop": ("Stopped a background job", "Stopped {n} background jobs"),
+    "task_wait": ("Waited for a background job", "Waited for background jobs {n} times"),
+    "checklist": ("Updated its checklist", "Updated its checklist {n} times"),
+    "team_create": ("Created a team", "Created {n} teams"),
+    "team_delete": ("Deleted a team", "Deleted {n} teams"),
+    "team_list": ("Looked at the teams", "Looked at the teams {n} times"),
+    "teammate_create": ("Added a teammate", "Added {n} teammates"),
+    "teammate_delete": ("Removed a teammate", "Removed {n} teammates"),
+    "teammate_list": ("Looked at the team", "Looked at the team {n} times"),
+    "send_message": ("Wrote to a teammate", "Wrote to teammates {n} times"),
+    "inbox": ("Read a teammate\u2019s mail", "Read teammates\u2019 mail {n} times"),
+    "coordinator_tick": ("Had the team work", "Had the team work {n} times"),
+    "coordinator_run": ("Had the team work", "Had the team work {n} times"),
     # -- goals, calendar, email, inbox -------------------------------------
     "goal_create": ("Added a goal", "Added {n} goals"),
     "goal_list": ("Listed goals", "Listed goals {n} times"),
@@ -128,6 +139,7 @@ _LABELS: dict[str, tuple[str, str]] = {
     # -- reminders, routines, notifications --------------------------------
     "reminder_add": ("Set a reminder", "Set {n} reminders"),
     "reminder_list": ("Checked reminders", "Checked reminders {n} times"),
+    "clock": ("Looked at the clock", "Looked at the clock {n} times"),
     "reminder_update": ("Updated a reminder", "Updated {n} reminders"),
     "reminder_done": ("Completed a reminder", "Completed {n} reminders"),
     "reminder_delete": ("Deleted a reminder", "Deleted {n} reminders"),
@@ -158,6 +170,18 @@ _LABELS: dict[str, tuple[str, str]] = {
     "git_diff": ("Reviewed the diff", "Reviewed {n} diffs"),
     "git_log": ("Read the commit log", "Read the commit log {n} times"),
     "git_commit": ("Committed", "Made {n} commits"),
+    # -- github ------------------------------------------------------------
+    "gh_whoami": ("Checked your GitHub account", "Checked your GitHub account {n} times"),
+    "gh_list_repos": ("Listed your repositories", "Listed your repositories {n} times"),
+    "gh_get_repo": ("Looked at a repository", "Looked at {n} repositories"),
+    "gh_get_file": ("Read a file on GitHub", "Read {n} files on GitHub"),
+    "gh_list_issues": ("Listed issues", "Listed issues {n} times"),
+    "gh_get_issue": ("Read an issue", "Read {n} issues"),
+    "gh_create_issue": ("Created a GitHub issue", "Created {n} GitHub issues"),
+    "gh_list_pulls": ("Listed pull requests", "Listed pull requests {n} times"),
+    "gh_get_pull": ("Read a pull request", "Read {n} pull requests"),
+    "gh_search_code": ("Searched code on GitHub", "Searched code on GitHub {n} times"),
+    "github_api": ("Did something on GitHub", "Did {n} things on GitHub"),
     "push_workspace": ("Switched workspace", "Switched workspace {n} times"),
     "pop_workspace": ("Returned to the previous workspace", "Returned workspace {n} times"),
     "enter_plan_mode": ("Started planning", "Started planning {n} times"),
@@ -285,7 +309,7 @@ _DID: dict[str, tuple[str, str]] = {
     "note_search": ("Searched your notes", "Searched your notes"),
     "note_list": ("Looked at your notes", "Looked at your notes"),
     "chat_search": ("Searched your chats", "Searched your chats"),
-    "todo_write": ("Kept a checklist", "Kept a checklist"),
+    "checklist": ("Kept a checklist", "Kept a checklist"),
     "brief": ("Kept a short note", "Kept a short note"),
     "set_workspace": ("Changed the working folder", "Changed the working folder"),
     "push_workspace": ("Changed the working folder", "Changed the working folder"),
@@ -341,6 +365,14 @@ _WITH_TARGET: dict[str, tuple[str, str]] = {
     "push_workspace": ("Went to", "go to"),
     "skill": ("Used the skill", "use the skill"),
     "mcp_call": ("Used", "use"),
+    "gh_get_repo": ("Looked at", "look at"),
+    "gh_list_issues": ("Listed the issues of", "list the issues of"),
+    "gh_list_pulls": ("Listed the pull requests of", "list the pull requests of"),
+    "gh_get_issue": ("Read issue", "read issue"),
+    "gh_get_pull": ("Read pull request", "read pull request"),
+    "gh_create_issue": ("Created the issue", "create the issue"),
+    "gh_search_code": ("Searched GitHub for", "search GitHub for"),
+    "github_api": ("On GitHub:", "do this on GitHub:"),
     "config_set": ("Changed the setting", "change the setting"),
     "show_widget": ("Showed", "show"),
     "tool_search": ("Looked for a tool for", "look for a tool for"),
@@ -399,7 +431,7 @@ _ASKS: dict[str, str] = {
     "pop_workspace": "Go back to the previous folder",
     "enter_plan_mode": "Plan first, change nothing yet",
     "exit_plan_mode": "Start on this plan",
-    "todo_write": "Update its checklist",
+    "checklist": "Update its checklist",
     "brief": "Keep a short note for itself",
     "task_create": "Add a task",
     "task_update": "Change a task",
@@ -439,7 +471,7 @@ _ASKS: dict[str, str] = {
     "browser_scroll": "Scroll in the browser",
     "browser_close": "Close a browser tab",
     "gh_create_issue": "Create a GitHub issue",
-    "github_api": "Use the GitHub API",
+    "github_api": "Do something on GitHub",
     "team_create": "Create a team",
     "team_delete": "Delete a team",
     "teammate_create": "Add a teammate",
@@ -526,6 +558,7 @@ _ASK_TITLES: dict[str, str] = {
     "note_write": "Save this note?",
     "note_delete": "Delete this note?",
     "git_commit": "Commit this to git?",
+    "github_api": "Do this on GitHub?",
     "exit_plan_mode": "Start on this plan?",
     "agent_call": "Start a helper for this?",
     "agent_call_async": "Start a helper for this in the background?",
@@ -555,8 +588,37 @@ def running_label(name: str) -> str:
     return verb + "ing" + space + rest
 
 
+# While a model still writes down what a step is to do, the step hasn't begun, and "Running a
+# command" would be wrong. Where a file or a note comes of it, the writing is the work.
+_WRITING: dict[str, str] = {
+    "write_file": "Writing a file",
+    "note_write": "Writing a note",
+    "edit_file": "Editing a file",
+    "multi_edit": "Editing a file",
+    "replace_lines": "Editing a file",
+    "notebook_edit": "Editing a notebook",
+    "run_bash": "Writing a command",
+    "bash_async": "Writing a command",
+    "powershell": "Writing a command",
+    "show_widget": "Making a card",
+    "exit_plan_mode": "Making a plan",
+}
+WRITES_TEXT = frozenset({"write_file", "note_write"})  # all of it new, so its lines can be counted
+
+
+def writing_label(name: str) -> str:
+    """What a model is doing that still writes a call of this tool."""
+    return _WRITING.get(str(name or "").strip(), "Preparing the next step")
+
+
 def always_label(name: str) -> str:
     """What "Always allow" covers, on its button: "writing any file", not "this tool"."""
     words = running_label(name)
     words = words[0].lower() + words[1:]
-    return words.replace(" a file", " any file").replace(" a connected tool", " any connected tool")
+    for one, every in (
+        (" a file", " any file"),
+        (" a connected tool", " any connected tool"),
+        (" something on GitHub", " anything on GitHub"),
+    ):
+        words = words.replace(one, every)
+    return words

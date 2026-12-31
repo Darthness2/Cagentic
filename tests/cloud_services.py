@@ -751,6 +751,7 @@ class CloudServices:
         self.asked: list[dict] = []  # the bodies, in order
         self.paths: list[str] = []
         self.refusals: list[str] = []  # what was wrong with a request, in the service's words
+        self.pages: dict[str, dict] = {}  # what a program of one's own says at other addresses
         self.verified = True  # an OpenAI organisation that may have summaries of the reasoning
         self.declines = ""  # what the safety check lets nobody say, wherever in a request it is
         self.usage = {"input": 1200, "output": 34, "read": 0, "written": 0}
@@ -816,9 +817,19 @@ class CloudServices:
         return f"{start}_{self._counter:04d}"
 
     def _list(self, handler: BaseHTTPRequestHandler) -> None:
+        if handler.path in self.pages:
+            self._json(handler, 200, self.pages[handler.path])
+            return
         claude = "anthropic-version" in handler.headers
+        shown = handler.headers.get("x-api-key" if claude else "Authorization") or ""
+        if shown.removeprefix("Bearer ") != KEY:
+            error = {"message": "Incorrect API key provided", "type": "invalid_request_error"}
+            self._json(handler, 401, {"error": error})
+            return
         names = CLAUDE if claude else GPT
         data = [{"id": n, "object": "model", "type": "model", "display_name": n} for n in names]
+        for row in data if claude else []:  # OpenAI doesn't say
+            row["max_input_tokens"] = 200_000 if "-4-5" in row["id"] else 1_000_000
         self._json(handler, 200, {"data": data, "has_more": False})
 
     def _json(self, handler: Any, status: int, data: dict, headers: dict | None = None) -> None:
@@ -1084,6 +1095,8 @@ class _ChatReply(_Reply):
             "completion_tokens": counts["output"],
             "prompt_tokens_details": {"cached_tokens": counts["read"]},
         }
+        if "cost" in counts:
+            usage["cost"] = counts["cost"]  # OpenRouter, in dollars
         if (self.request.body.get("stream_options") or {}).get("include_usage"):
             self.event({**head, "choices": [], "usage": usage})
         self.event("[DONE]")

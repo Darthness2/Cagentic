@@ -12,6 +12,7 @@ import subprocess
 import urllib.error
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -76,7 +77,7 @@ def test_an_answer_without_the_things_meant_for_the_model(run) -> None:
     body = told(*run("goal_list"))["body"]
     assert body["text"] == "Read more"  # its id stood in front
     items = [{"text": "Read it", "status": "completed"}, {"text": "Change it"}]
-    listed = run("todo_write", items=items)  # "[c] Read it"
+    listed = run("checklist", items=items)  # "[c] Read it"
     assert line(*listed) == "Kept a checklist 1 of 2 done"
     assert told(*listed)["body"]["text"] == "✓ Read it\n○ Change it"
     reminder = run("reminder_add", text="Call mum", when="tomorrow 9am")
@@ -96,6 +97,9 @@ def test_an_answer_without_the_things_meant_for_the_model(run) -> None:
     run("read_file", path="notes.md")
     wrong = run("replace_lines", path="notes.md")
     assert line(*wrong) == "Couldn’t edit notes.md The model used this tool the wrong way"
+    untitled = "ERROR: missing argument 'title': what the issue is called"
+    in_words = "Couldn’t create a GitHub issue The model used this tool the wrong way"
+    assert line("gh_create_issue", {"body": "It crashes"}, untitled) == in_words
 
 
 def test_a_command_opens_to_what_it_printed_and_nothing_else() -> None:
@@ -117,6 +121,11 @@ def test_a_command_opens_to_what_it_printed_and_nothing_else() -> None:
     step = told("run_bash", {"command": "x"}, late, "x")
     assert (step["step"], step["outcome"]) == ("Ran", "Stopped, because it took too long")
     assert step["body"]["text"] == "up"
+    # By Stop, and it was running until then: "Couldn't run … Stopped by the user" in red was wrong.
+    halted = command_result(-1, [("stdout", "tick")], ended="stopped by the user")
+    step = told("run_bash", {"command": "x"}, halted, "x")
+    assert (step["went"], step["step"], step["outcome"]) == ("unrun", "Ran", "Stopped")
+    assert step["body"] == {"command": "x", "text": "tick"}
     quiet = command_result(0, [("output", "")]) + "\n[note: 'bash' is an alias for 'run_bash']"
     assert told("run_bash", {"command": "true"}, quiet, "true")["body"] == {"command": "true"}
 
@@ -232,6 +241,105 @@ def test_a_step_that_stop_came_before_says_so_when_the_chat_is_opened_again() ->
     assert _tool_details(asked[:1], dropped, 0) == []
 
 
+# ------------------------------------------------ taking back a change to a file --
+
+
+class _Writer:
+    """Writes plan.md and corrects it, both in its first answer."""
+
+    host = "http://127.0.0.1:1"
+
+    def __init__(self) -> None:
+        self.asked: list[list[dict]] = []
+
+    def chat(self, **_k) -> dict:
+        return {"role": "assistant", "content": "A plan"}
+
+    def chat_stream_assembled(self, model=None, messages=(), **_k):
+        self.asked.append([dict(m) for m in messages])
+        steps = [
+            ("write_file", {"path": "plan.md", "content": "one\n"}),
+            ("edit_file", {"path": "plan.md", "old_string": "one", "new_string": "two"}),
+        ]
+        said: dict = {"role": "assistant", "content": "Done."}
+        if "write a plan" in messages[-1]["content"]:
+            said["tool_calls"] = [{"function": {"name": n, "arguments": a}} for n, a in steps]
+        yield "done", {"message": said}
+
+
+def _written(gateway, work: Path) -> tuple[_Writer, list[str]]:
+    """Have a reply change plan.md twice, and say by which ids that can be undone."""
+    model = _Writer()
+    gateway._open.engine.client = gateway._open.client = model
+    gateway.agent.state.update(yolo=True)
+    told_live: list[str] = []
+    gateway.run_turn(
+        "write a plan",
+        lambda kind, data: told_live.append(data["edit"]) if kind == "tool_result" else None,
+    )
+    assert (work / "plan.md").read_text() == "two\n"
+    assert [step["edit"] for step in _steps(gateway)] == told_live and all(told_live)
+    return model, told_live
+
+
+def _steps(gateway) -> list[dict]:
+    messages = gateway.current_chat()["messages"]
+    return [step for m in messages for step in m.get("tool_details", ())]
+
+
+def test_what_a_step_did_to_a_file_can_be_undone(gateway, tmp_path) -> None:
+    """Only the terminal had an /undo."""
+    plan = tmp_path / "work" / "plan.md"
+    model, (wrote, corrected) = _written(gateway, plan.parent)
+    left = gateway._open
+    gateway.new_chat()
+    gateway.load_chat(left.id)  # a look at another chat takes nothing away
+    chat = gateway._open
+    assert chat is not left and [step.get("edit") for step in _steps(gateway)] == [wrote, corrected]
+    assert "later step changed plan.md" in gateway.undo_edit(wrote, chat)["error"]
+    assert plan.read_text() == "two\n"
+    undone = gateway.undo_edit(corrected, chat)
+    assert (undone["said"], undone["gone"]) == ("plan.md is as it was before", False)
+    assert plan.read_text() == "one\n"
+    undone = gateway.undo_edit(wrote, chat)
+    assert (undone["said"], undone["gone"]) == ("plan.md was deleted again", True)
+    assert not plan.exists()
+    assert "can't be undone any more" in gateway.undo_edit(wrote, chat)["error"]
+    # The chat says so, and lists no file that isn't there. So does the model hear it.
+    gateway.new_chat()
+    gateway.load_chat(chat.id)
+    shown = _steps(gateway)
+    assert [step["outcome"] for step in shown] == ["1 line added, undone", "+1 \u22121, undone"]
+    assert not any("edit" in step or "wrote" in step["body"] for step in shown)
+    assert [bool(step["body"].get("gone")) for step in shown] == [True, False]
+    gateway.run_turn("and now?", lambda *_: None)
+    heard = [m["content"] for m in model.asked[-1] if m["role"] == "tool"]
+    assert "The file it made is deleted again" in heard[0] and "as it was before" in heard[1]
+
+
+def test_undo_leaves_a_file_alone_that_has_changed_since(gateway, tmp_path) -> None:
+    plan = tmp_path / "work" / "plan.md"
+    _model, (_wrote, corrected) = _written(gateway, plan.parent)
+    with gateway._open.lock:
+        assert "reply is being written" in gateway.undo_edit(corrected, gateway._open)["error"]
+    plan.write_text("my own words\n")
+    assert gateway.undo_edit(corrected, gateway._open) == {
+        "error": "plan.md changed after Cagentic's edit, so it was left as it is."
+    }
+    assert plan.read_text() == "my own words\n"
+
+
+def test_after_a_restart_no_undo_is_offered(gateway, tmp_path) -> None:
+    """What the files held before is only in memory. What was undone is said all the same."""
+    _model, (_wrote, corrected) = _written(gateway, tmp_path / "work")
+    assert gateway.undo_edit(corrected, gateway._open)["ok"]
+    again = Gateway(Agent(_NoModel(), "test-model", tmp_path / "work", stream=True), {})
+    shown = again.load_chat(gateway._open.id)["messages"]
+    steps = [step for m in shown for step in m.get("tool_details", ())]
+    assert [step["outcome"] for step in steps] == ["1 line added", "+1 \u22121, undone"]
+    assert not any("edit" in step for step in steps)
+
+
 # ------------------------------------------------ opening a file, and its folder --
 
 
@@ -248,6 +356,61 @@ def test_nothing_that_runs_is_opened_by_a_click() -> None:
         open_file.open_file(Path("run.bat"))
 
 
+def programs(monkeypatch, *ends: int | None) -> list:
+    """What was started. *ends* are their exit codes, 0 after that; None goes on running."""
+    started: list = []
+    codes = iter(ends)
+
+    def start(command, **_kw):
+        started.append(command)
+        code = next(codes, 0)
+
+        def wait(seconds):
+            if code is None:
+                raise subprocess.TimeoutExpired(command, seconds)
+            return code
+
+        return SimpleNamespace(wait=wait)
+
+    monkeypatch.setattr(subprocess, "Popen", start)
+    return started
+
+
+def test_a_file_without_a_program_for_it(monkeypatch) -> None:
+    """Windows' own "how do you want to open this?" on Windows, the text editor on a Mac, and an
+    error where nothing opens. "Open" did nothing at all, or said that it couldn't."""
+    monkeypatch.setattr(open_file.sys, "platform", "win32")
+    why = 1155
+
+    def startfile(path: str) -> None:
+        problem = OSError(22, "No application is associated with the specified file")
+        problem.winerror = why  # type: ignore[attr-defined]
+        raise problem
+
+    monkeypatch.setattr(open_file.os, "startfile", startfile, raising=False)
+    monkeypatch.setenv("SystemRoot", "C:/Windows")
+    started = programs(monkeypatch)
+    open_file.open_file(Path("notes.md"))
+    assert [Path(started[0][0]).name, started[0][1]] == ["OpenWith.exe", "notes.md"]
+    why = 5  # access denied, which picking a program doesn't help
+    with pytest.raises(OSError):
+        open_file.open_file(Path("notes.md"))
+    monkeypatch.setattr(open_file.sys, "platform", "darwin")
+    started = programs(monkeypatch, 1)
+    open_file.open_file(Path("notes.md"))
+    assert started == [["open", "notes.md"], ["open", "-t", "notes.md"]]
+    programs(monkeypatch, 1)
+    with pytest.raises(OSError):
+        open_file.open_file(Path("report.docx"))
+    monkeypatch.setattr(open_file.sys, "platform", "linux")
+    programs(monkeypatch, 3)
+    with pytest.raises(OSError):
+        open_file.open_file(Path("report.docx"))
+    started = programs(monkeypatch, None)
+    open_file.open_file(Path("page.html"))  # a browser that xdg-open stays with
+    assert started == [["xdg-open", "page.html"]]
+
+
 @pytest.mark.parametrize(
     "system, wanted",
     [
@@ -257,9 +420,8 @@ def test_nothing_that_runs_is_opened_by_a_click() -> None:
     ],
 )
 def test_the_folder_opens_with_the_file_selected(tmp_path, monkeypatch, system, wanted) -> None:
-    started: list = []
     monkeypatch.setattr(open_file.sys, "platform", system)
-    monkeypatch.setattr(subprocess, "Popen", lambda command, **_kw: started.append(command))
+    started = programs(monkeypatch)
     file = tmp_path / "my report.pdf"
     file.write_text("x")
     open_file.show_in_folder(file)
@@ -308,6 +470,19 @@ def test_only_files_of_the_folder_it_works_in_are_shown(gateway, tmp_path) -> No
         answer, code = gateway.show_file(path, how)
         assert (code, bool(answer.get("error"))) == (status, True), path
     assert len(gateway.opened) == 3
+
+
+def test_a_chats_files_open_after_it_went_to_another_folder(gateway, tmp_path) -> None:
+    """ "page.html isn't there any more", though it had just been written: the chat was asked to go
+    on in another folder after that."""
+    chat = gateway._open
+    for name in ("site", "letters"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / f"{name}.txt").write_text("x")
+        chat.engine.state.update(workspace=tmp_path / name)
+        gateway._note_folder(chat)
+    for path in ("letters.txt", "site.txt", "page.html"):
+        assert gateway.show_file(path, "open") == ({"ok": True}, 200), path
 
 
 def test_an_older_chats_file_opens_after_the_folder_was_changed(gateway, tmp_path) -> None:

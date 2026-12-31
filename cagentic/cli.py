@@ -32,6 +32,8 @@ from . import (
     config,
     mcp_config,
     model_choice,
+    processes,
+    providers,
     sessions,
     storage,
     terminal_models,
@@ -50,7 +52,8 @@ from . import (
 )
 from .agent import Agent
 from .ollama_client import OllamaClient, OllamaError, _is_apple_silicon, _normalize_host
-from .prompt import ALL_COMMANDS, LEAVE_WORDS, Prompt, leave_open_prompt
+from .prompt import ALL_COMMANDS, LEAVE_WORDS, Closed, Prompt, leave_open_prompt
+from .providers import CLOUD, service_name, takes_tools
 from .providers import (
     build_client as _build_client,
 )
@@ -61,6 +64,8 @@ from .providers import (
     parse_model as _parse_model_provider,
 )
 from .services.compact import SUMMARY_MARKER
+from .terminal_background import Beside
+from .tools import revert_edits as _revert_edits
 
 OUTPUT_FORMAT = click.Choice(("text", "json", "stream-json"), case_sensitive=False)
 SERVICE = click.Choice(("github", "openai", "anthropic"), case_sensitive=False)
@@ -134,6 +139,8 @@ class RuntimeOptions:
     stream_sink: Any = None
     # The answer to `prompt` is only in `result`, not among what is shown while working on it.
     answer_apart: bool = False
+    # What another program hands over with `prompt`, for `git diff | cagentic -p "…"`.
+    piped: _Piped | None = None
     # Desktop mode only: the window that hosts the app. It is handed the
     # running gateway instead of the terminal parking on it, and owns the stop
     # event that ends the run when the app quits. `before_gateway` gets it before
@@ -155,9 +162,7 @@ def _search_sessions(query: str) -> list[dict]:
                 "title": data.get("title", "untitled"),
                 "model": data.get("model", "?"),
                 "updated_at": data.get("updated_at", 0),
-                "turns": sum(
-                    1 for message in data.get("messages", []) if message.get("role") == "user"
-                ),
+                "turns": data.get("turns", 0),
             }
         )
     return results
@@ -182,7 +187,8 @@ def _setup_wizard(cfg: dict, *, named: str | None = None, dry_run: bool = False)
     name = ui.input_prompt("Your name", str(cfg.get("user_name") or "")).strip()
     if name:
         cfg["user_name"] = name
-    roots = ui.input_prompt("Allowed workspace roots (separate with OS path separator)").strip()
+    between = f'Folders the app may work in, with "{os.pathsep}" between them'
+    roots = ui.input_prompt(between).strip()
     if roots:
         config.set_value(cfg, "gateway.workspace_roots", roots.split(os.pathsep))
     # No LAN question any more: network access is plain HTTP until it is
@@ -435,6 +441,30 @@ def _set_live_provider_key(agent: Agent, service: str, secret: str | None) -> bo
     return True
 
 
+def _put_credential(cfg: dict, service: str, pasted: str, login: str) -> list[str]:
+    """Put a key in the settings as somebody pasted it. Returns the settings that this changed.
+
+    Raises ValueError with a sentence when it can't be one, or belongs to another service, which
+    *login* would save it for. The app looked at what was pasted and the terminal didn't: a whole
+    line of a .env file was saved, or a key of another company, which was then sent to OpenAI.
+    """
+    if service == "github":
+        token = providers.pasted_key(pasted)
+        if not providers.looks_like_a_key(token):
+            raise ValueError(
+                "That doesn't look like an access token. Copy it again and paste only the token."
+            )
+        config.set_value(cfg, "github.token", token)
+        return ["github.token"]
+    try:
+        new = providers.new_key(cfg, service, pasted)
+    except providers.WrongKeyError as exc:
+        there = f" Save it with: {login} {exc.goes_to}" if exc.goes_to else ""
+        raise ValueError(f"{exc}{there}") from None
+    providers.save_cloud(cfg, new)
+    return ["providers.openai.key_for", *(f"providers.{place}" for place in new)]
+
+
 _CREDENTIAL_KEYS = {
     "github": "github.token",
     "openai": "providers.openai.api_key",
@@ -481,9 +511,17 @@ def _credential_mode(
         return 1
 
     working = copy.deepcopy(cfg)
-    config.set_value(
-        working, _CREDENTIAL_KEYS[service], secret.strip() if login and secret else None
-    )
+    if login and secret and not dry_run:
+        try:
+            _put_credential(working, service, secret, "cagentic --login")
+        except ValueError as exc:
+            if as_json:
+                print(json.dumps({"ok": False, "error": str(exc)}))
+            else:
+                ui.error(f"{exc}\nNo settings were changed.")
+            return 1
+    else:
+        config.set_value(working, _CREDENTIAL_KEYS[service], None)
     action = "save" if login else "remove"
     environment = _credential_environment(service)
     payload: dict[str, Any] = {
@@ -548,10 +586,9 @@ def _configured_bool(cfg: dict, key: str, default: bool) -> bool:
 
 def _tools_supported(cfg: dict, model_spec: str) -> bool:
     raw = config.get_model_capability(cfg, model_spec, "tools_supported", True)
-    if isinstance(raw, bool):
-        return raw
-    ui.warn(f"ignoring invalid tools_supported metadata for {model_spec!r}; enabling tools")
-    return True
+    if not isinstance(raw, bool):
+        ui.warn(f"ignoring invalid tools_supported metadata for {model_spec!r}; enabling tools")
+    return takes_tools(model_spec, cfg)
 
 
 def _remember_tools_unsupported(cfg: dict, model_spec: str) -> None:
@@ -592,7 +629,7 @@ def _report_cost(agent: Agent) -> None:
         ui.info("no model calls yet this session")
         return
 
-    report = agent.engine.cost_report(usage)
+    report = agent.engine.cost_report()
     spec = report.get("model") or agent.model
     ui.info(f"session usage · {spec}")
     ui.list_item("input", detail=f"{int(usage.get('input', 0)):,} tokens")
@@ -610,28 +647,25 @@ def _report_cost(agent: Agent) -> None:
         ui.list_item("cost", detail="no published rate for this model")
         ui.meta(f"add one with:  /set models.{spec}.pricing <in_per_1M>,<out_per_1M>")
         return
-    ui.list_item("cost", detail=fmt_cost(spent))
+    # A chat can go from one model to another, and only some of them have a known price.
+    more = " and what the replies of models without a published rate cost"
+    ui.list_item("cost", detail=fmt_cost(spent) + (more if report["unpriced"] else ""))
+    if report["helpers"] > 0:
+        ui.list_item("helpers", detail=f"{fmt_cost(report['helpers'])} of it")
     saved = report.get("saved") or 0.0
     if saved >= 0.005:
         ui.list_item("saved by caching", detail=fmt_cost(saved))
-    total_tokens = sum(int(usage.get(k, 0) or 0) for k in ("input", "output", "cache_read"))
+    total_tokens = sum(
+        int(usage.get(k, 0) or 0) for k in ("input", "output", "cache_read", "cache_write")
+    )
     if total_tokens:
         ui.meta(f"{fmt_tokens(total_tokens)} tokens billed across the session")
 
 
-def _retry_snapshot(agent: Agent) -> list[dict]:
-    """Copy conversation state without freezing the live system prompt."""
-    messages = agent.messages
-    start = 1 if messages and messages[0].get("role") == "system" else 0
-    return copy.deepcopy(messages[start:])
-
-
-def _last_question(agent: Agent) -> tuple[str, list[dict] | None]:
-    """What was asked last in this chat, and the chat before it: /retry after /resume."""
+def _last_question(agent: Agent) -> tuple[str, int]:
+    """What was asked last in this chat, and how many questions stand before it."""
     asked = _user_message_indices(agent.messages)
-    if not asked:
-        return "", None
-    return _typed(agent.messages[asked[-1]]), copy.deepcopy(agent.messages[: asked[-1]])
+    return (_typed(agent.messages[asked[-1]]), len(asked) - 1) if asked else ("", 0)
 
 
 def _apply_to_agent(agent: Agent, cfg: dict) -> None:
@@ -655,6 +689,120 @@ def _activate_model(agent: Agent, cfg: dict, model_spec: str) -> None:
     agent.engine.client = new_client
     agent.model = model_name
     agent.state.update(active_model_spec=model_spec if provider != "ollama" else model_name)
+
+
+def _use_saved_tools(agent: Agent, cfg: dict) -> None:
+    """The tools that are switched on in the settings, by the names that exist today."""
+    saved = config.get_value(cfg, "tool_groups", None)
+    if saved is None:
+        agent.state.update(tool_groups=None)
+    if not isinstance(saved, list):
+        return
+    # Ignore group names that no longer exist rather than silently sending
+    # the model an empty toolset from a stale config.
+    from .tools import TOOL_GROUPS, resolve_groups
+
+    # Through resolve_groups first: a config that pinned a since-renamed
+    # group ("worktree" -> "workspace") would otherwise fail the membership
+    # test here and be dropped silently, which is the failure mode the alias
+    # exists to prevent.
+    resolved = resolve_groups(g for g in saved if isinstance(g, str))
+    known = {g for g in resolved if g in TOOL_GROUPS}
+    if known or not saved:
+        agent.state.update(tool_groups=known)
+
+
+def _use_rules(agent: Agent, cfg: dict) -> None:
+    """The saved rules, and those given on the command line for this run. The first rule saved with
+    /rules used to put `--disallowed-tools` out of force."""
+    rules = copy.deepcopy(config.get_value(cfg, "permissions", {}) or {})
+    for bucket, given in agent.rules_for_this_run.items():
+        if given:
+            rules[bucket] = [*(rules.get(bucket) or []), *given]
+    agent.state.update(permission_rules=rules)
+
+
+class _SharedSettings:
+    """What the app, or another terminal, changes in the settings while this one is open.
+
+    Where the models are, the keys, and how a model is loaded count for all of them. A key put in
+    there "wasn't there yet" here before the next start, and with another context length on each
+    side, a large model was loaded again with every change between the two.
+    """
+
+    GROUPS = ("host", "providers", "ollama")
+    # The app follows the same ones: `Gateway._follow_settings_file`.
+    ALSO = {
+        "user_name": "your name",
+        "tool_groups": "the tools",
+        "memory": "learning from chats",
+        "permissions": "what runs without asking",
+        "github": "the GitHub token",
+        "insecure_ssl": "checking certificates",
+        "shell": "the sandbox",
+    }
+
+    def __init__(self) -> None:
+        self._stamp = self._when()
+        self._then = config.load()
+
+    @staticmethod
+    def _when() -> tuple[int, int] | None:
+        try:
+            file = config.config_path().stat()
+        except OSError:
+            return None
+        return file.st_mtime_ns, file.st_size
+
+    def take(self, agent: Agent, cfg: dict) -> None:
+        """Put what has changed in the file since the last look into *cfg* and the client.
+
+        Only that: *cfg* also holds what is meant for this run alone.
+        """
+        stamp = self._when()
+        if stamp in (None, self._stamp):
+            return
+        then, self._then, self._stamp = self._then, config.load(), stamp
+        self._take_the_rest(agent, cfg)
+        old = {key: then[key] for key in self.GROUPS}
+        new = {key: self._then[key] for key in self.GROUPS}
+        if new == old:
+            return
+        spec, before = agent.state.active_model_spec or agent.model, _ollama_host(cfg)
+        cfg.update(config._with_changes({k: cfg.get(k) for k in self.GROUPS}, old, new))
+        if _ollama_host(cfg) != before:
+            ui.meta(f"Ollama's address is {_ollama_host(cfg)} now, changed in another window")
+        try:
+            _activate_model(agent, cfg, spec)
+        except (RuntimeError, ValueError):
+            provider = _client_provider(agent.client)
+            if provider in CLOUD and _set_live_provider_key(agent, provider, None):
+                ui.warn(f"the {service_name(cfg, provider)} key was removed in another window")
+                ui.meta(f"/login {provider} adds one, /model picks another model")
+
+    def _take_the_rest(self, agent: Agent, cfg: dict) -> None:
+        """Who the person is, and what the model may do. "Learn from chats" was switched off in the
+        app, and a terminal went on learning until it was started again."""
+        before = {key: copy.deepcopy(cfg.get(key)) for key in self.ALSO}
+        config.reread(cfg, *self.ALSO)
+        changed = [key for key in self.ALSO if cfg.get(key) != before[key]]
+        if not changed:
+            return
+        if "tool_groups" in changed:
+            from .project_scope import apply_project_settings
+
+            _use_saved_tools(agent, cfg)
+            apply_project_settings(agent.state, cfg)  # the folder's own choice stays the stronger
+        if "permissions" in changed:
+            _use_rules(agent, cfg)
+        name = cfg.get("user_name")
+        agent.state.update(
+            user_name=name.strip() or None if isinstance(name, str) else None,
+            github_token=config.get_value(cfg, "github.token"),
+            insecure_ssl=_configured_bool(cfg, "insecure_ssl", False),
+        )
+        agent.refresh_system_prompt()
+        ui.meta(f"changed in another window: {', '.join(self.ALSO[key] for key in changed)}")
 
 
 def _agreed(question: str) -> bool:
@@ -718,16 +866,27 @@ def _use_model_of(agent: Agent, cfg: dict, session: dict) -> None:
         ui.meta(f"{now} answers instead · /model chooses another")
 
 
-def _autosave(session: dict, agent: Agent) -> None:
+def _autosave(
+    session: dict,
+    agent: Agent,
+    answering: bool = False,
+    replaced: tuple[list[dict], int] | None = None,
+) -> None:
+    # In the middle of an /edit or /retry, with the first step of another reply there, or not at all.
+    kept = agent.engine.edit_so_far(*replaced) if replaced else agent.messages
+    if kept is None:
+        return
     messages = [
         m
-        for m in agent.messages
+        for m in kept
         if m.get("role") != "system" or SUMMARY_MARKER in str(m.get("content") or "")
     ]
     # A new name, or leaving a chat that was only read, doesn't make it today's.
     talked = messages != session.get("messages")
     session["model"] = agent.state.active_model_spec or agent.model
     session["messages"] = messages
+    sessions.keep_checklist(session, agent.state.todos)
+    sessions.answering(session, answering)
     if talked:
         # The app opens a chat in the folder it was held in, and so does /resume.
         session["workspace"] = str(agent.state.workspace)
@@ -736,18 +895,28 @@ def _autosave(session: dict, agent: Agent) -> None:
         agent.load_messages(session["messages"])  # the app had added to this chat
 
 
-def _catch_up(session: dict, agent: Agent) -> None:
-    """Take in what was said in this chat in the app since the last turn here.
+def _open_stored(session: dict, agent: Agent) -> None:
+    """Go on with a stored chat, also one whose reply ended with the program that wrote it."""
+    agent.load_messages(session.get("messages") or [])
+    if sessions.was_cut_off(session):
+        agent.engine.settle_cut_off()
+        session["messages"] = agent.messages[1:]
+    agent.state.update(todos=sessions.checklist_of(session))
+
+
+def _catch_up(session: dict, agent: Agent) -> bool:
+    """Take in what was said in this chat in the app since the last turn here, if there is any.
 
     Both can have one chat open. Without this the model answered an older conversation, as if
     the messages written in the app had never been."""
     newer = None if agent.state.dry_run else sessions.newer(session)
     if newer is None:
-        return
+        return False
     session.clear()
     session.update(newer)
-    agent.load_messages(newer["messages"])
+    _open_stored(session, agent)
     ui.meta("this chat was continued in the app; what was said there is included")
+    return True
 
 
 def _print_sessions(active_id: str | None = None) -> list[dict]:
@@ -845,7 +1014,7 @@ def _change_rules(agent: Agent, cfg: dict, action: str, rule: str) -> bool:
         bucket = saved.setdefault(action, [])
         if rule not in bucket:
             bucket.append(rule)
-        agent.state.update(permission_rules=copy.deepcopy(saved))
+        _use_rules(agent, cfg)
         text = "any command" if rule == "run_bash" else rule_title(rule)
         ui.info(
             f"{text}: {'runs without asking' if action == 'allow' else 'never runs'} from now on"
@@ -868,9 +1037,10 @@ def _change_rules(agent: Agent, cfg: dict, action: str, rule: str) -> bool:
         )
         ui.info(f"{entry['text']}: asked about again from now on")
         was = any(rule in (saved.get(key) or []) for key in ("allow", "deny"))
-        for key in ("allow", "deny"):
-            saved[key] = [kept for kept in saved.get(key) or [] if kept != rule]
-        agent.state.update(permission_rules=copy.deepcopy(saved))
+        for rules in (saved, agent.rules_for_this_run):
+            for key in ("allow", "deny"):
+                rules[key] = [kept for kept in rules.get(key) or [] if kept != rule]
+        _use_rules(agent, cfg)
         return was
     ui.warn("usage: /rules [allow <rule> | deny <rule> | remove <number>]")
     return False
@@ -881,7 +1051,11 @@ def _sorted_rules(agent: Agent, allowed: bool) -> list[dict]:
     from .permissions import effective_rules, rule_title, standing_answers
 
     given = [e for e in standing_answers(agent.state) if e["allowed"] == allowed]
-    out = [{**e, "kept": "saved" if e["saved"] else "until you quit"} for e in given]
+    now = agent.rules_for_this_run.get("allow" if allowed else "deny") or []
+    out = [
+        {**e, "kept": "saved" if e["saved"] and e["key"] not in now else "until you quit"}
+        for e in given
+    ]
     known = {e["key"] for e in out}
     for key in effective_rules(agent.state)["allow" if allowed else "deny"]:
         if key not in known:
@@ -901,10 +1075,10 @@ def _in_workspace(agent: Agent, path: str) -> str:
 
 def _replay_conversation(messages: list[dict], max_turns: int = 12) -> None:
     """Show a saved chat the way it looked while it was held."""
-    from .agent import _RenderState, render_event
+    from .agent import _RenderState, render_event, show_ended
     from .engine import Message, _extract_plan, _summarize_args, _tidy_calls
     from .services.compact import is_turn_start
-    from .steps import reported, told
+    from .steps import told
     from .tool_labels import label_pair, permission_label
 
     convo = [m for m in messages if m.get("role") != "system"]
@@ -926,8 +1100,7 @@ def _replay_conversation(messages: list[dict], max_turns: int = 12) -> None:
             shown, calls = _RenderState(), []
             _show_question(_typed(m))
         elif role == "user" and m.get("_job"):
-            for kind in ("tool_call", "tool_result"):
-                render_event(Message(kind, reported(m)), shown)
+            show_ended(m, shown)
         elif role == "assistant":
             steps, content = _extract_plan(content)
             if steps:
@@ -1040,6 +1213,13 @@ def _settle_in(agent: Agent, greet: bool = True) -> None:
             ui.meta(f"{len(overdue) - 5} more · use /remind to see all")
 
 
+# For the model that wants something to go on in the background where nobody will be left to hear
+# of it: `cagentic -p`, or a file as the input. It said it would, and the program ended.
+_ENDS_WITH_ITS_ANSWER = (
+    "nothing can go on in the background here, because Cagentic ends as soon as it has answered. Do "
+    "it now instead: agent_call and run_bash wait until it is done."
+)
+
 # How long a first Ctrl-C stays "armed" at the prompt. Long enough to be a
 # deliberate second press, short enough that an accidental one earlier in the
 # session cannot quit you much later.
@@ -1058,7 +1238,10 @@ def repl(
         agent.engine.refresh_system_prompt()
 
     def _apply_live_setting(key: str, value) -> bool:
-        return command_utils.apply_runtime_setting(agent.state, agent.engine, key, value)
+        applied = command_utils.apply_runtime_setting(agent.state, agent.engine, key, value)
+        if key == "ollama.keep_alive":
+            terminal_models.engines(cfg).memory.keep_as_set()
+        return applied
 
     def _activate_live_model(model_spec: str) -> None:
         _activate_model(agent, cfg, model_spec)
@@ -1075,6 +1258,29 @@ def repl(
 
         return bool(active_groups(agent.state.tool_groups))
 
+    def _use_new_access(provider: str) -> None:
+        """Give the model in use the key and address that were just saved, and ask what they are
+        good for: "saved" was also said of a key that every message then failed with."""
+        if _client_provider(agent.client) == provider:
+            with contextlib.suppress(RuntimeError):  # no key for this address
+                _activate_live_model(_active_spec())
+        name = providers.service_name(cfg, provider)
+        try:
+            with terminal_models.busy(f"asking {name}"):
+                known = providers.check_cloud(cfg, provider)
+        except RuntimeError as exc:
+            ui.warn(providers.cloud_status(cfg, provider).problem or str(exc))
+            return
+        if known.address:  # "/v1" was left out
+            config.set_value(cfg, "providers.openai.base_url", known.address)
+            _persist_config("providers.openai.base_url")
+        if known.problem:
+            ui.warn(known.problem)
+        if known.models:
+            count = f"{len(known.models)} model{'s' if len(known.models) != 1 else ''}"
+            ui.info(f"{name} is connected, with {count}.")
+            ui.meta("/models lists them")
+
     def _pick_model(typed: str) -> model_choice.Model | None:
         """The model `/model` asks for, its engine running. None after saying why there is none."""
         nonlocal shown_models
@@ -1083,7 +1289,7 @@ def repl(
         except model_choice.Unusable as exc:
             ui.warn(str(exc))
             if exc.choices:
-                shown_models = model_choice.show(exc.choices, _active_spec())
+                shown_models = model_choice.show(exc.choices, _active_spec(), cfg)
                 print()
                 ui.meta("pick one with /model <number>, or add another word")
             elif exc.missing:
@@ -1092,6 +1298,23 @@ def repl(
                 ui.meta(exc.in_chat)
         except KeyboardInterrupt:
             print()
+        return None
+
+    def _choose_model() -> model_choice.Model | None:
+        """`/model` alone: the list and the question of a first start, where Enter keeps the model
+        in use. It said the name of that one and sent people to `/models`, then back again."""
+        nonlocal shown_models
+        numbers: list[str] = []  # for a "/load 3" below the list, whatever came of the question
+        try:
+            return model_choice.choose(cfg, current=_active_spec(), numbers=numbers)
+        except model_choice.Unusable as exc:
+            ui.warn(str(exc))
+            if exc.in_chat:
+                ui.meta(exc.in_chat)
+        except (EOFError, KeyboardInterrupt):
+            print()
+        finally:
+            shown_models = numbers or shown_models
         return None
 
     def _download_for(name: str) -> model_choice.Model | None:
@@ -1144,6 +1367,11 @@ def repl(
             )
             return False
 
+    def _keep_todos(todos: list[dict]) -> None:
+        agent.state.update(todos=todos)
+        if len(agent.messages) > 1:  # a chat in which nothing was said isn't stored
+            _persist_session()
+
     ui.banner(
         _active_name(),
         str(agent.state.workspace),
@@ -1165,6 +1393,10 @@ def repl(
         asked = _user_message_indices(a.messages)
         if asked and a.state.turn_index not in turn_of.values():
             turn_of[str(a.messages[asked[-1]].get("_id") or "")] = a.state.turn_index
+        if replaced and a.engine.settle_edit(*replaced) is None:
+            before, at = replaced
+            if any(m.get("role") == "assistant" and m.get("content") for m in before[at:]):
+                ui.meta("there is no new reply, so the earlier one stays")
         terminal_models.engines(cfg).reply_over()
         if a.state.dry_run:
             return
@@ -1179,13 +1411,14 @@ def repl(
         when its window is closed, and with it went the question and all the work so far."""
         try:
             if not a.state.dry_run and sessions.newer(session) is None:
-                _autosave(session, a)
+                _autosave(session, a, answering=True, replaced=replaced)
         except Exception:  # told at the end of the turn, if it still can't be done by then
             logger.warning("could not save the chat during a turn", exc_info=True)
 
     agent.on_step = _on_step
     agent.on_turn_complete = _on_turn
     agent.engine.session_id = session["id"]
+    beside = Beside(agent, session, _persist_session, terminal_models.engines(cfg))
     agent.engine.get_ready = lambda: terminal_models.engines(cfg).get_ready(agent.engine)
 
     if resumed:
@@ -1215,6 +1448,7 @@ def repl(
                     else "ask changes"
                 ),
                 "tools": "tools on" if _has_tools() else "tools off",
+                "beside": beside.footer(),
                 # Cached for a few seconds inside branch_label — the toolbar
                 # repaints per keystroke and must not shell out to git that often.
                 "branch": _branch_label(agent.state.workspace),
@@ -1222,16 +1456,25 @@ def repl(
         )
     if prompt.status_note:
         ui.warn(prompt.status_note)
+    if getattr(prompt, "_piped", False):
+        agent.engine.background.closed_to_new = _ENDS_WITH_ITS_ANSWER
     if not agent.engine.stream:
         ui.warn("streaming is OFF — use /stream on to see tokens live.")
     if agent.state.dry_run:
         ui.warn("dry run is ON — mutating tools and persistent slash commands are blocked")
 
     last_user_input = ""
-    retry_messages: list[dict] | None = None
+    asked_before = 0  # how many questions stand before that one in the chat
+    # For a turn of /retry: the chat before it, and where in it the question was.
+    replaced: tuple[list[dict], int] | None = None
     # The chats, from /sessions, /resume or /search. Counted in a new list, "/delete 2" took
     # whatever had become the second since, because the app or a save had changed the order.
     shown_chats: list[dict] | None = None
+
+    def _may_leave() -> bool:
+        """Quitting ends what goes on in the background. Whoever has it running may not know."""
+        ends = background.ends_with_us()
+        return not ends or _agreed(f"{ends} Quit anyway?")
 
     def _saved_chat(arg: str) -> dict | None:
         """The saved chat that *arg* names, by number or id. Says so when there is none."""
@@ -1249,6 +1492,7 @@ def repl(
     from .typeahead import TypeAhead
 
     typeahead = TypeAhead()
+    shared_settings = _SharedSettings()
     queued: str | None = None
     # A line the user was mid-typing when a turn ended. Held across any
     # type-ahead-queued turns that run first, and cleared once a prompt has
@@ -1261,6 +1505,7 @@ def repl(
     # kept right after a look.
     told = set(_learn.noticed())
     while True:
+        replaced = None
         if queued is not None:
             # Submitted mid-turn via type-ahead — run it straight away rather
             # than throwing away what the user already typed and re-prompting.
@@ -1277,6 +1522,7 @@ def repl(
             if waiting := typeahead.waiting():
                 rest = "message waits" if waiting == 1 else "messages wait"
                 ui.meta(f"{waiting} more {rest}, and will be sent after your next one")
+            beside.take_in()  # what has ended during the last step of a reply
             if news := [kept for kept in _learn.noticed() if kept not in told]:
                 # Kept while nobody was here, so nobody saw it happen. The app says it too.
                 told.update(news)
@@ -1286,17 +1532,24 @@ def repl(
             try:
                 line = prompt.ask(ui.prompt_prefix(), default=carried).strip()
                 interrupted_at = 0.0
+            except Closed:
+                print()
+                return 0
             except EOFError:
                 # Ctrl-D is "end of input" and means it. Only Ctrl-C, which is
                 # far easier to hit by accident, has to be confirmed.
                 print()
-                return 0
+                if _may_leave():
+                    return 0
+                continue
             except KeyboardInterrupt:
                 print()
                 now = time.monotonic()
                 if now - interrupted_at <= _QUIT_CONFIRM_SECONDS:
                     return 0
                 interrupted_at = now
+                if ends := background.ends_with_us():
+                    ui.warn(ends)
                 ui.meta("press Ctrl-C again to exit, or /quit")
                 carried = ""
                 continue
@@ -1308,7 +1561,10 @@ def repl(
                 continue
 
         if line.lower() in LEAVE_WORDS:
-            return 0
+            if _may_leave():
+                return 0
+            continue
+        shared_settings.take(agent, cfg)
 
         # A project command (.cagentic/commands/*.md) runs as an ordinary turn, and the engine
         # fills it in. Looked up every time, so that a file counts as soon as it is there; the
@@ -1410,7 +1666,9 @@ def repl(
                 continue
 
             if cmd in ("quit", "exit", "bye", "q"):
-                return 0
+                if _may_leave():
+                    return 0
+                continue
             if cmd == "init":
                 from .project_scope import PROJECT_DIR, instruction_files
                 from .tools import apply_change
@@ -1913,51 +2171,53 @@ def repl(
                     continue
                 ui.info(f"effort: {level}")
                 continue
+            if cmd == "background":
+                beside.command(arg1.lower(), arg2.strip().lower())
+                continue
             if cmd == "todo":
                 todos = list(agent.state.todos or [])
                 todo_action = arg1.lower()
                 if not todo_action:
                     if not todos:
-                        ui.info("(no todos)")
+                        ui.info("nothing on the checklist of this chat")
                     else:
                         print()
-                        ui.heading("Todo")
+                        ui.heading("Checklist of this chat")
                         print()
                         for i, t in enumerate(todos, 1):
                             status = t.get("status", "pending")
-                            mark = {
-                                "done": "✓",
-                                "pending": "•",
-                                "active": "→",
-                                "blocked": "×",
-                            }.get(status, "?")
+                            mark = {"done": "✓", "pending": "•", "active": "→"}.get(status, "×")
                             ui.list_item(
                                 f"{i}. {t.get('text', '')}",
                                 detail=status,
                                 marker=mark,
                                 active=status != "done",
                             )
+                    # "Put it on my to-do list", said to the assistant, goes there.
+                    if theirs := len(_reminders.list_all()):
+                        ui.meta(f"{theirs} open on your own list, which every chat has: /remind")
                     continue
                 if todo_action == "add":
                     text = arg2.strip()
                     if not text:
                         ui.warn("usage: /todo add <text>")
                         continue
-                    todos.append({"text": text, "status": "pending"})
-                    agent.state.update(todos=todos)
+                    todos.append({"text": text, "status": "pending", "by": "user"})
+                    _keep_todos(todos)
                     ui.info(f"added: {text}")
+                    ui.meta("only in this chat; /remind add keeps it for all of them")
                     continue
                 if todo_action == "done" and arg2.isdigit():
                     i = int(arg2) - 1
                     if 0 <= i < len(todos):
                         todos[i]["status"] = "done"
-                        agent.state.update(todos=todos)
+                        _keep_todos(todos)
                         ui.info(f"done: {todos[i]['text']}")
                     else:
                         ui.warn(f"no todo {arg2}; choose a number from /todo")
                     continue
                 if todo_action == "clear":
-                    agent.state.update(todos=[])
+                    _keep_todos([])
                     ui.info("cleared todos")
                     continue
                 ui.warn("usage: /todo  |  /todo add <text>  |  /todo done <n>  |  /todo clear")
@@ -2009,6 +2269,10 @@ def repl(
                     gate = " (can block)" if hook_event in _hooks.GATING_EVENTS else ""
                     detail = f"{count} handler{'s' if count != 1 else ''}{gate}"
                     ui.field(hook_event, detail if count else f"—{gate}")
+                    for hook_line in _hooks.listed(cfg, hook_event):
+                        ui.meta(f"  {hook_line}")
+                for problem in _hooks.problems(cfg):
+                    ui.warn(f"never runs: {problem}")
                 if not configured:
                     print()
                     ui.meta('none configured. Add them under "hooks" in config.json:')
@@ -2107,12 +2371,16 @@ def repl(
                 ui.info(f"streaming: {'on' if agent.engine.stream else 'off'} (saved)")
                 continue
             if cmd == "model":
-                if not full_arg:
+                if not full_arg and not ui.keyboard_attached():
+                    # The next line of a script is its next command, not the answer.
                     ui.info(f"current model: {_active_name()}")
                     ui.meta("use /models, then /model <number|unique words>")
                     continue
-                picked = _pick_model(full_arg)
+                picked = _pick_model(full_arg) if full_arg else _choose_model()
                 if picked is None:
+                    continue
+                if not full_arg and model_choice.same(picked.spec, _active_spec()):
+                    ui.info(f"{picked.name} stays")
                     continue
                 try:
                     _activate_live_model(picked.spec)
@@ -2136,7 +2404,7 @@ def repl(
                     continue
                 print()
                 ui.heading("Models")
-                shown_models = model_choice.show(models, _active_spec())
+                shown_models = model_choice.show(models, _active_spec(), cfg)
                 print()
                 for trouble in troubles:
                     ui.warn(str(trouble))
@@ -2155,7 +2423,7 @@ def repl(
                     print()
                     continue
                 if fetched and not model_choice.same(fetched.spec, _active_spec()):
-                    ui.meta(f"/model {fetched.name} switches to it")
+                    ui.meta(f"/model {terminal_models.name_to_type(fetched.spec)} switches to it")
                 continue
             if cmd in ("load", "unload"):
                 engines = terminal_models.engines(cfg)
@@ -2173,7 +2441,7 @@ def repl(
                     continue
                 spec = picked.spec if picked else _active_spec()
                 if engines.load(spec) and not model_choice.same(spec, _active_spec()):
-                    ui.meta(f"/model {terminal_models.display_name(spec)} switches to it")
+                    ui.meta(f"/model {terminal_models.name_to_type(spec)} switches to it")
                 continue
             if cmd == "host":
                 if not arg1:
@@ -2230,6 +2498,23 @@ def repl(
                 if value_error:
                     ui.warn(value_error)
                     continue
+                if arg1 in providers.ACCESS:
+                    try:
+                        if arg1.endswith("base_url"):
+                            providers.save_cloud(
+                                cfg, {"openai.base_url": providers.cloud_address(str(v or ""))}
+                            )
+                            written = [arg1, "providers.openai.key_for"]
+                        else:
+                            written = _put_credential(
+                                cfg, arg1.split(".")[1], str(v or ""), "/login"
+                            )
+                    except ValueError as exc:
+                        ui.warn(str(exc))
+                        continue
+                    if _persist_config(*written):
+                        _use_new_access(arg1.split(".")[1])
+                    continue
                 if arg1 == "tool_groups" and v is not None:
                     from .tools import TOOL_GROUPS
 
@@ -2280,32 +2565,18 @@ def repl(
                 if not secret:
                     ui.warn("login cancelled: key was empty")
                     continue
+                try:
+                    written = _put_credential(cfg, svc, secret, "/login")
+                except ValueError as exc:
+                    ui.warn(str(exc))
+                    continue
+                if not _persist_config(*written):
+                    continue
                 if svc == "github":
-                    config.set_value(cfg, "github.token", secret)
-                    if not _persist_config("github.token"):
-                        continue
                     _apply_to_agent(agent, cfg)
                     ui.info("GitHub token saved.")
-                elif svc == "openai":
-                    config.set_value(cfg, "providers.openai.api_key", secret)
-                    if not _persist_config("providers.openai.api_key"):
-                        continue
-                    live = _set_live_provider_key(agent, svc, secret)
-                    ui.info(
-                        "OpenAI API key saved"
-                        + (" and applied to the current model." if live else ".")
-                        + " /models lists its models."
-                    )
                 else:
-                    config.set_value(cfg, "providers.anthropic.api_key", secret)
-                    if not _persist_config("providers.anthropic.api_key"):
-                        continue
-                    live = _set_live_provider_key(agent, svc, secret)
-                    ui.info(
-                        "Anthropic API key saved"
-                        + (" and applied to the current model." if live else ".")
-                        + " /models lists its models."
-                    )
+                    _use_new_access(svc)
                 _warn_credential_environment(svc, login=True)
                 continue
             if cmd == "logout":
@@ -2316,22 +2587,13 @@ def repl(
                         continue
                     _apply_to_agent(agent, cfg)
                     ui.info("GitHub token removed.")
-                elif svc == "openai":
-                    config.set_value(cfg, "providers.openai.api_key", None)
-                    if not _persist_config("providers.openai.api_key"):
+                elif svc in CLOUD:
+                    config.set_value(cfg, _CREDENTIAL_KEYS[svc], None)
+                    if not _persist_config(_CREDENTIAL_KEYS[svc]):
                         continue
                     live = _set_live_provider_key(agent, svc, None)
                     ui.info(
-                        "OpenAI API key removed"
-                        + ("; the current client is signed out." if live else ".")
-                    )
-                elif svc == "anthropic":
-                    config.set_value(cfg, "providers.anthropic.api_key", None)
-                    if not _persist_config("providers.anthropic.api_key"):
-                        continue
-                    live = _set_live_provider_key(agent, svc, None)
-                    ui.info(
-                        "Anthropic API key removed"
+                        f"{service_name(cfg, svc)} key removed"
                         + ("; the current client is signed out." if live else ".")
                     )
                 else:
@@ -2358,11 +2620,11 @@ def repl(
                 ):
                     ui.meta("kept")
                     continue
+                background.end_quietly(background.started_for(session["id"]))
                 agent.reset()
                 if not _persist_session():
                     continue
                 last_user_input = ""
-                retry_messages = None
                 ui.info("this chat is empty now")
                 continue
             if cmd == "diff":
@@ -2390,11 +2652,13 @@ def repl(
                 entry = hist[-1]
                 reverted, problems = _revert_edits([entry])
                 for problem in problems:
-                    ui.error(f"undo refused: {problem}")
+                    ui.error(f"not undone: {problem}")
                 if not reverted:
                     continue
                 agent.state.update(edit_history=hist[:-1])
-                ui.info(f"reverted {entry.get('op', 'edit')} on {Path(entry['path'])}")
+                was_new = entry.get("op") == "create"
+                name = _in_workspace(agent, str(entry["path"]))
+                ui.info(f"{name} {'was new, and is gone again' if was_new else 'is as it was'}")
                 continue
             if cmd == "rewind":
                 hist = list(agent.state.edit_history or [])
@@ -2456,7 +2720,6 @@ def repl(
                 agent.on_turn_complete = _on_turn
                 agent.engine.session_id = session["id"]
                 last_user_input = ""
-                retry_messages = None
                 ui.info("fresh start — clean slate. (Notes and reminders are still with me.)")
                 continue
             if cmd == "resume":
@@ -2481,17 +2744,14 @@ def repl(
                 _use_model_of(agent, cfg, data)
                 session.clear()
                 session.update(data)
-                saved_messages = data.get("messages", [])
-                agent.load_messages(saved_messages)
-                agent.state.update(todos=[])
+                _open_stored(session, agent)
                 agent.on_turn_complete = _on_turn
                 agent.engine.session_id = session["id"]
                 last_user_input = ""
-                retry_messages = None
                 ui.info(f"resumed {session['id']} — {session.get('title', '')}")
                 if folder := _chat_folder(agent, session):
                     _change_folder(agent, cfg, folder)
-                _replay_conversation(saved_messages)
+                _replay_conversation(session["messages"])
                 continue
             if cmd == "sessions":
                 shown_chats = _print_sessions(active_id=session.get("id"))
@@ -2583,6 +2843,7 @@ def repl(
                     continue
                 try:
                     if sessions.delete(session_target["id"]):
+                        background.end_quietly(background.started_for(session_target["id"]))
                         ui.info(f"deleted “{title}”")
                     else:
                         ui.warn("delete failed")
@@ -2617,13 +2878,16 @@ def repl(
                 ui.info(f"yolo: {'ON' if yolo_enabled else 'OFF'} (saved)")
                 continue
             if cmd == "retry":
-                if not last_user_input or retry_messages is None:
-                    last_user_input, retry_messages = _last_question(agent)
-                if not last_user_input or retry_messages is None:
+                if _catch_up(session, agent) or not last_user_input:
+                    last_user_input, asked_before = _last_question(agent)
+                if not last_user_input:
                     ui.warn("nothing to retry yet")
                     continue
                 ui.info(f"retrying: {last_user_input[:80]}")
-                agent.load_messages(copy.deepcopy(retry_messages))
+                # Not there when a hook had refused it.
+                if asked := _user_message_indices(agent.messages)[asked_before:]:
+                    replaced = agent.messages, asked[0]
+                    agent.engine.messages = agent.messages[: asked[0]]
                 line = last_user_input
             else:
                 import difflib
@@ -2636,9 +2900,9 @@ def repl(
                 ui.warn(f"unknown command: /{cmd}.{hint}")
                 continue
 
-        if not (line.startswith("/") and line.split(maxsplit=1)[0].lower() == "/retry"):
+        if not replaced:
             _catch_up(session, agent)
-            retry_messages = _retry_snapshot(agent)
+            asked_before = len(_user_message_indices(agent.messages))
         last_user_input = line
         try:
             agent.turn(line, typeahead=typeahead)
@@ -2736,69 +3000,6 @@ def _branch_label(workspace: Path) -> str:
         return ""
 
 
-def _revert_edits(entries: list[dict]) -> tuple[int, list[str]]:
-    """Restore the given edit-history entries. Returns (reverted, problems).
-
-    Shared by /undo and /rewind so both enforce the same guard: never revert a
-    file the user has touched since Cagentic wrote it. Entries must already be
-    ordered newest-first, because two edits to one file only unwind correctly
-    in reverse.
-
-    All or nothing: with a problem anywhere, no file is touched. /rewind says
-    that it reverted nothing, and with some files already put back the next try
-    found those "changed after Cagentic's edit", so it could never succeed.
-    """
-    from .text_files import _put
-    from .tools import _read_text_robust, _write_text_raw
-
-    problems: list[str] = []
-    now: dict[Path, str | None] = {}
-    for entry in entries:
-        path = Path(entry["path"])
-        created = entry.get("op", "edit") == "create"
-        try:
-            if path not in now:
-                now[path] = _read_text_robust(path) if path.exists() else None
-        except (OSError, ValueError) as exc:
-            problems.append(f"{path}: {exc}")
-            now[path] = None
-            continue
-        if now[path] is None and not created:
-            problems.append(f"{path} no longer exists")
-        elif now[path] not in (None, entry.get("after", "")):
-            problems.append(f"{path} changed after Cagentic's edit; review it before reverting")
-        now[path] = None if created else entry.get("before", "")
-    if problems:
-        return 0, list(dict.fromkeys(problems))
-
-    reverted = 0
-    held: dict[Path, bytes | None] = {}
-    for entry in entries:
-        path = Path(entry["path"])
-        try:
-            if path not in held:
-                held[path] = path.read_bytes() if path.exists() else None
-            if entry.get("op", "edit") == "create":
-                path.unlink(missing_ok=True)
-            else:
-                # Same raw write the edit tools use: Path.write_text would
-                # translate "\n" to os.linesep and turn an LF file into CRLF
-                # on Windows, so a revert would leave a whole-file diff behind.
-                _write_text_raw(path, entry.get("before", ""), entry.get("encoding"))
-            reverted += 1
-        except OSError as exc:
-            # A file that another program holds open on Windows: the ones before it go back too.
-            problems.append(f"{path}: {exc}")
-            for done, data in held.items():
-                try:
-                    if data is not None:
-                        _put(done, data, done.exists())
-                except OSError as again:
-                    problems.append(f"{done}: {again}")
-            return 0, list(dict.fromkeys(problems))
-    return reverted, problems
-
-
 def _user_message_indices(messages: list[dict]) -> list[int]:
     """Positions of the real user turns, skipping tool results and injections.
 
@@ -2848,6 +3049,7 @@ def _truncate_to_turn(agent: Agent, target: int) -> int:
         return 0
     cut = indices[target - 1]
     dropped = len(agent.messages) - cut
+    background.end_quietly(background.started_in(agent.messages[cut:]))
     agent.load_messages(agent.messages[:cut])
     return dropped
 
@@ -2889,6 +3091,7 @@ def _apply_automation_options(agent: Agent, args: RuntimeOptions) -> None:
         rules["allow"] = list(rules.get("allow") or []) + allow
         rules["deny"] = list(rules.get("deny") or []) + deny
         agent.state.update(permission_rules=rules)
+        agent.rules_for_this_run = {"allow": allow, "deny": deny}
 
     if args.append_system_prompt:
         # Appended rather than replacing: the base prompt carries the tool
@@ -2929,7 +3132,7 @@ def _resume_session(agent: Agent, args: RuntimeOptions) -> dict | None:
         return None
     if not args.model:
         _use_model_of(agent, agent.engine.config or {}, loaded)
-    agent.load_messages(loaded.get("messages", []))
+    _open_stored(loaded, agent)
     agent.engine.session_id = loaded["id"]
     if folder := _chat_folder(agent, loaded, stay=args.cwd is not None):
         agent.state.update(workspace=folder)
@@ -3239,22 +3442,12 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
             daemon=True,
         ).start()
     else:
-        _hooks.emit("SessionStart", started, cfg)
+        trouble: list[str] = []
+        _hooks.emit("SessionStart", started, cfg, None, trouble)
+        for said in trouble:
+            ui.warn(said)
 
-    saved_groups = config.get_value(cfg, "tool_groups", None)
-    if isinstance(saved_groups, list):
-        # Ignore group names that no longer exist rather than silently sending
-        # the model an empty toolset from a stale config.
-        from .tools import TOOL_GROUPS, resolve_groups
-
-        # Through resolve_groups first: a config that pinned a since-renamed
-        # group ("worktree" -> "workspace") would otherwise fail the membership
-        # test here and be dropped silently, which is the failure mode the alias
-        # exists to prevent.
-        resolved = resolve_groups(g for g in saved_groups if isinstance(g, str))
-        known = {g for g in resolved if g in TOOL_GROUPS}
-        if known or not saved_groups:
-            agent.state.update(tool_groups=known)
+    _use_saved_tools(agent, cfg)
 
     # After the user's own config, so a repo that declares what it needs wins
     # for the directory you are actually in.
@@ -3381,11 +3574,26 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         return 0
 
     agent.engine.get_ready = lambda: terminal_models.engines(cfg).get_ready(agent.engine)
+    if args.prompt is not None:
+        agent.engine.background.closed_to_new = _ENDS_WITH_ITS_ANSWER
 
     def _keep(a: Agent) -> None:
         """What is said with -p in a chat that is continued belongs into that chat."""
         if resumed_session is not None and not args.dry_run:
             _autosave(resumed_session, a)
+
+    piped = ""
+    if args.prompt is not None and args.piped is not None:
+        try:
+            piped = args.piped.text()
+        except ValueError as exc:
+            ui.error(str(exc))
+            if args.stream_json:
+                print(json.dumps({"kind": "error", "text": str(exc)}), file=args.stream_sink)
+            return 1
+        if piped:
+            lines = piped.count("\n") + 1
+            ui.meta(f"{lines} line{'' if lines == 1 else 's'} came through the pipe")
 
     if args.prompt is not None and args.stream_json:
         # One JSON object per engine event, newline-delimited — what lets
@@ -3396,12 +3604,16 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         sink = args.stream_sink or sys.stdout
         failed = False
         try:
-            for event in agent.engine.submit_message(args.prompt):
-                print(json.dumps(event_payload(event), default=str), file=sink, flush=True)
+            for event in agent.engine.submit_message(args.prompt, piped=piped):
+                payload = event_payload(event)
+                if event.kind in ("warn", "error"):  # the app's pages aren't here
+                    payload["text"] = ui._said_here(payload["text"])
+                print(json.dumps(payload, default=str), file=sink, flush=True)
                 if event.kind == "error":
                     failed = True
         except (OllamaError, OSError) as exc:
-            print(json.dumps({"kind": "error", "text": str(exc)}), file=sink, flush=True)
+            text = ui._said_here(str(exc))
+            print(json.dumps({"kind": "error", "text": text}), file=sink, flush=True)
             return 1
         finally:
             _keep(agent)
@@ -3411,7 +3623,7 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         agent.on_turn_complete = _keep
         agent.answer_apart = args.answer_apart
         agent.prompt_follows = False
-        response = agent.turn(args.prompt)
+        response = agent.turn(args.prompt, piped=piped)
         if args.result is not None:
             args.result.update(
                 {
@@ -3592,12 +3804,75 @@ def _run_text(options: RuntimeOptions) -> int:
     return code
 
 
+# How long a pipe that nobody writes to is waited for. A script that starts Cagentic often leaves
+# one open, and closes it only when Cagentic has ended.
+_PIPE_PATIENCE = 3.0
+
+
+class _Piped:
+    """The text that comes through the pipe with a question: `git diff | cagentic -p "…"`.
+
+    It was left alone, without a word, so the model answered about a diff it had never seen. Read
+    from the start on, while the model is being looked for, so that waiting costs little.
+    """
+
+    def __init__(self) -> None:
+        self._began = time.monotonic()
+        self._caught = processes.Capture()
+        self._begun, self._over = threading.Event(), threading.Event()
+        self._text = True  # until a piece comes that is none
+        try:
+            source = None if ui.keyboard_attached() or sys.stdin is None else sys.stdin.fileno()
+        except (OSError, ValueError):
+            source = None  # closed, or not one to read from
+        if source is None:
+            self._begun.set()
+            self._over.set()
+        else:
+            threading.Thread(target=self._read, args=(source,), daemon=True).start()
+
+    def _read(self, source: int) -> None:
+        # Not through sys.stdin: a thread that still waits in there at the end crashes Python.
+        try:
+            while block := os.read(source, 65536):
+                self._text = self._text and b"\0" not in block
+                self._caught.add(block)
+                self._begun.set()
+        except OSError:
+            pass  # the other program is gone; what it wrote counts
+        self._begun.set()
+        self._over.set()
+
+    def text(self) -> str:
+        """All of it, "" if there is none. Raises ValueError when it isn't text."""
+        if not self._begun.wait(max(0.0, self._began + _PIPE_PATIENCE - time.monotonic())):
+            # Somebody at a terminal typed that pipe, and tests or a build take their time. In a
+            # script it may just as well be one that is only open.
+            if not (sys.stderr and sys.stderr.isatty()):
+                ui.warn(
+                    f"Nothing came through the pipe within {_PIPE_PATIENCE:.0f} s, so the question "
+                    f"goes without it. If there is nothing to pass on, add: < {os.devnull}"
+                )
+                return ""
+            ui.meta("waiting for what comes through the pipe · Ctrl-C stops")
+        while not self._over.wait(0.5):
+            pass  # in short waits: on Windows Ctrl-C can't end a long one
+        if not self._text:
+            raise ValueError(
+                "What came through the pipe isn't text. Name the file in the question instead, "
+                "like @photo.png"
+            )
+        return self._caught.text().strip("\n")
+
+
 def _run_terminal(options: RuntimeOptions) -> int:
     """Settle which model this run talks to and get its engine going, then run it.
 
     A chat used to open on any name at all, installed or not, and then every message failed. When
     nothing was running the program waited ten seconds, said "Is `ollama serve` running?" and quit.
     """
+    if options.prompt is not None:
+        options.piped = _Piped()
     try:
         return _choose_and_run(options)
     finally:
@@ -3669,6 +3944,8 @@ def _run_json(options: RuntimeOptions) -> int:
         result["events"] = events
     if errors:
         result["errors"] = errors
+        if code:
+            result.setdefault("error", errors[-1])
     _json(result)
     return code
 
@@ -3715,6 +3992,7 @@ def _save_setup(
     *,
     dry_run: bool,
     output_format: str,
+    warning: str = "",
 ) -> int:
     payload = {
         "ok": True,
@@ -3722,6 +4000,10 @@ def _save_setup(
         "config": str(config.config_path()),
         "changes": changes,
     }
+    if warning and output_format == "json":
+        payload["warning"] = warning
+    elif warning:
+        ui.warn(warning)
     if dry_run:
         if output_format == "json":
             _json(payload)
@@ -3790,7 +4072,12 @@ _DEBUG_ACTIVE = False
     prog_name="cagentic",
     message="%(prog)s %(version)s",
 )
-@click.option("-p", "--prompt", callback=_nonempty, help="Send one prompt and exit.")
+@click.option(
+    "-p",
+    "--prompt",
+    callback=_nonempty,
+    help="Send one prompt, with the text that is piped in, and exit.",
+)
 @_runtime_options
 @click.option("--doctor", is_flag=True, help="Run diagnostics and exit.")
 @click.option("--sessions", is_flag=True, help="List saved conversations and exit.")
@@ -4004,7 +4291,7 @@ def run_command(
     dry_run: bool,
     output_format: str,
 ) -> int:
-    """Send PROMPT once and exit; use -- before prompts beginning with '-'."""
+    """Send PROMPT once, with the text that is piped in; use -- before prompts beginning with '-'."""
     options = RuntimeOptions(
         mode="run",
         model=model,
@@ -4190,7 +4477,19 @@ def setup_command(
         raise click.UsageError(
             "pass at least one setup option, or use --interactive to be prompted"
         )
-    return _save_setup(cfg, changes, dry_run=dry_run, output_format=output_format)
+    warning = ""
+    if model is not None:
+        try:
+            with contextlib.redirect_stdout(sys.stderr):  # where the look is shown
+                cfg["model"], warning = model_choice.for_later(model, cfg)
+        except model_choice.CannotChat as exc:
+            message = f"{model_choice.in_one_line(exc, exc.outside)}. No settings were changed"
+            if output_format == "json":
+                _json({"ok": False, "error": message})
+            else:
+                ui.error(message)
+            return 1
+    return _save_setup(cfg, changes, dry_run=dry_run, output_format=output_format, warning=warning)
 
 
 @cli.command("login")

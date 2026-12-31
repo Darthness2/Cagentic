@@ -195,6 +195,8 @@ class TestWhatIsTypedArrives(unittest.TestCase):
             self.ta._keys("\r")
             typed("\xe0", "H")  # up
             self.assertEqual(self.ta.partial_buffer(), "àà b\U0001f600")
+            typed(*"a\rb\ud83d\ude00\r")  # pasted
+            self.assertEqual(self.ta.partial_buffer(), "àà b\U0001f600a\nb\U0001f600\n")
 
     @unittest.skipIf(os.name == "nt", "reads a pseudo terminal")
     def test_a_letter_may_arrive_in_two_parts(self) -> None:

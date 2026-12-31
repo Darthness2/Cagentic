@@ -7,19 +7,26 @@ was gone as soon as the app refreshed its list, and a deleted chat came back.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import sqlite3
+import subprocess
+import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 import pytest
 
-from cagentic import cli, sessions, storage
+from cagentic import cli, processes, projects, sessions, storage
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
+from cagentic.engine import CLOSED, CLOSED_AT_ONCE
 from cagentic.gateway import Gateway
+from cagentic.tasks import TaskGraph
 
 
 class ScriptedClient:
@@ -332,6 +339,38 @@ def test_a_name_given_while_the_title_is_written_stays(home, where, which):
     assert said(chat_id) == ["the first words of a chat", "re: the first words of a chat"]
 
 
+def test_a_reply_that_ends_while_its_chat_is_being_named_is_stored(home, monkeypatch):
+    # A name is saved by a thread of its own. What the reply added while that was writing to the
+    # disk counted as stored: after a restart the chat ended with the question.
+    client = ScriptedClient()
+    gw = make_gateway(home, client)
+    chat_id, asked, go = gw.session["id"], threading.Event(), threading.Event()
+    answer, note = client.chat_stream_assembled, sessions.note
+
+    def wait_first(*args, **kwargs):
+        asked.set()
+        assert go.wait(5)
+        yield from answer(*args, **kwargs)
+
+    def the_reply_ends_meanwhile(session, **fields):
+        note(session, **fields)
+        go.set()
+        deadline = time.monotonic() + 5
+        while gw.engine.messages[-1]["role"] != "assistant" and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    monkeypatch.setattr(client, "chat_stream_assembled", wait_first)
+    turn = threading.Thread(target=say, args=(gw, "what is a monad?"))
+    turn.start()
+    assert asked.wait(5)
+    monkeypatch.setattr(sessions, "note", the_reply_ends_meanwhile)
+    gw.rename_chat(chat_id, "My name for it")
+    turn.join(5)
+
+    assert said(chat_id) == ["what is a monad?", "re: what is a monad?"]
+    assert sessions.load(chat_id)["title"] == "My name for it"
+
+
 def test_a_long_turn_is_stored_step_by_step(home):
     """Closed or killed in the middle of a long job, the app had kept nothing of it."""
 
@@ -359,6 +398,94 @@ def test_a_long_turn_is_stored_step_by_step(home):
     assert client.stored == [[*before, "user"], [*before, "user", "assistant", "tool"]]
 
 
+@pytest.mark.parametrize("steps", [0, 1])
+def test_a_reply_that_ended_with_the_app_says_so(home, monkeypatch, steps):
+    """After a crash, or with the power gone, the question stood there without a word below it, or a
+    job that looked done after its first step."""
+    left: list[str] = []  # what is on the disk while the model is asked
+
+    class Looks(ScriptedClient):
+        def chat_stream_assembled(self, model, messages, *_args, **_kwargs):
+            left.append(storage.text("sessions", chat_id) or "")
+            answer = {"role": "assistant", "content": "Looking."}
+            if len(left) <= steps:
+                call = {"function": {"name": "list_dir", "arguments": {"path": "."}}}
+                answer["tool_calls"] = [call]
+            yield "done", {"message": answer}
+
+    gone = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE, text=True)
+    with monkeypatch.context() as there:
+        there.setattr(sessions, "_this_program", lambda: [gone.pid, processes.born(gone.pid)])
+        gw = make_gateway(home, Looks())
+        chat_id = gw.session["id"]
+        say(gw, "look around")
+    assert "answering" not in sessions.load(chat_id)
+    storage.edit("sessions", chat_id, lambda _now: [(chat_id, left[-1], 1.0)])
+
+    def ending(gw: Gateway) -> dict:
+        return gw.load_chat(chat_id)["messages"][-1].get("ending", {})
+
+    # Another program is still at it, the terminal for instance.
+    assert not ending(make_gateway(home))
+
+    gone.communicate("\n")
+    gw = make_gateway(home)
+    # What has begun can go on, with "Continue". Without a word of it, it is asked again.
+    assert ending(gw) == (CLOSED if steps else CLOSED_AT_ONCE)
+    say(gw, "go on", chat_id)
+    roles = [m["role"] for m in sessions.load(chat_id)["messages"]]
+    step = ["assistant", "tool"] * steps
+    assert roles == ["user", *step, "assistant", "user", "assistant"]
+
+    storage.edit("sessions", chat_id, lambda _now: [(chat_id, left[-1], 1.0)])
+    agent, resumed = Agent(ScriptedClient(), "test-model", home), sessions.load(chat_id)
+    cli._open_stored(resumed, agent)
+    assert resumed["messages"][-1]["ending"]["text"].startswith("Cagentic was closed")
+
+
+def test_the_steps_of_an_edited_message_are_stored_too(home):
+    """Half an hour of work on a message that was edited was gone when the app was killed, where
+    the steps of any other message were kept."""
+    left: list[str] = []  # what is on the disk while the model is asked
+
+    class Looks(ScriptedClient):
+        def chat_stream_assembled(self, model, messages, *_args, **_kwargs):
+            left.append(storage.text("sessions", chat_id) or "")
+            answer = {"role": "assistant", "content": f"Look {len(left)}."}
+            if len(left) == 2:
+                call = {"function": {"name": "list_dir", "arguments": {"path": "."}}}
+                answer["tool_calls"] = [call]
+            yield "done", {"message": answer}
+
+    gw = make_gateway(home, Looks())
+    chat_id = gw.session["id"]
+    say(gw, "look around")
+    gw.edit_and_resend(0, "look there", lambda *_event: None)
+
+    # Without a word of the new answer, the chat as it was is the one to keep.
+    assert [m["content"] for m in json.loads(left[1])["messages"]] == ["look around", "Look 1."]
+    # Killed after the first step: the edit and its step are there, and the reply before it.
+    storage.edit("sessions", chat_id, lambda _now: [(chat_id, left[2], 1.0)])
+    kept = json.loads(left[2])["messages"]
+    assert [m["role"] for m in kept] == ["user", "assistant", "tool"]
+    gw = make_gateway(home)
+    assert gw.load_chat(chat_id)["messages"][0]["content"] == "look there"
+    shown = gw.show_version(kept[0]["_id"], 0)["messages"]
+    assert [m["content"] for m in shown] == ["look around", "Look 1."]
+
+    # The terminal's /edit and /retry.
+    agent, session = Agent(ScriptedClient(), "test-model", home), sessions.load(chat_id)
+    agent.load_messages(session["messages"])
+    replaced = agent.messages, 1
+    agent.load_messages([{"role": "user", "content": "retried", "_id": "new"}])
+    cli._autosave(session, agent, answering=True, replaced=replaced)
+    assert said(chat_id) == ["look around", "Look 1."]
+    agent.messages.append({"role": "assistant", "content": "Working."})
+    cli._autosave(session, agent, answering=True, replaced=replaced)
+    assert said(chat_id) == ["retried", "Working."]
+    assert sessions.load(chat_id)["messages"][0]["_versions"]["at"] == 2
+
+
 def test_a_chat_that_cannot_be_saved_says_so_and_can_go_on(home, monkeypatch):
     gw = make_gateway(home)
     other = seed("one", "1")
@@ -371,6 +498,13 @@ def test_a_chat_that_cannot_be_saved_says_so_and_can_go_on(home, monkeypatch):
         events = say(gw, "hi", chat_id)
         assert ("warn", {"text": gateway_module.NOT_SAVED}) in events
         assert "error" not in [kind for kind, _data in events]  # the reply itself is fine
+    unsaved = gw.session["id"]
+    gw.new_chat()  # it stood in no list then, and there was no way back to it
+    assert [(c["id"], c["title"], c["turns"]) for c in gw.list_chats()] == [
+        (unsaved, "hi", 1),
+        (other, "Seeded", 1),
+    ]
+    assert [m["content"] for m in gw.load_chat(unsaved)["messages"]] == ["hi", "re: hi"]
     monkeypatch.undo()
     os.environ["XDG_CONFIG_HOME"] = str(home / "config")
 
@@ -378,6 +512,17 @@ def test_a_chat_that_cannot_be_saved_says_so_and_can_go_on(home, monkeypatch):
     say(gw, "again", other)
     assert said(gw.session["id"]) == ["hi", "re: hi", "again", "re: again"]
     assert said(other) == ["one", "1", "hi", "re: hi", "again", "re: again"]
+
+
+@pytest.mark.parametrize(
+    "failed",
+    [sqlite3.OperationalError("database or disk is full"), OSError(28, "No space left on device")],
+)
+def test_a_disk_that_is_almost_full_is_told_as_that(home, failed):
+    """There is still room for the few bytes that are tried, and there was none for a chat."""
+    assert storage.cannot_save() == ""
+    assert gateway_module._in_plain_words(failed).startswith("Your disk is full")
+    assert "disk" not in gateway_module._in_plain_words(ValueError("something else"))
 
 
 def test_half_of_an_emoji_does_not_stop_a_chat_from_being_saved(home):
@@ -592,6 +737,27 @@ def test_a_deleted_chat_leaves_no_copy_behind(home):
     assert left == []
 
 
+def test_one_deleted_chat_is_gone_from_the_file_without_writing_all_of_it_anew(home):
+    """Every deleted chat had the whole file written again, over a second with a year of chats and
+    photos in it, and until then no reply could be stored."""
+    gw, file = make_gateway(home), storage.database_path()
+    small, large, _kept = (seed(f"SECRET {n} " + "x" * n, "ok") for n in (5_000, 900_000, 900_000))
+    old = seed("WORDS an older version only marked as free")
+    with contextlib.closing(sqlite3.connect(file)) as db, db:
+        db.execute("PRAGMA secure_delete=OFF")
+        db.execute("DELETE FROM objects WHERE key=?", (old,))
+    sessions._path(old).unlink()
+    assert b"WORDS an older" in file.read_bytes()
+    gw.delete_chat(seed("the first one cleans up after that"))
+    assert b"WORDS an older" not in file.read_bytes()
+    size = file.stat().st_size
+
+    gw.delete_chat(small)
+    assert b"SECRET 5000 " not in file.read_bytes() and file.stat().st_size == size
+    gw.delete_chat(large)
+    assert b"SECRET 900000 " in file.read_bytes() and file.stat().st_size < size * 0.7
+
+
 # -- names ---------------------------------------------------------------------------
 
 
@@ -733,6 +899,55 @@ def test_a_record_in_another_shape_does_not_take_the_others_with_it(home):
 # -- another program has the file ----------------------------------------------------
 
 
+def test_the_list_reads_only_the_chats_that_changed(home, monkeypatch):
+    """It read every chat at each start and after each reply. Fifty with pictures in them are
+    250 MB, and the window stayed empty for seconds."""
+    for name in ("one", "two", "three"):
+        chat = sessions.make("m", title=name)
+        chat |= {"id": name, "messages": [{"role": "user", "content": f"about {name}"}]}
+        sessions.save(chat)
+    known = sessions.list_all()
+    assert [(c["title"], c["turns"]) for c in known] == [("three", 1), ("two", 1), ("one", 1)]
+
+    read, really = [], sessions._read
+    monkeypatch.setattr(
+        sessions, "_read", lambda key, stored: (read.append(key), really(key, stored))[1]
+    )
+    from_files: list[Path] = []
+    monkeypatch.setattr(storage, "_from_file", from_files.append)
+    storage._MIGRATED.clear()  # as at the next start
+    assert sessions.list_all() == known
+    assert read == [] and from_files == []
+
+    chat = sessions.load("one")
+    chat["messages"].append({"role": "user", "content": "more"})
+    sessions.save(chat)
+    read.clear()
+    assert [(c["title"], c["turns"]) for c in sessions.list_all()][0] == ("one", 2)
+    assert read == ["one"]
+    sessions.delete("two")
+    assert b"two" not in storage.database_path().read_bytes(), "nor what is kept for the list"
+    assert [c["title"] for c in sessions.list_all()] == ["one", "three"]
+
+
+def test_the_list_is_right_after_an_older_version_was_used(home):
+    """0.7.0 knows nothing of what is kept for the list. It writes the chats, and that is all."""
+    chats = [sessions.make("m", title=name) for name in ("one", "two")]
+    for chat in chats:
+        sessions.save(chat)
+    assert {c["title"] for c in sessions.list_all()} == {"one", "two"}
+    renamed = {**chats[0], "title": "renamed in 0.7.0"}
+    with contextlib.closing(sqlite3.connect(storage.database_path())) as db, db:
+        db.execute(
+            """INSERT INTO objects(namespace,key,payload,updated_at) VALUES('sessions',?,?,?)
+               ON CONFLICT(namespace,key) DO UPDATE SET
+                 payload=excluded.payload, updated_at=excluded.updated_at""",
+            (renamed["id"], json.dumps(renamed), renamed["updated_at"]),
+        )
+        db.execute("DELETE FROM objects WHERE key=?", (chats[1]["id"],))
+    assert [c["title"] for c in sessions.list_all()] == ["renamed in 0.7.0"]
+
+
 def test_a_reply_is_saved_even_when_its_file_is_locked(home, monkeypatch):
     gw = make_gateway(home)
 
@@ -759,3 +974,24 @@ def test_a_chat_whose_file_is_locked_is_not_half_deleted(home, monkeypatch):
 
     assert "Another program" in result["error"]
     assert said(chat_id) == ["one", "1"]
+
+
+def test_a_project_or_a_task_whose_file_is_locked_is_not_half_deleted(home, monkeypatch):
+    """Gone from the list, with its file left behind, it was imported again at the next start."""
+    gw = make_gateway(home)
+    project = projects.create("Paint")["id"]
+    graph = TaskGraph()
+    task = graph.create("Buy a brush").id
+
+    def locked(*_args, **_kwargs):
+        raise PermissionError("in use by another process")
+
+    monkeypatch.setattr(projects.Path, "unlink", locked)
+    assert "Another program" in gw.delete_project(project)["error"]
+    assert not graph.delete(task)
+    assert projects.load(project) and graph.get(task)
+    monkeypatch.undo()
+    os.environ["XDG_CONFIG_HOME"] = str(home / "config")
+    assert "error" not in gw.delete_project(project) and graph.delete(task)
+    storage._MIGRATED.clear()  # as after a restart
+    assert not projects.list_all() and not TaskGraph().list()

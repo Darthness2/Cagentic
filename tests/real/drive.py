@@ -43,8 +43,9 @@ def serve(port: int) -> None:
     """The app without its window, as `desktop.py` runs it. "quit" on stdin is the tray's Quit."""
     import logging
 
-    from cagentic import cli, config
+    from cagentic import cli, config, magnitude
 
+    magnitude.Engine.REST = 10.0  # it ends after some minutes without anything to do: sooner here
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
@@ -640,10 +641,56 @@ def deleting(app: App) -> None:
     look(bool(refused) and refused[0][0] == 409, f"deleting the model that writes: {refused[:1]}")
 
 
+def two_names(app: App) -> None:
+    """What `ollama cp` made is the same file, which Ollama has in memory once."""
+    import requests
+
+    folder, copy = models_folder(), "my-copy:latest"
+    ollama = "http://127.0.0.1:11434/api/copy"
+    made = requests.post(ollama, json={"source": SMALL, "destination": copy}, timeout=30)
+    app.ask("/api/models/load", {"model": SMALL})
+    wait(lambda: app.loaded().get(SMALL, {}).get("state") == "loaded", 60)
+    app.ask("/api/model", {"model": copy})
+    seen = app.chat("Say hello in one word.")
+    held = app.loaded()
+    look(any(k == "delta" for _, k, _ in seen), f"{made.status_code}, it answers: {ending(seen)}")
+    look(len(held) == 1 and copy in json.dumps(held), f"and is in memory once: {held}")
+    before = files(folder)
+    status, answer, took = app.ask("/api/models/delete", {"model": copy})
+    look(
+        status == 200 and SMALL in str(answer.get("settings", {}).get("model")),
+        f"one name deleted: {status} in {took:.1f} s, {answer.get('error')}, goes on with"
+        f" {answer.get('settings', {}).get('model')}",
+    )
+    freed = sum(before.values()) - sum(files(folder).values())
+    look(freed < 1e6, f"which frees {freed / 1e6:.1f} MB")
+    seen = app.chat("And goodbye.")
+    look(any(k == "delta" for _, k, _ in seen), f"the other name still answers: {ending(seen)}")
+
+
+def ollama_says(lines: int = 40) -> str:
+    """The end of Ollama's own log."""
+    log = WORK / "ollama.log"
+    if WINDOWS:
+        log = Path(os.environ.get("LOCALAPPDATA", "")) / "Ollama" / "server.log"
+    elif MAC:
+        log = Path.home() / ".ollama" / "logs" / "server.log"
+    try:
+        return "\n".join(log.read_text("utf-8", "replace").splitlines()[-lines:])
+    except OSError as exc:
+        return f"no log: {exc}"
+
+
 def the_terminal(app: App) -> None:
     for args in (["--doctor", "--json"], ["-p", "Say hello in one word.", "--json"]):
         began = time.monotonic()
-        done = run(sys.executable, "-m", "cagentic", *args, timeout=400)
+        try:
+            done = run(sys.executable, "-m", "cagentic", *args, timeout=150)
+        except subprocess.TimeoutExpired as exc:
+            # The tiny model writes "Hello, Hello, …" without end about once in 500 answers.
+            look(False, f"cagentic {' '.join(args)} goes on: {exc.stdout!r} {exc.stderr!r}")
+            say(ollama_says())
+            continue
         try:
             json.loads(done.stdout)
             fine = True
@@ -690,6 +737,8 @@ def the_second_engine(app: App) -> None:
     seen = app.chat("Say hello in one word.")
     look(any(k == "delta" for _, k, _ in seen), f"back to Ollama: {ending(seen)}")
     look(BIG not in app.loaded(), f"and Magnitude's model made room: {list(app.loaded())}")
+    ended = wait(lambda: not processes("magnitude"), 60)
+    look(ended is not None, f"with nothing to do it ends: {ended} s, {processes('magnitude')}")
 
     before = files(home / "models")
     app.ask("/api/models/pull", {"model": BIG_TOO})
@@ -747,7 +796,7 @@ def main(part: str = "") -> None:
         end_ollama()  # the installer's
         the_password_is_entered()
         have_ollama()
-        steps = (first_model, in_and_out, stopping, ollama_dies, half_a_model, deleting)
+        steps = (first_model, in_and_out, stopping, ollama_dies, half_a_model, deleting, two_names)
         for what in (*steps, the_terminal, the_second_engine, the_end):
             step(what)
 

@@ -10,7 +10,9 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -18,7 +20,7 @@ import pytest
 sync_api = pytest.importorskip("playwright.sync_api")
 
 from cagentic import gateway as gateway_module  # noqa: E402
-from cagentic import memory, skills  # noqa: E402
+from cagentic import memory, projects, reminders, skills  # noqa: E402
 from cagentic.agent import Agent  # noqa: E402
 from cagentic.gateway import Gateway  # noqa: E402
 
@@ -50,7 +52,7 @@ def pg(gw):
         browser = p.chromium.launch(executable_path=exe)
         page = browser.new_page()
         page.goto(f"http://127.0.0.1:{gw.port}/")
-        page.wait_for_selector("#input")
+        page.wait_for_selector("#input:enabled")
         until(lambda: page.evaluate("state.bootReady"))
         yield page
         browser.close()
@@ -130,6 +132,29 @@ def test_instructions_that_could_not_be_saved_are_kept(gw, pg):
     until(lambda: gw.get_settings()["system_prompt"] == "Answer in Dutch.")
 
 
+def test_what_was_typed_last_outlives_the_window(gw, pg):
+    """These boxes save when they are left. A window that was closed with the cursor in one lost it."""
+    project = projects.create("Garden")
+    pg.reload()
+    pg.wait_for_selector("#input:enabled")
+    pg.evaluate("openSettings('general')")
+    pg.fill("#setName", "Nora")
+    pg.reload()
+    until(lambda: gw.get_settings()["user_name"] == "Nora")
+    pg.wait_for_selector("#input:enabled")
+    pg.evaluate("openSettings('personalization')")
+    pg.click("#setSysPrompt")
+    pg.keyboard.type("Answer in one line.")
+    pg.reload()
+    until(lambda: gw.get_settings()["system_prompt"] == "Answer in one line.")
+    pg.wait_for_selector("#input:enabled")
+    pg.evaluate("id => showProjectConfig(id)", project["id"])
+    pg.click("#projConfigPrompt")
+    pg.keyboard.type("Metric units.")
+    pg.goto("about:blank")
+    until(lambda: projects.load(project["id"])["system_prompt"] == "Metric units.")
+
+
 def test_instructions_that_are_too_long_say_they_were_cut(pg):
     pg.evaluate("openSettings('personalization')")
     pg.focus("#setSysPrompt")
@@ -174,17 +199,49 @@ def test_a_page_that_can_not_open_says_why_and_how_to_go_on(gw, pg, monkeypatch)
 
 def test_after_erasing_everything_settings_lists_nothing(gw, pg):
     memory.remember("Sam has a cat named Miso")
+    reminders.add("Pay the rent", due_at=time.time() - 60)
     send(pg, "hi there")
     pg.wait_for_selector(".msg-body:has-text('Hello from the fake model.')", timeout=15000)
     pg.evaluate("openSettings('personalization')")
     pg.wait_for_selector("#stMemList:has-text('Miso')", timeout=5000)
+    pg.click("#stTab-notifications")
+    pg.wait_for_selector("#stReminders:has-text('Pay the rent')", timeout=5000)
+    pg.evaluate("lookAtNotices()")
+    sync_api.expect(pg.locator("#noticeWrap")).to_be_visible()
     pg.click("#stTab-data")
     pg.click("#stEraseAll")
     pg.click("#confirmOk")
     pg.wait_for_selector("#settingsStatus:has-text('All data erased')", timeout=5000)
+    # The bell and the list went on for up to half a minute with what was gone.
+    until(lambda: "Pay the rent" not in pg.inner_text("#stReminders"))
+    sync_api.expect(pg.locator("#noticeWrap")).to_be_hidden()
+    pg.click("#stDeleteAll")  # it asked "Delete all 0 chats?"
+    sync_api.expect(pg.locator("#settingsStatus")).to_have_text("There are no chats to delete.")
     pg.click("#stTab-personalization")
     pg.wait_for_selector("#stMemList:has-text('Nothing yet')", timeout=5000)
     assert "Miso" not in pg.inner_text("#stMemList")
+
+
+def test_a_list_that_could_not_be_read_says_so_and_can_be_asked_again(gw, pg, monkeypatch):
+    # "Loading…" stood there for good, also when the answer had been an error.
+    def full(*_a):
+        raise OSError("The disk is full.")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(gw, "memory_overview", full)
+        broken.setattr(gw, "planned", full)
+        pg.evaluate("openSettings('notifications')")
+        for box in ("#stReminders", "#stRoutines"):
+            until(lambda box=box: pg.inner_text(box).endswith("Try again"))
+        pg.click('.st-tab[data-pane="personalization"]')
+        for box in ("#stMemList", "#stSkillList"):
+            until(lambda box=box: pg.inner_text(box).endswith("Try again"))
+    pg.click("#stMemList button")
+    until(lambda: pg.inner_text("#stMemList").startswith("Nothing yet"))
+    # The button that was pressed is gone; the keyboard stays in Settings.
+    assert pg.evaluate("document.activeElement.dataset.pane") == "personalization"
+    pg.click('.st-tab[data-pane="notifications"]')
+    until(lambda: pg.inner_text("#stReminders").startswith("No reminders"))
 
 
 def test_a_refused_memory_edit_keeps_what_was_typed(gw, pg):
@@ -209,9 +266,11 @@ def test_what_a_switch_says_is_what_happens(gw, pg):
     gw.update_settings({"tool_groups": {"reminders": True}})
     pg.evaluate("openSettings('notifications')")
     until(lambda: "Ask for one in a chat" in pg.inner_text("#stReminders"))
-    # Nothing looks at the schedule, so there is nothing to notify about.
+    # Without the schedule there is still a long reply that is done, or waits for an answer.
     pg.eval_on_selector("#setProactive", "e=>e.click()")
-    until(lambda: pg.is_disabled("#setDesktopNotifications"))
+    until(lambda: gw.get_settings()["proactive_enabled"] is False)
+    until(lambda: pg.evaluate("state.settings.proactive_enabled===false"))
+    assert pg.is_enabled("#setDesktopNotifications")
     # No voices on the device: the sample said nothing and gave no reason.
     pg.click("#stTab-voice")
     # The browser tells of its voices when it has got round to them, in the middle of this on a slow
@@ -219,15 +278,38 @@ def test_what_a_switch_says_is_what_happens(gw, pg):
     pg.evaluate("voices=[]; speechSynthesis.onvoiceschanged=null; loadVoices=()=>{}")
     pg.click("#stVoiceTest")
     pg.wait_for_selector("#settingsStatus.error:has-text('no voices')", timeout=5000)
-    # Every voice can be picked, not only the English ones.
+    # Every voice can be picked, not only the English ones, and the list says which ones send what
+    # they read to a company.
     pg.evaluate(
-        "voices=[{name:'Xander',lang:'nl-NL'},{name:'David',lang:'en-US'}]; populateVoiceSelect()"
+        "voices=[{name:'Google Deutsch',lang:'de-DE',localService:false},"
+        "{name:'Anna',lang:'de-DE',localService:true},{name:'Xander',lang:'nl-NL',localService:true},"
+        "{name:'Google UK English Female',lang:'en-GB',localService:false},"
+        "{name:'David',lang:'en-US',localService:true}]; populateVoiceSelect()"
     )
     assert pg.locator("#setVoice option").all_inner_texts() == [
         "Auto",
-        "David \u2014 en-US",
-        "Xander \u2014 nl-NL",
+        "Google UK English Female, online",
+        "David",
+        "Xander",
+        "Anna",
+        "Google Deutsch, online",
     ]
+    sync_api.expect(pg.locator("#stVoiceOnline")).to_be_visible()
+    # Auto speaks the language of the reply, with a voice that keeps the text on this computer.
+    picked = pg.evaluate("""() => ['The weather is fine and you can go for a walk.',
+        'Das Wetter ist schön und du kannst mit dem Hund auf die Wiese.',
+        'Het weer is mooi en je kunt met de hond naar het park.',
+        'Hava çok güzel ve bugün bir yürüyüş için uygun.', 'OK'].map(t => pickVoice(t).name)""")
+    assert picked == ["David", "Anna", "Xander", "David", "David"]
+    pg.evaluate("voices=voices.filter(isOnlineVoice); populateVoiceSelect()")
+    assert pg.evaluate("pickVoice('The weather is fine and you can go.')") is None
+    pg.click("#stVoiceTest")
+    pg.wait_for_selector("#settingsStatus.error:has-text('only online voices')", timeout=5000)
+    # Without the web tools nothing on the empty chat offers to search the web.
+    looking = pg.locator(".qcard:has-text('Look something up')")
+    assert looking.count() == 1
+    pg.evaluate("saveSetting({tool_groups:{web:false}})")
+    sync_api.expect(looking).to_have_count(0)
     # Without suggestions the empty chat doesn't point at any.
     pg.click("#closeSettings")
     sync_api.expect(pg.locator("#starterPromptsTitle")).to_be_visible()
@@ -274,6 +356,41 @@ def test_a_notice_stays_for_the_pointer_and_goes_with_a_click(pg):
     pg.keyboard.press("Enter")
     sync_api.expect(pg.locator("#appToast.show")).to_have_text("It is back.")
     assert pg.evaluate("document.activeElement.id") == "input"
+
+
+def test_a_notice_keeps_off_the_message_box_in_a_small_window(pg):
+    """As narrow as the side panel, it lay over the box for eight seconds and took the clicks."""
+
+    def apart():
+        return pg.evaluate(
+            "() => { const [a, b] = ['#appToast.show', '#cmdBox'].map("
+            "s => document.querySelector(s).getBoundingClientRect());"
+            " return a.height > 40 && (a.bottom <= b.top || a.top >= b.bottom); }"
+        )
+
+    pg.set_viewport_size({"width": 420, "height": 500})
+    pg.evaluate("toast('A notice that says at some length what could be done. '.repeat(3), true)")
+    until(apart)
+    send(pg, "hello")  # and the box goes to the foot of the window, where the notice was
+    pg.wait_for_selector(".msg-row.assistant")
+    until(apart)
+
+
+def test_the_mouse_wheel_reaches_every_section_on_a_narrow_window(pg):
+    """In the side panel of Chrome the sections are a strip, and only clicking from one to the next
+    led to the last ones."""
+    pg.set_viewport_size({"width": 420, "height": 700})
+    pg.evaluate("openSettings('general')")
+    pg.hover(".st-tab.active")
+    strip = pg.locator(".st-tabs")
+    assert "at-end" not in strip.get_attribute("class")
+    pg.mouse.wheel(0, 2000)
+    sync_api.expect(strip).to_have_class("st-tabs scrolled at-end")
+    pg.locator(".st-tab", has_text="About").click(timeout=2000)
+    sync_api.expect(pg.locator("#stPaneTitle")).to_have_text("About")
+    pg.hover(".st-tab.active")
+    pg.mouse.wheel(0, -2000)
+    sync_api.expect(strip).to_have_class("st-tabs")
 
 
 def test_the_title_and_the_model_share_the_header_at_every_width(pg):
@@ -361,6 +478,41 @@ def test_a_question_hands_the_keyboard_back_to_settings(gw, pg):
     until(lambda: not pg.is_visible("#stTab-devices"))
 
 
+def test_a_switch_shows_its_state_in_a_contrast_theme(gw, pg):
+    # Windows takes every background away in those, and a switch that was on looked like one that was off.
+    browser = pg.context.browser.new_context(forced_colors="active")
+    page = browser.new_page()
+    page.goto(pg.url)
+    until(lambda: page.evaluate("state.bootReady"))
+    page.evaluate("openSettings('tools')")
+    drawn = [
+        page.evaluate(f"getComputedStyle(document.querySelector('{one} + span')).backgroundColor")
+        for one in ("#tg-files", "#setYolo")
+    ]
+    assert page.is_checked("#tg-files") and not page.is_checked("#setYolo")
+    assert drawn[0] != drawn[1]
+    chosen = "getComputedStyle(document.querySelector('.st-tab%s')).outlineStyle"
+    assert page.evaluate(chosen % ".active") == "solid"
+    assert page.evaluate(chosen % ":not(.active)") == "none"
+    browser.close()
+
+
+def test_a_look_chosen_in_one_tab_counts_in_the_other(gw, pg):
+    # The other tab kept its own, and the next change there put the first one back for both.
+    browser = pg.context.browser.new_context()
+    one, two = browser.new_page(), browser.new_page()
+    for tab in (one, two):
+        tab.goto(pg.url)
+        until(lambda tab=tab: tab.evaluate("state.bootReady"))
+    look = "[document.documentElement.dataset.theme, document.documentElement.dataset.text]"
+    one.evaluate("applyTheme('light'); setPref('textSize','large')")
+    until(lambda: two.evaluate(look) == ["light", "large"])
+    two.evaluate("setPref('codeWrap',true)")
+    one.reload()
+    assert one.evaluate(look) == ["light", "large"]
+    browser.close()
+
+
 def test_the_look_stays_when_the_app_comes_up_on_another_port(gw, pg):
     # A browser keeps localStorage per port: after "Port" was changed, or when another program had
     # it, theme, text size and voice were back to how they came.
@@ -407,6 +559,16 @@ def test_acting_without_asking_is_asked_once_and_shown_everywhere(gw, pg):
     # The command does the same, so it shows the same.
     send(pg, "/yolo on")
     pg.wait_for_selector("#freeBadge", state="visible", timeout=5000)
+    # So does another window, such as the side panel in Chrome, as soon as somebody turns to it.
+    other = pg.context.browser.new_page()
+    other.goto(pg.url)
+    until(lambda: other.evaluate("state.bootReady"))
+    sync_api.expect(other.locator("#freeBadge")).to_be_visible()
+    pg.click("#freeBadge")
+    until(lambda: not on())
+    other.evaluate("dispatchEvent(new Event('focus'))")
+    sync_api.expect(other.locator("#freeBadge")).to_be_hidden()
+    other.close()
 
 
 def test_a_tool_says_what_it_still_needs(gw, pg, monkeypatch):
@@ -511,11 +673,67 @@ def test_a_server_is_set_up_and_looked_after_in_settings(gw, pg, tmp_path):
         gw.agent.state.mcp.shutdown()
 
 
+def test_a_mailbox_is_connected_and_looked_after_in_settings(gw, pg):
+    # The password had to be typed into a chat, where it stays.
+    from imap_stand_in import MailServer, mail
+
+    gw.update_settings({"tool_groups": {"life": True}})
+    pg.reload()
+    until(lambda: pg.evaluate("state.bootReady"))
+    pg.evaluate("openSettings('tools')")
+    needs, focus = pg.locator("#needs-life"), "document.activeElement.id"
+    sync_api.expect(needs).to_contain_text("aren\u2019t connected yet")
+    with MailServer() as server:
+        server.folders["INBOX"] = [mail(1, "Invoice")]
+        pg.click("[data-name='mailbox']")
+        assert pg.evaluate(focus) == "join-address"
+        pg.fill("#join-address", "me@example.test")
+        pg.fill("#join-host", f"127.0.0.1:{server.port}")
+        pg.fill("#join-password", "typo")
+        pg.press("#join-password", "Enter")
+        sync_api.expect(needs).to_contain_text("was not accepted", timeout=8000)
+        assert pg.input_value("#join-address") == "me@example.test", "nothing is typed twice"
+        assert pg.evaluate(focus) == "join-password"
+        pg.fill("#join-password", "app-password")
+        pg.press("#join-password", "Enter")
+        row = needs.locator(".st-mem-row")
+        sync_api.expect(row).to_contain_text("1 unread, checked today at ", timeout=8000)
+        assert "app-password" not in pg.content()
+        pg.click("[data-name='mailbox']")
+        assert pg.input_value("#join-password") == "", "and it isn't there for the next one"
+        pg.click("[data-do='account-cancel']")
+
+        server.people["me@example.test"] = "new-one"
+        pg.click("[data-do='account-read']")
+        sync_api.expect(row).to_contain_text("type the new one here", timeout=8000)
+        pg.fill(".st-mem-row input", "new-one")
+        pg.press(".st-mem-row input", "Enter")
+        sync_api.expect(row).to_contain_text("1 unread", timeout=8000)
+        assert pg.locator(".st-mem-row input").count() == 0
+
+        server.silent = True  # and Cancel doesn't wait for a server that says nothing
+        pg.click("[data-name='mailbox']")
+        pg.fill("#join-address", "you@example.test")
+        pg.fill("#join-host", f"127.0.0.1:{server.port}")
+        pg.fill("#join-password", "x")
+        pg.click("[data-do='account-add']")
+        sync_api.expect(needs).to_contain_text("Connecting", timeout=5000)
+        pg.click("[data-do='account-cancel']")
+        sync_api.expect(needs.locator(".st-join")).to_have_count(0, timeout=2000)
+        until(lambda: not gw._connecting)
+
+    pg.click("[data-do='account-remove']")
+    pg.click("#confirmOk")
+    sync_api.expect(row).to_have_count(0, timeout=5000)
+    sync_api.expect(needs).to_contain_text("aren\u2019t connected yet")
+
+
 def test_the_folder_is_chosen_in_settings(gw, pg, tmp_path):
     # It said "To use another one, ask for it in a chat" and let you copy the path.
     pg.evaluate("openSettings('general')")
     assert pg.inner_text("#stWorkspace") == str(tmp_path / "work")
     assert pg.is_visible("#stWorkspaceCopy") and not pg.is_visible("#stWorkspaceChange")
+    assert pg.is_visible("#stFolderElsewhere")  # or nobody finds where it is changed
 
     other = tmp_path / "work" / "Letters"
     other.mkdir()
@@ -622,6 +840,117 @@ def test_an_automatic_context_length_says_what_it_is(gw, pg):
     assert pg.get_attribute("#tnCtxRange", "aria-valuetext") == "Automatic, 8K tokens"
 
 
+def test_a_context_length_the_chosen_model_ignores_is_no_warning(gw, pg):
+    # "This leaves little room for the chat", in orange, right under "the context length doesn't
+    # apply to it": with a model of Magnitude, of LM Studio or in the cloud.
+    pg.evaluate("openSettings('tuning')")
+    hint = pg.locator("#tnCtxHint")
+    until(lambda: pg.evaluate("_tuneStatus") is not None)
+    show = "([s,n])=>{ ++_tuneAsk; _tuneStatus=s; state.settings.tuning.num_ctx=n; tnFill(); }"
+    pg.evaluate(show, [{"local": True, "model": "small:1b", "limits": {}}, 8192])
+    assert "little room" in hint.inner_text()
+    pg.evaluate(show, [{"local": False, "model": "hf:a/big.gguf"}, 8192])
+    assert hint.inner_text() == "Only for models that run with Ollama."
+    assert "pending" not in (hint.get_attribute("class") or "")
+
+
+def test_tuning_says_once_which_rows_count_for_the_model_in_use(gw, pg):
+    # With a model of Magnitude's chosen the card on top named two of the rows that don't count, the
+    # context length said so again in three lines, and the line below said it of all four: "These
+    # apply to every model that runs with Ollama". It was read three times.
+    pg.evaluate("openSettings('tuning')")
+    until(lambda: pg.evaluate("_tuneStatus") is not None)
+    # Read in the same moment it is set: Settings ask for themselves and for the models when they open,
+    # and on a busy computer those answers came in between, with the real model.
+    show = """([spec,local])=>{
+      ++_tuneAsk; _tuneStatus={local,model:spec,limits:{}}; state.settings.model=spec; tnFill();
+      const pane=document.querySelector('#stPane-tuning'), more=pane.querySelector('#tnMore');
+      const seen=what=>[...pane.querySelectorAll(what)].filter(el=>el.offsetParent);
+      more.open=false;
+      const rows=seen('.st-row').filter(r=>r.innerText.includes('Only for models that run with Ollama.'))
+        .map(r=>r.querySelector('label').textContent);
+      const said=seen('p').map(p=>p.innerText).join(' ');
+      more.open=true;
+      return {rows, two:said.includes('The other two are for models that run with Ollama'),
+        card:pane.querySelector('#tnLoaded').innerText, note:more.querySelector('.st-note').innerText}; }"""
+    for spec, card in (
+        ("magnitude:hf:a/b/c.gguf", "Magnitude runs this one, and sets its context length and"),
+        ("openai:gpt-5.5", "This is a cloud model."),
+    ):
+        said = pg.evaluate(show, [spec, False])
+        assert said["rows"] == ["Context length", "Keep the model loaded"]
+        assert said["card"].startswith(card) and not said["two"]
+        assert said["note"].endswith("Memory and speed are only for models that run with Ollama.")
+    said = pg.evaluate(show, ["small:1b", True])
+    assert said["rows"] == [] and said["two"]
+    assert "loads the model again with your next message" in said["note"]
+
+
+def test_the_menus_way_to_the_dials_is_called_what_the_page_is(gw, pg):
+    # "Model settings" opened a page called "Tuning", with another one called "Models" beside it.
+    link = pg.locator("#mmTuning")
+    name = link.text_content()
+    pg.evaluate("document.querySelector('#mmTuning').click()")
+    until(lambda: pg.locator("#stPane-tuning").is_visible())
+    assert pg.inner_text("#stPaneTitle") == name
+
+
+def test_a_shorter_context_is_no_advice_where_there_is_little_room_already(gw, pg):
+    # "A shorter context leaves more room on the card." and right below it, in the same orange, "this
+    # leaves little room for the chat": whoever followed the one got the other.
+    local = Local(pg)
+    pg.evaluate("openSettings('tuning')")
+    for context, said, helps in ((32768, "32K", True), (8192, "8K", False)):
+        local.loaded(context=context, cpu_percent=40)
+        until(lambda s=said: f"Loaded with {s} context" in local.says())
+        assert "40% of it runs on the processor" in local.says()
+        assert ("A shorter context leaves more room on the card." in local.says()) is helps
+
+
+def test_a_mixture_of_experts_partly_on_the_processor_is_no_warning(gw, pg):
+    # "Best for this computer", "Runs well", and then Tuning said of it, in orange, that it is slow.
+    local = Local(pg)
+    pg.evaluate("openSettings('tuning')")
+    for mixture in (True, False):
+        local.loaded(context=32768, cpu_percent=40, mixture=mixture)
+        until(lambda m=mixture: ("which suits this kind of model" in local.says()) is m)
+        assert "40% of it runs on the processor" in local.says()
+        assert ("That makes it slower" in local.says()) is not mixture
+        assert "A shorter context leaves more room on the card." in local.says()
+        orange = pg.evaluate("document.querySelector('#tnLoaded').classList.contains('pending')")
+        assert orange is not mixture
+
+
+def test_a_context_length_is_judged_while_it_is_typed(gw, pg):
+    # 32768 was typed, and neither the slider nor the words under the label moved until the keyboard
+    # left the field. Whether it counts could only be guessed.
+    local = Local(pg)
+    local.tuning |= {"limits": {"context": 262144, "parameters": {}}}
+    pg.evaluate("openSettings('tuning')")
+    until(lambda: "supports up to 256K" in pg.inner_text("#tnCtxHint"))
+    pg.click("#tn-num_ctx")
+
+    def shown() -> tuple[str, int]:
+        return pg.inner_text("#tnCtxHint"), pg.evaluate("tnStops()[+$('#tnCtxRange').value]")
+
+    pg.keyboard.type("4096")
+    until(lambda: "leaves little room" in shown()[0] and shown()[1] == 4096)
+    # An answer to something else doesn't put the saved one back.
+    pg.evaluate("tnFill()")
+    assert "leaves little room" in shown()[0] and shown()[1] == 4096
+    pg.keyboard.press("Control+a")
+    pg.keyboard.type("131072", delay=20)
+    until(lambda: "How much of the chat" in shown()[0] and shown()[1] == 131072)
+    assert pg.evaluate("document.activeElement.id") == "tn-num_ctx"
+    # Emptied, it is automatic again. What is no length at all changes nothing until it is left.
+    pg.keyboard.press("Control+a")
+    pg.keyboard.press("Delete")
+    until(lambda: "Automatic is" in shown()[0] and shown()[1] == 32768)
+    pg.keyboard.type("12")
+    pg.wait_for_timeout(500)
+    assert "Automatic is" in shown()[0] and shown()[1] == 32768
+
+
 def test_a_context_length_that_is_too_much_says_so_before_it_is_loaded(gw, pg):
     # 256K on a model that hardly fits said only "Saved", and minutes later the load failed.
     local = Local(pg)
@@ -692,10 +1021,15 @@ def test_tuning_says_how_the_model_is_loaded_now(gw, pg):
     )
     assert "too small" not in local.says() and "shorter context" not in local.says()
     pg.evaluate("state.settings.tuning.num_gpu=null")
-    local.loaded(cpu_percent=60)
+    local.loaded(cpu_percent=60, context=32768)
     assert "too small for all of it" in local.says() and "shorter context" in local.says()
     local.loaded(state="loading", waits_for="")
     assert local.says() == "Loading into memory\u2026"
+    local.loaded(state="loading", waits_for="", reload=True)
+    assert local.says() == (
+        "Loading into memory\u2026 This load still has the settings from before. "
+        "Your next message loads it again, with the ones you have now."
+    )
     local.rows, local.ollama = [], "stopped"
     local.look()
     assert "isn\u2019t running" in local.says()
@@ -807,11 +1141,25 @@ def test_a_provider_row_says_what_is_known_about_its_key(gw, pg, monkeypatch):
     known["http://localhost:1234/v1"] = providers.Cloud("works", models=lm_studio)
     pg.fill("#setOpenaiBase", "localhost:1234/v1")
     row.locator("[data-act=save-base]").click()
+    # The first time, "Not connected" stood there until the service had answered.
+    until(lambda: says.inner_text() == "Checking\u2026")
     until(lambda: says.inner_text() == "Connected to localhost:1234 \u00b7 2 models")
     assert asked == [("", "http://localhost:1234/v1")] and problem.inner_text() == ""
     assert not row.locator("[data-act=remove-key]").is_visible()
     # Switched off while it is checked, the button dropped the keyboard on the way.
     assert pg.evaluate("document.activeElement.dataset.act") == "save-base"
+    # It is started and closed all day long: opened again, Settings said "Connected" of one that is off.
+    known["http://localhost:1234/v1"] = providers.Cloud("unreachable", "Nothing answers there.")
+    pg.evaluate("closeSettings()")
+    pg.evaluate("openSettings('models')")
+    until(lambda: says.inner_text() == "Can\u2019t be reached")
+    # And before its first model it is at the right address.
+    known["http://localhost:1234/v1"] = providers.Cloud("empty", "It has no model yet.")
+    row.locator("[data-act=check]").click()
+    until(lambda: says.inner_text() == "No models yet")
+    assert pg.get_attribute("#setOpenaiBase", "aria-invalid") is None
+    assert problem.bounding_box()["y"] > pg.locator("#setOpenaiBase").bounding_box()["y"]
+    assert row.locator("[data-act=check]").is_visible()
 
 
 def test_a_service_of_ones_own_is_called_by_its_name_everywhere(gw, pg, monkeypatch):
@@ -897,6 +1245,13 @@ def test_a_number_in_tuning_changes_only_by_what_is_typed(gw, pg):
     pg.mouse.wheel(0, 60)
     pg.wait_for_timeout(100)
     assert port.input_value() == was
+    port.fill("9000")
+    port.press("Tab")
+    until(lambda: gw.config["gateway"]["port"] == 9000)
+    port.fill("")  # it said "Enter a port number", with the usual one written in the empty box
+    port.press("Tab")
+    until(lambda: gw.config["gateway"]["port"] == 8700)
+    assert port.input_value() == "8700"
 
 
 def test_a_comma_is_a_decimal_point_in_tuning(gw, pg):
@@ -937,6 +1292,43 @@ def test_a_number_that_is_too_large_is_told_the_limit(gw, pg):
     pg.fill("#tn-num_ctx", "12")
     pg.press("#tn-num_ctx", "Tab")
     until(lambda: "1,024 or more" in pg.inner_text(".st-field-error"))
+
+
+def test_a_save_that_takes_a_while_goes_on_saying_so(gw, pg, monkeypatch):
+    # "Saving…" went after two seconds like "Saved" does, while a silent address takes ten.
+    save = gw.update_settings
+    monkeypatch.setattr(gw, "update_settings", lambda data: (time.sleep(2.5), save(data))[1])
+    pg.evaluate("openSettings('models')")
+    pg.evaluate("void saveSetting({effort: 'high'})")
+    pg.wait_for_timeout(2100)
+    assert pg.inner_text("#settingsStatus") == "Saving\u2026"
+    until(lambda: pg.inner_text("#settingsStatus") == "Saved")
+
+
+def test_a_refused_number_waits_to_be_corrected(gw, pg):
+    # It went back to the old one, and the reason with it, as soon as the next box was saved: too
+    # fast to be read by somebody who changes a few in a row.
+    pg.evaluate("openSettings('tuning')")
+    pg.click("#tnMore > summary")
+    pg.fill("#tn-keep_recent", "9999")
+    pg.fill("#tn-top_k", "30")
+    pg.press("#tn-top_k", "Tab")
+    until(lambda: pg.evaluate("state.settings.tuning.top_k") == 30)
+    until(lambda: pg.inner_text("#settingsStatus") == "Saved")
+    wrong = pg.locator(".st-field-error")
+    assert wrong.all_inner_texts() == ["Enter a whole number from 4 to 200."]
+    assert pg.input_value("#tn-keep_recent") == "9999"
+    # The reset and the next time Settings opens show what is saved.
+    saved = str(gw.get_settings()["tuning"]["keep_recent"])
+    for back in ("closeSettings(); openSettings('tuning')", "$('#tnReset').click()"):
+        pg.fill("#tn-keep_recent", "9999")
+        pg.press("#tn-keep_recent", "Tab")
+        assert wrong.count() == 1
+        pg.evaluate(back)
+        if "Reset" in back:
+            pg.click("#confirmOk")
+        until(lambda: pg.input_value("#tn-keep_recent") == saved)
+        assert wrong.count() == 0
 
 
 def test_the_context_meter_comes_back_with_a_model(gw, pg):
@@ -999,3 +1391,253 @@ def test_a_service_chosen_in_another_window_is_named_in_this_one(gw, pg, monkeyp
     gw.update_settings({"openai_base_url": "localhost:1234/v1"})  # what the other window did
     pg.evaluate("loadModelCatalog()")  # as when this one gets the focus
     until(lambda: "runs at localhost:1234" in header.get_attribute("title"))
+
+
+class SmallOllama:
+    """An Ollama with one model, as far as Settings asks."""
+
+    def __enter__(self):
+        class Answers(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                body = {"version": "0.40.0", "models": []}
+                if self.path == "/api/tags":
+                    details = {"family": "llama", "quantization_level": "Q4_K_M"}
+                    body["models"] = [{"name": "small:1b", "size": 10**9, "details": details}]
+                data = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *_a):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Answers)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return f"127.0.0.1:{self.server.server_port}"
+
+    def __exit__(self, *_a):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def test_an_address_stays_as_it_was_typed_until_it_is_saved(gw, pg):
+    # The look at Ollama every few seconds put the saved address back as soon as the cursor was
+    # elsewhere: in the box for the key that belongs to it, which was then sent to the old address.
+    pg.evaluate("openSettings('models')")
+    pg.fill("#setOllamaHost", "192.168.1.50")
+    pg.fill("#setOpenaiBase", "router.example/v1")
+    pg.click("#setOpenaiKey")
+    pg.evaluate("memPoll()")
+    pg.evaluate("saveSetting({effort:'high'})")
+    assert pg.input_value("#setOpenaiBase") == "router.example/v1"
+    assert pg.input_value("#setOllamaHost") == "192.168.1.50"
+    # Opened again, the page shows what is saved.
+    pg.evaluate("closeSettings()")
+    pg.evaluate("openSettings('models')")
+    assert pg.input_value("#setOpenaiBase") == "https://api.openai.com/v1"
+    assert pg.input_value("#setOllamaHost") != "192.168.1.50"
+
+
+def test_an_address_that_cannot_be_used_can_be_corrected(gw, pg):
+    # The box went back to the old address, and what was wrong stood at the top of the window.
+    pg.evaluate("openSettings('models')")
+    for provider, box, act in (
+        ("ollama", "#setOllamaHost", "save-host"),
+        ("openai", "#setOpenaiBase", "save-base"),
+    ):
+        card = pg.locator(f'.st-provider[data-provider="{provider}"]')
+        problem = card.locator(".st-problem")
+        pg.fill(box, "htp://192.168.1.50:1234")
+        card.locator(f"[data-act={act}]").click()
+        sync_api.expect(problem).to_contain_text("That address can't be used")
+        pg.evaluate("memPoll()")
+        assert pg.input_value(box) == "htp://192.168.1.50:1234"
+        assert pg.get_attribute(box, "aria-invalid") == "true"
+        assert pg.evaluate("document.activeElement.id") == box[1:]
+        assert pg.inner_text("#settingsStatus") == ""
+        assert problem.bounding_box()["y"] > pg.locator(box).bounding_box()["y"]
+        pg.keyboard.press("End")
+        pg.keyboard.type("5")
+        assert problem.inner_text() == "" and pg.get_attribute(box, "aria-invalid") is None
+
+
+def test_a_saved_address_says_at_once_whether_ollama_is_there(gw, pg, monkeypatch):
+    # "Saved" and "No models yet" about an address where nothing answers; and after the right one,
+    # "Not running" and "Ollama is off" for up to twenty seconds, until the next look at it.
+    from cagentic import desktop
+
+    monkeypatch.setattr(desktop, "ollama_is_missing", lambda _host: False)
+    monkeypatch.setattr(desktop, "_can_start", lambda _host: True)
+    pg.evaluate("openSettings('models')")
+    row = pg.locator("[data-provider=ollama]")
+    # The page has looked before those two lines: "Not installed" could still come in below.
+    pg.evaluate("memPoll()")
+    sync_api.expect(row.locator(".st-provider-state")).to_have_text("Not running")
+    pg.evaluate("""() => { window.said = [];
+      const at = document.querySelector('[data-provider=ollama] .st-provider-state');
+      new MutationObserver(() => said.push(at.textContent)).observe(at, {childList: true}); }""")
+    with SmallOllama() as there:
+        for typed, states in (
+            ("127.0.0.1:9", ["Checking\u2026", "Not running"]),
+            (
+                there,
+                ["Checking\u2026", "1 chat model"],
+            ),  # the list of installed ones counts the others too
+        ):
+            pg.evaluate("said.length = 0")
+            pg.fill("#setOllamaHost", typed)
+            pg.press("#setOllamaHost", "Enter")
+            sync_api.expect(row.locator(".st-provider-state")).to_have_text(states[-1])
+            sync_api.expect(row.locator("[data-act=save-host]")).to_be_enabled()
+            assert list(dict.fromkeys(pg.evaluate("said"))) == states
+            assert pg.input_value("#setOllamaHost") == f"http://{typed}"
+            assert pg.evaluate("ollamaOff()") == (typed != there)
+
+
+@pytest.fixture
+def slow_saves(gw, monkeypatch):
+    """Saves that are done, but answered only when the test says so: `slow_saves[n].set()`."""
+    from cagentic import providers
+
+    refused = providers.Cloud("refused", problem="It refused this key.", field="key")
+    monkeypatch.setattr(providers, "_CLOUDS", {})
+    monkeypatch.setattr(providers, "_ask_cloud", lambda *_a: refused)
+    save, gates = gw.update_settings, []
+
+    def held(data):
+        gate = threading.Event()
+        gates.append(gate)
+        answer = save(data)
+        gate.wait(8)
+        return answer
+
+    monkeypatch.setattr(gw, "update_settings", held)
+    return gates
+
+
+def test_what_is_typed_while_a_save_is_answered_stays(gw, pg, slow_saves):
+    # A service or an address where nothing is can take ten seconds. Who saw the wrong digit and
+    # corrected it by then had the old address back in the middle of the new one, and the right
+    # key was cleared away with the wrong one.
+    pg.evaluate("openSettings('models')")
+    for provider, box, first, second in (
+        ("ollama", "#setOllamaHost", "127.0.0.1:9", "127.0.0.1:8"),
+        ("openai", "#setOpenaiBase", "127.0.0.1:9/v1", "127.0.0.1:8/v1"),
+        ("openai", "#setOpenaiKey", "sk-wrong-0123456789", "sk-right-0123456789"),
+        ("anthropic", "#setAnthropicKey", "sk-ant-wrong-0123456789", "sk-ant-right-0123456789"),
+    ):
+        state = pg.locator(f"[data-provider={provider}] .st-provider-state")
+        pg.fill(box, first)
+        pg.press(box, "Enter")
+        sync_api.expect(state).to_have_text("Checking\u2026")
+        pg.fill(box, second)
+        until(lambda: slow_saves)
+        slow_saves.pop().set()
+        sync_api.expect(state).not_to_have_text("Checking\u2026")
+        pg.evaluate("memPoll()")
+        pg.wait_for_timeout(200)
+        assert pg.input_value(box) == second
+
+
+def test_the_end_of_a_save_leaves_the_keyboard_where_somebody_types(gw, pg, slow_saves):
+    # Half of the Anthropic key went into OpenAI's box: that is where the keyboard was put when the
+    # service had refused its own.
+    pg.evaluate("openSettings('models')")
+    pg.fill("#setOllamaHost", "192.168.1.50")
+    pg.fill("#setOpenaiKey", "sk-wrong-0123456789")
+    pg.press("#setOpenaiKey", "Enter")
+    pg.click("#setAnthropicKey")
+    pg.keyboard.type("sk-ant-")
+    until(lambda: slow_saves)
+    slow_saves.pop().set()
+    problem = pg.locator("[data-provider=openai] .st-problem")
+    sync_api.expect(problem).to_have_text("It refused this key.")
+    pg.keyboard.type("0123456789")
+    assert pg.input_value("#setAnthropicKey") == "sk-ant-0123456789"
+    assert pg.input_value("#setOpenaiKey") == ""
+    # Nor does a key for Anthropic send away the address typed for Ollama.
+    pg.press("#setAnthropicKey", "Enter")
+    until(lambda: slow_saves)
+    slow_saves.pop().set()
+    sync_api.expect(pg.locator("[data-provider=anthropic] .st-problem")).not_to_be_empty()
+    pg.evaluate("memPoll()")
+    pg.wait_for_timeout(200)
+    assert pg.input_value("#setOllamaHost") == "192.168.1.50"
+
+
+def test_the_newest_save_of_a_service_says_how_it_ended(gw, pg, slow_saves):
+    # The first of two answers took "Checking…" away and said "Saved" while the second, corrected
+    # address was still being asked; and a service that had answered was "Not connected" until
+    # another one, saved after it, had answered as well.
+    pg.evaluate("openSettings('models')")
+    ollama = pg.locator("[data-provider=ollama] .st-provider-state")
+    pg.fill("#setOllamaHost", "127.0.0.1:9")
+    pg.press("#setOllamaHost", "Enter")
+    until(lambda: len(slow_saves) == 1)
+    pg.press("#setOllamaHost", "Enter")  # again, out of impatience: it is on its way already
+    pg.fill("#setOllamaHost", "127.0.0.1:8")
+    pg.press("#setOllamaHost", "Enter")
+    until(lambda: len(slow_saves) == 2)
+    slow_saves[0].set()
+    pg.wait_for_timeout(500)
+    assert ollama.inner_text() == "Checking\u2026"
+    assert pg.inner_text("#settingsStatus") == "Saving\u2026"
+    slow_saves[1].set()
+    sync_api.expect(ollama).not_to_have_text("Checking\u2026")
+    assert pg.input_value("#setOllamaHost") == "http://127.0.0.1:8"
+
+    pg.fill("#setOpenaiKey", "sk-0123456789abcdef")
+    pg.press("#setOpenaiKey", "Enter")
+    until(lambda: len(slow_saves) == 3)
+    pg.fill("#setAnthropicKey", "sk-ant-0123456789abcdef")
+    pg.press("#setAnthropicKey", "Enter")
+    until(lambda: len(slow_saves) == 4)
+    slow_saves[2].set()
+    openai = pg.locator("[data-provider=openai] .st-provider-state")
+    sync_api.expect(openai).to_contain_text("Key refused")
+    slow_saves[3].set()
+
+
+def test_an_ollama_on_another_computer_is_not_called_this_one(gw, pg, monkeypatch):
+    # "On this computer" stood beside the address of another one, and over its models everywhere.
+    from cagentic import desktop
+
+    monkeypatch.setattr(desktop, "_is_local_host", lambda _host: False)
+    with SmallOllama() as there:
+        pg.evaluate("openSettings('models')")
+        pg.fill("#setOllamaHost", there)
+        pg.press("#setOllamaHost", "Enter")
+        kind = pg.locator("[data-provider=ollama] .st-provider-kind")
+        sync_api.expect(kind).to_have_text("On another computer")
+        pg.evaluate("closeSettings()")
+        pg.evaluate("openModels('installed')")
+        summary = pg.locator(".mb-installed-summary span").first
+        sync_api.expect(summary).to_contain_text("GB on another computer")
+        pg.evaluate("mbDelete('small:1b')")
+        question = pg.locator("#confirmModal")
+        sync_api.expect(question).to_contain_text("on the computer Ollama runs on.")
+
+
+def test_tab_reaches_everything_in_the_settings_and_stays_in_them(gw, pg):
+    """With "Advanced" folded at the end of a page, Tab walked out of the window from there, and the
+    links under About were never reached: from the button before them Tab went back to the start."""
+    here = (
+        "const a=document.activeElement; return a===document.body?'out':"
+        "(a.matches('summary')?'folded: ':'')+(a.id||a.getAttribute('href')||a.textContent.trim())"
+    )
+    walked = {}
+    for pane in ("general", "about"):
+        pg.evaluate("p=>openSettings(p)", pane)
+        pg.locator(f"#stTab-{pane}").focus()
+        walked[pane] = []
+        for _ in range(12):
+            pg.keyboard.press("Tab")
+            walked[pane].append(pg.evaluate(f"()=>{{{here}}}"))
+        assert "out" not in walked[pane]
+        assert f"stTab-{pane}" in walked[pane], "it never came round"
+    after = walked["general"].index("folded: Advanced") + 1
+    assert walked["general"][after] in ("closeSettings", "stTab-general")
+    links = pg.locator("#stPane-about a[href]:visible")
+    assert links.count() == 2
+    assert {one.get_attribute("href") for one in links.all()} <= set(walked["about"])

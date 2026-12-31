@@ -371,6 +371,11 @@ def test_an_extension_from_before_an_update_is_told_apart(bridge):
     chrome.close()
 
 
+def test_a_key_with_letters_that_ours_never_has_is_only_a_wrong_key(bridge):
+    assert not bridge.verify_token("schl\xfcssel")
+    assert bridge.verify_token(bridge.token)
+
+
 def test_the_extension_is_put_in_place_with_its_key(bridge):
     """The key had to be found in a hidden file and pasted into the popup."""
     folder = bridge.place_extension()

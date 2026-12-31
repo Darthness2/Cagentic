@@ -11,7 +11,7 @@ import time
 
 import pytest
 
-from cagentic import model_hub, ollama_support
+from cagentic import model_hub, ollama_support, storage
 from cagentic.ollama_client import (
     CANT_RUN,
     PROBE_MODEL,
@@ -46,7 +46,7 @@ def _body(text):
         (500, _body("error loading model: " + "x" * 900)[:500], "couldn't load"),
         (400, _body(_body("request too odd")), "request too odd"),
         (404, _body("model 'x' not found"), "isn't installed"),
-        (400, _body("max_tokens must be positive"), "num_predict"),
+        (400, _body("max_tokens must be positive"), "“Longest reply” in Settings > Tuning"),
     ],
 )
 def test_no_error_shows_ollamas_json(status, body, words):
@@ -217,6 +217,26 @@ def test_a_failed_load_belongs_to_the_file_not_to_its_name():
     assert "can't read" in problem("hf.co/a/b:Q4", "")  # somebody who only knows the name
     ollama_support.remember_failure(ollama, "hf.co/a/b:Q4", None)  # it loads after all
     assert problem("hf.co/a/b:Q4", "old") == problem("mine:latest", "old") == ""
+
+
+@pytest.mark.parametrize("ask", [False, True])
+def test_a_long_list_looks_up_what_is_known_once(monkeypatch, ask):
+    # 204 models were 514 looks into the database, for every list there is: a quarter of a second
+    # here, and more where a virus scanner looks at every file that is opened.
+    from cagentic.ollama_client import CANT_RUN
+
+    ollama, looks, real = _Ollama(), [], storage._open
+    listed = [
+        {"name": f"hf.co/a/b{n}-GGUF:Q4", "digest": f"d{n}", "details": {"family": "llama"}}
+        for n in range(200)
+    ]
+    ollama.list_models_detailed = lambda: listed
+    ollama_support.remember_failure(ollama, listed[7]["name"], f"{CANT_RUN}: it can't be read.")
+    ollama_support.can_run(ollama, "llama")
+    monkeypatch.setattr(storage, "_open", lambda path: looks.append(path) or real(path))
+    said = ollama_support.known_problems(ollama, listed, ask=ask)
+    assert [n for n, why in enumerate(said) if why] == [7]
+    assert len(looks) <= 3
 
 
 class _Reader(_Ollama):

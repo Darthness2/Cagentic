@@ -7,6 +7,7 @@ short of finding the folder by hand (gap 8).
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import threading
@@ -22,6 +23,7 @@ from cagentic import (
     paired_devices,
     personal_os,
     sessions,
+    skills,
     storage,
 )
 from cagentic import gateway as gateway_module
@@ -83,6 +85,65 @@ def test_backups_happen_at_most_daily_and_keep_a_week(tmp_path, monkeypatch):
     assert len(storage.list_backups()) == 7
 
 
+def test_the_daily_copies_do_not_fill_the_disk(tmp_path, monkeypatch):
+    """The photos in a chat are in every copy of it: with 300 MB of them, a week took 2 GB."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    storage.put("os_goals", "g1", {"id": "g1", "title": "x" * 500_000})
+    size = storage.backup_now(1.8e9).stat().st_size
+    for room, kept in ((size * 4.5, 4), (size, 2)):
+        monkeypatch.setattr(storage, "BACKUP_ROOM", room)
+        for day in range(1, 6):
+            now = 1.8e9 + day * (DAY + 60)
+            assert storage.maybe_backup(now) or room == size
+        copies = storage.list_backups()
+        assert len(copies) == kept and storage._made_at(copies[-1]) == int(now)
+
+
+def test_nobody_waits_until_the_daily_copy_is_made(tmp_path, monkeypatch):
+    """The first start of a day began with a copy of everything, and the window stayed empty until
+    that was done."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    storage.put("os_goals", "g1", {"id": "g1", "title": "run a 10k"})
+    connect = storage._connect
+
+    class Copying:
+        def __init__(self, db) -> None:
+            self.db = db
+
+        def backup(self, *args, **kwargs) -> None:
+            other = threading.Thread(target=storage.put, args=("os_goals", "g2", {"id": "g2"}))
+            other.start()
+            other.join(5)
+            assert not other.is_alive()
+            self.db.backup(*args, **kwargs)
+
+    @contextlib.contextmanager
+    def connected():
+        with connect() as db:
+            yield Copying(db) if threading.current_thread() is copying else db
+
+    copying = threading.current_thread()
+    monkeypatch.setattr(storage, "_connect", connected)
+    copy = storage.backup_now()
+    monkeypatch.setattr(storage, "_connect", connect)
+    assert copy and storage._sound(copy)
+    assert len(storage.list_values("os_goals")) == 2
+
+
+def test_a_copy_that_was_never_finished_does_not_stay(tmp_path, monkeypatch):
+    """It holds every chat, those as well that have been deleted since."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    storage.put("os_goals", "g1", {"id": "g1"})
+    storage.backup_now()
+    now = time.time()
+    left, at_work = (storage.backups_dir() / f"state-20260101-00000{n}.part" for n in (1, 2))
+    for part in (left, at_work):
+        part.write_bytes(b"half a copy")
+    os.utime(left, (now - 7200, now - 7200))
+    storage.delete_old_backups(now)
+    assert not left.exists() and at_work.exists() and len(storage.list_backups()) == 1
+
+
 def test_a_failed_backup_never_raises(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     storage.put("os_goals", "g1", {"id": "g1"})
@@ -97,6 +158,8 @@ def test_export_everything_has_more_than_chats_and_no_secrets(tmp_path, monkeypa
     gw = _gateway(tmp_path, monkeypatch)
     memory.remember("Mete prefers tea")
     notes.write("groceries", "oat milk")
+    steps = "1. Ferns first, with a full can.\n2. Then the rest, half a can each.\n3. Empty the saucers."
+    skills.save_skill("Water the plants", "How the plants in the living room are watered", steps)
     personal_os.create_goal("ship 0.6")
     storage.put(
         "os_calendar_connections",
@@ -132,6 +195,7 @@ def test_export_everything_has_more_than_chats_and_no_secrets(tmp_path, monkeypa
 
     assert "Mete prefers tea" in text
     assert out["notes"]["groceries"].strip() == "oat milk"
+    assert "Ferns first" in out["skills"]["water-the-plants"]  # "everything" had no skills in it
     assert "ship 0.6" in text
     # Not even a masked piece of a key: the page says they are left out.
     for secret in ("hunter", "5f3a9c", "sk-l", "3210", "ghp_"):

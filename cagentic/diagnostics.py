@@ -9,7 +9,7 @@ import sqlite3
 from pathlib import Path
 
 from . import __version__, command_utils, config, sessions, storage
-from .providers import context_window_for, parse_model
+from .providers import CLOUD, context_window_for, parse_model, service_name
 
 # How much of the window the uncompactable floor may take before this is a finding rather than a
 # note. The chat still works above it (the engine always leaves it a fifth of the window), but with
@@ -33,9 +33,10 @@ def _chosen_model(cfg: dict, spec: str) -> tuple[bool, str]:
 
     try:
         model = model_choice.resolve(spec, cfg, exact=True, wake=False)
-        label = model_choice.CLOUD.get(parse_model(spec)[0], "")
-        if not label:
+        provider = parse_model(spec)[0]
+        if provider not in CLOUD:
             return True, f"{model.name} is installed"
+        label = service_name(cfg, provider)
         for refused in model_choice.cloud(cfg)[1]:
             if str(refused).startswith(label):
                 raise refused
@@ -80,7 +81,7 @@ def run(cfg: dict) -> dict:
     # should be a line in `--doctor` rather than a mystery.
     if model_spec:
         try:
-            from .engine import fetch_system_prompt_parts, groups_for_window
+            from .engine import fetch_system_prompt_parts, groups_for_window, idle_tools
             from .services.compact import approx_schema_tokens, approx_tokens
             from .state import AppState
             from .tools import active_groups, all_tool_schemas
@@ -95,8 +96,10 @@ def run(cfg: dict) -> dict:
             # What this model is really given: a small window gets fewer of the chosen tools.
             chosen = active_groups(probe_state.tool_groups)
             groups = groups_for_window(chosen, window)
+            idle = idle_tools(probe_state, cfg)
             schemas = all_tool_schemas(groups) if groups else []
-            prompt = fetch_system_prompt_parts(probe_state, groups=groups, window=window)
+            schemas = [s for s in schemas if s["function"]["name"] not in idle]
+            prompt = fetch_system_prompt_parts(probe_state, cfg, groups=groups, window=window)
             floor = approx_schema_tokens(schemas) + approx_tokens(
                 [{"role": "system", "content": prompt}]
             )
@@ -145,10 +148,8 @@ def run(cfg: dict) -> dict:
     if sandbox_setting == "off":
         add("shell_sandbox", False, "disabled by config (shell.sandbox=off)")
     else:
-        kind = _sandbox.backend(cfg)
-        add(
-            "shell_sandbox",
-            kind != "none",
-            f"{_sandbox.describe(cfg)}; network {network_setting}",
-        )
+        # Without one nothing keeps a command from the network, whatever the setting says.
+        confined = _sandbox.backend(cfg) != "none"
+        network = f"; network {network_setting}" if confined else ""
+        add("shell_sandbox", confined, f"{_sandbox.describe(cfg)}{network}")
     return {"ok": all(item["ok"] for item in checks), "checks": checks}

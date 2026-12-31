@@ -50,6 +50,8 @@ def fork_state(parent_state: AppState, monkeypatch) -> AppState:
         temperature = 0.0
         config: dict = {}
 
+        def count_helper(self, _helper) -> None: ...
+
     subagent.fork_subagent(_Parent(), "go")
     assert _FakeEngine.captured, "fork_subagent never built a child engine"
     return _FakeEngine.captured[0]
@@ -200,6 +202,8 @@ def test_a_helper_sends_no_helpers_and_leaves_the_chats_own_things_alone(tmp_pat
 
 def test_a_helper_is_only_shown_what_it_can_use(tmp_path):
     """It got all 58 tools of the chat, three quarters of which nobody was there to approve."""
+
+    (tmp_path / ".git").mkdir()
 
     def offered(**state) -> set[str]:
         client = _Page()

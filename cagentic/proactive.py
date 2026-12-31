@@ -25,7 +25,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Callable, Iterator
 
-from . import inbox, integrations, personal_os, reminders, routines, storage, when
+from . import inbox, integrations, personal_os, processes, reminders, routines, storage, when
 
 _log = logging.getLogger(__name__)
 _NS = "os_notifications"
@@ -53,6 +53,22 @@ class Notification:
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+def _stored() -> list[dict]:
+    """Every notice, but for those that can't be read. One of another version, with a time that is
+    no number or without a title, left the bell empty and silent for all the others."""
+    return [
+        item
+        for item in storage.list_values(_NS)
+        if isinstance(item, dict)
+        and item.get("id")
+        and isinstance(item.get("title"), str)
+        and all(isinstance(item.get(name) or 0, (int, float)) for name in _TIMES)
+    ]
+
+
+_TIMES = ("created_at", "expires_at", "at", "told")
 
 
 def _match(notification_id: str) -> dict | None:
@@ -136,6 +152,8 @@ def _still_true(item: dict, now: float) -> str | None:
     if item.get("dismissed") or (expires is not None and float(expires) < now):
         return None
     kind, ref, at = item.get("kind"), str(item.get("ref") or ""), item.get("at")
+    if not kind and not str(item.get("fingerprint")).startswith("routine:"):
+        return None  # an overview of 0.7.0; what it was about has a notice of its own now
     if kind == "reminder":
         r = reminders.get(ref)
         if r is None or r.status not in reminders.OPEN or r.due_at != at:
@@ -166,13 +184,27 @@ def _still_true(item: dict, now: float) -> str | None:
 
 def list_notifications(*, include_dismissed: bool = False, limit: int = 50) -> list[dict]:
     now = time.time()
-    items = [item for item in storage.list_values(_NS) if isinstance(item, dict)]
-    items.sort(key=lambda item: float(item.get("created_at") or 0), reverse=True)
+    items = _stored()
+    # All that came due while the app was closed is noticed in one moment. The nearest to now stands
+    # first then: an appointment in ten minutes was anywhere among last week's reminders.
+    items.sort(
+        key=lambda item: (
+            float(item.get("created_at") or 0),
+            -abs(float(item.get("at") or 0) - now),
+        ),
+        reverse=True,
+    )
     if include_dismissed:
         return items[: max(1, min(200, int(limit)))]
     current: list[dict] = []
     for item in items:
-        if len(current) < limit and (said := _still_true(item, now)) is not None:
+        if len(current) >= limit:
+            break
+        try:
+            said = _still_true(item, now)
+        except (TypeError, ValueError, OverflowError, OSError):
+            continue  # a day no calendar has
+        if said is not None:
             current.append({**item, "body": said})
     return current
 
@@ -260,7 +292,7 @@ def _for_the_bell(item: dict) -> dict:
         failed = bool(routine.get("last_error"))
         shown |= {"failed": failed, "chat": "" if failed else str(routine.get("chat") or "")}
     elif item.get("kind") == "background":
-        shown["chat"] = str(item.get("ref") or "")
+        shown["chat"], _, shown["job"] = str(item.get("ref") or "").partition("#")
     return shown
 
 
@@ -294,11 +326,13 @@ def dismiss(notification_id: str) -> bool:
     return True
 
 
-def dismiss_about(kind: str, ref: str = "") -> None:
-    """Take away the notices about something the person has looked at by now, or that is gone.
-    Without *ref*, all of that kind."""
+def dismiss_about(kind: str, ref: str = "", gone: bool = False) -> None:
+    """Take away the notices about something the person has looked at by now, or that is *gone*,
+    with everything in it (`ref#part`). Without *ref*, all of that kind."""
     for item in list_notifications(limit=200):
-        if item.get("kind") == kind and ref in ("", item.get("ref")):
+        about = str(item.get("ref") or "")
+        its = ref in ("", about) or gone and about.startswith(f"{ref}#")
+        if its and item.get("kind") == kind:
             dismiss(str(item["id"]))
 
 
@@ -307,9 +341,8 @@ def prune(now: float) -> int:
     waiting = {r.id for r in reminders.list_all()}
     old = [
         str(item["id"])
-        for item in storage.list_values(_NS)
-        if isinstance(item, dict)
-        and float(item.get("created_at") or 0) < now - KEEP_DAYS * 86400
+        for item in _stored()
+        if float(item.get("created_at") or 0) < now - KEEP_DAYS * 86400
         and item.get("ref") not in waiting
     ]
     return sum(storage.delete(_NS, key) for key in old)
@@ -490,7 +523,7 @@ def _windows_toast_command() -> list[str]:
     # Windows PowerShell 5.1 specifically: the WinRT type accelerators above
     # are gone in PowerShell 7 (pwsh), and 5.1 ships with every Windows 10/11.
     return [
-        "powershell.exe",
+        processes.program("powershell") or "powershell.exe",
         "-NoProfile",
         "-NonInteractive",
         "-ExecutionPolicy",
@@ -514,11 +547,24 @@ def on_screen(item: dict) -> tuple[str, str]:
     return title, _beginning(body, 500)
 
 
+def reply_done(chat: str, name: str, text: str, problem: str = "") -> dict:
+    """What the system says about a long reply that came while the person did something else."""
+    how = "wasn't answered" if problem else "is answered"
+    # A table says nothing in one line.
+    words = problem or re.sub(r"^\s*\|.*$", "", text, flags=re.M)
+    return {
+        "title": f"“{_beginning(name, 28)}” {how}",
+        "body": _beginning(" ".join(plain(words).split()), 160),
+        "chat": chat,
+    }
+
+
 def _desktop_notify(item: dict) -> None:
     title, body = on_screen(item)
     try:
         if sys.platform == "darwin":
-            # It comes from "Script Editor", so the name of the app has to be in the text.
+            # It comes from "Script Editor", so the name of the app has to be in the text. The app
+            # sends its own (desktop_macos.notify) and needs this one where macOS doesn't take that.
             script = (
                 f"display notification {json.dumps(body, ensure_ascii=False)} "
                 f'with title "Cagentic" subtitle {json.dumps(title, ensure_ascii=False)}'
@@ -738,6 +784,7 @@ class ProactiveMonitor:
             if stop.is_set():
                 return
             pause, seen = 60.0, time.time()
+            when.follow_the_zone()
             try:
                 self.look()
                 # From before that: one that fell due while the last was being shown would wait.

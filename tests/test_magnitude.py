@@ -8,19 +8,32 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import requests
 
-from cagentic import config, magnitude, magnitude_client, magnitude_files, providers, storage
+from cagentic import (
+    config,
+    local_models,
+    magnitude,
+    magnitude_client,
+    magnitude_files,
+    model_names,
+    providers,
+    storage,
+)
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.engine import _context_overflow
-from cagentic.gateway import Gateway, model_display_name
+from cagentic.gateway import Gateway
 from cagentic.magnitude_client import MagnitudeClient
 from cagentic.ollama_client import OllamaClient, OllamaError, OllamaUnreachableError
 
@@ -203,6 +216,8 @@ RAW = [
         f"Model '{MODEL}' is not installed. Currently loaded: …",
         *("not_installed", "isn't installed"),
     ),
+    ("model_not_installed", f"{MODEL} has not finished downloading", "not_installed", "installed"),
+    ("model_transition_failed", "model not found: package_bff", "other", "couldn't load"),
     ("memory_shortage", "needs 21 GiB", "no_memory", "ran out of memory"),
     ("weight_read_failed", "pread: Input/output error (os error 5)", "other", "Check the drive"),
 ]
@@ -254,6 +269,22 @@ def test_a_load_that_failed_says_the_same(cli):
     crashed, full = magnitude.engine.rows()
     assert crashed["error"].startswith("The model crashed") and crashed["code"] == "crashed"
     assert "it needs 30 GB and 12 GB is free" in full["error"] and full["code"] == "no_memory"
+
+
+def test_a_model_whose_files_were_deleted_by_hand_says_that_it_is_gone(cli, caplog):
+    # "Magnitude gave a reason that Cagentic doesn't know. It is in Cagentic's log.", with "Try
+    # again" beside it (seen with 0.3.51).
+    gone = magnitude._error(f"{MODEL} has not finished downloading", "model_not_installed")
+    assert str(gone) == "This model isn't installed. Download it under Models, or pick another one."
+    assert gone.code == "not_installed"  # the page offers the download
+    # What somebody keeps in Ollama's folder and Magnitude can't serve is on its list too. Each
+    # look at that wrote a line into the log, one a second while a model loads.
+    small = {"code": "model_context_too_small", "message": "The selected target has no context"}
+    cli.models = [record({"_tag": "Unavailable", "failure": small})]
+    caplog.clear()
+    (listed,) = magnitude.engine.rows()
+    assert (listed["state"], caplog.text) == ("broken", "")
+    assert listed["error"].startswith("Magnitude can't run this kind of model")
 
 
 def test_a_picture_goes_along(server):
@@ -404,6 +435,26 @@ def test_a_message_starts_the_engine_once_and_says_so_when_it_cannot():
     assert starts == [1]
 
 
+def test_what_comes_with_the_next_message_is_read_ahead(server):
+    """Magnitude 0.3.51 keeps what a model has read, also of a request that was hung up on."""
+    server.reply = _stream(_delta(content="Hi"))
+    begun = []
+    client = _client(server, ensure=lambda: begun.append("start"), prepare=begun.append)
+    messages = [{"role": "system", "content": "Be kind."}, *ASK]
+    tools = [{"type": "function", "function": {"name": "read_file", "parameters": {}}}]
+    client.read_ahead(MODEL, messages, tools=tools, options={"temperature": 0.5, "think": False})
+    list(client.chat_stream_assembled(MODEL, messages, tools, {"temperature": 0.5, "think": False}))
+    ahead, asked = server.bodies
+    assert ahead.pop("max_tokens") == 1 and "max_tokens" not in asked
+    asked.pop("stream_options")
+    assert ahead == asked and begun == [MODEL]  # by the message, not by this
+    # Closed meanwhile: nobody asked for it to be started again.
+    gone = MagnitudeClient("http://127.0.0.1:9", ensure=lambda: begun.append("start"))
+    with pytest.raises(requests.ConnectionError):
+        gone.read_ahead(MODEL, messages, None, None)
+    assert "start" not in begun
+
+
 # -- its command line -------------------------------------------------------
 
 
@@ -440,7 +491,8 @@ def cli(monkeypatch):
             if action == "cancel" and held.get(model) == "Installing":
                 for part in _blobs(model).glob("*.incomplete"):
                     part.unlink()
-            if held.get(model) == ("Installing" if action == "cancel" else "InstallFailed"):
+            ends = {"cancel": ("Installing",), "rm": ("InstallFailed", "NotInstalled")}
+            if held.get(model) in ends[action]:
                 self.models = [m for m in self.models if m["modelId"] != model]
 
     fake = Cli()
@@ -476,7 +528,11 @@ def cli(monkeypatch):
     monkeypatch.setattr(magnitude, "alive", lambda _url: True)
     monkeypatch.setattr(magnitude.subprocess, "run", run)
     monkeypatch.setattr(magnitude.subprocess, "Popen", start)
-    monkeypatch.setattr(magnitude.Engine, "FRESH", 0.0)  # tests change what it says at any time
+    # Tests change what it says at any time, so no answer is kept: not for a while, and not for as long
+    # as the last look took, which can be a tick of Windows' clock, 16 ms.
+    monkeypatch.setattr(magnitude.Engine, "FRESH", 0.0)
+    no_time = property(lambda _self: 0.0, lambda _self, _took: None)
+    monkeypatch.setattr(magnitude.Engine, "_took", no_time, raising=False)
     return fake
 
 
@@ -535,6 +591,50 @@ def test_a_failed_download_says_what_to_do():
 def test_an_unfamiliar_record_costs_facts_not_the_list():
     row = magnitude.simplify({"modelId": "local:x:1"})
     assert row["name"] == "local:x:1" and row["fit"] == "checking"
+
+
+def _changed(part, path=()):
+    """*part* with one of its fields renamed, or with another kind of value, for each of them."""
+    for key, value in part.items():
+        yield (*path, key), {**{k: v for k, v in part.items() if k != key}, key + "New": value}
+        for other in (None, "new", 7, 1.5, True, [], ["new"], {}, {"_tag": "New"}):
+            yield (*path, key), {**part, key: other}
+        if isinstance(value, dict):
+            for where, inner in _changed(value, (*path, key)):
+                yield where, {**part, key: inner}
+
+
+def test_a_newer_magnitude_that_says_things_otherwise_costs_facts_not_the_list(cli):
+    # Magnitude updates itself unless Cagentic installed it. A field that was a record and became a
+    # word took the whole list away, and with it every model and every load that was watched.
+    memory = {
+        "_tag": "Failed",
+        "failure": {"code": "memory_shortage", "message": "no"},
+        "fraction": 0.4,
+        "allocation": {
+            "contextWindowTokens": 9,
+            "memoryDomains": [{"kind": "System", "hostBytes": 5}],
+        },
+    }
+    held = {
+        "_tag": "Installed",
+        "residencyState": memory,
+        "progress": {"stage": "queued", "completedBytes": 1, "totalBytes": 2},
+        "failure": {"_tag": "InsufficientDiskSpace", "requiredBytes": 2, "availableBytes": 1},
+    }
+    origin = {"_tag": "External", "source": {"_tag": "Ollama"}}
+    whole = record(held, origin=origin)
+    whole["servingState"]["capabilities"]["reasoning"] = {"efforts": ["none", "high"]}
+    whole["servingState"]["metadata"] = {"quantizationName": "Q4_K_M", "storageBytes": 3}
+    other = record(INSTALLED, modelId=OTHER)
+    for state in ("Installed", "InstallFailed", "Installing", "External"):
+        for where, model in _changed({**whole, "acquisitionState": {**held, "_tag": state}}):
+            cli.models = [model, other]
+            rows = {m["id"]: m for m in magnitude.engine.rows()}
+            assert rows[OTHER]["state"] == "installed", where
+            assert MODEL in rows or where == ("modelId",), where
+            local_models.facts(rows.get(MODEL) or rows[OTHER])
+            local_models._held(rows.get(MODEL) or rows[OTHER])
 
 
 @pytest.mark.parametrize("model", ["--force", "", "hf:a b", "a/b/../../c d", "/etc/passwd"])
@@ -622,6 +722,8 @@ def test_no_graphics_card_is_claimed_where_there_is_none(cli, memory, gpu, ram):
 
 DOWNLOADING = {"_tag": "Installing", "progress": {"completedBytes": 5, "totalBytes": 9}}
 OFFLINE = {"_tag": "InstallFailed", "failure": {"_tag": "NetworkUnavailable"}}
+# How one that was cut off stands there for about a second after a start. Then it goes on.
+CUT_OFF = {"_tag": "NotInstalled"}
 
 
 @pytest.mark.parametrize(
@@ -817,10 +919,14 @@ def test_quitting_ends_our_download_in_somebody_elses_magnitude_too(cli):
     assert list(magnitude.engine.unfinished()) == [MODEL]
 
 
-@pytest.mark.parametrize(("held", "expected"), [(DOWNLOADING, ["cancel"]), (INSTALLED, [])])
+@pytest.mark.parametrize(
+    ("held", "expected"), [(DOWNLOADING, ["cancel"]), (CUT_OFF, ["rm"]), (INSTALLED, [])]
+)
 def test_a_download_cut_off_by_a_power_loss_is_deleted_at_the_next_start(
     cli, monkeypatch, held, expected
 ):
+    # Looked at a second after its start, Magnitude hadn't begun again yet. That was taken for
+    # over, and then it fetched the whole model, 5.2 GB, with nothing in the app that said so.
     magnitude.engine.note(MODEL)
     cli.models = [record(held)]
     files = _half_a_model()
@@ -930,6 +1036,7 @@ def test_a_magnitude_that_cannot_start_does_not_ask_for_patience(
     # "Try again in a minute" stood there each time, for as long as anybody tried.
     monkeypatch.setattr(magnitude, "executable", lambda: "/opt/magnitude" if installed else None)
     monkeypatch.setattr(magnitude, "alive", lambda _url: False)
+    monkeypatch.setattr(magnitude.Engine, "SIGN_OF_LIFE", 0.05)
     monkeypatch.setattr(magnitude.subprocess, "Popen", start)
     assert magnitude.engine.ensure() is False
     said = magnitude.engine.trouble
@@ -947,11 +1054,159 @@ def test_a_magnitude_that_cannot_start_does_not_ask_for_patience(
         assert tried == [1]
 
 
+def test_somebody_elses_magnitude_that_is_just_starting_again_is_waited_for(monkeypatch):
+    # Its engine had crashed, or was being updated: nothing answers for two seconds. Ours ended at
+    # once, because that one is there, and the person was told to install Magnitude again.
+    back = time.monotonic() + 0.4
+    monkeypatch.setattr(magnitude, "executable", lambda: "/opt/magnitude")
+    monkeypatch.setattr(magnitude, "alive", lambda _url: time.monotonic() > back)
+    monkeypatch.setattr(magnitude.subprocess, "Popen", lambda *_a, **_k: _Process(code=1))
+    assert magnitude.engine.ensure() and not magnitude.engine.broken
+
+
+def test_a_port_that_another_program_has_is_named(monkeypatch):
+    # Only a program that speaks HTTP was found there. With any other one the advice was to install
+    # Magnitude again, and the next download would have done so.
+    with socket.create_server(("127.0.0.1", 0)) as theirs:
+        port = theirs.getsockname()[1]
+        monkeypatch.setenv("MAGNITUDE_PORT", str(port))
+        monkeypatch.setattr(magnitude, "executable", lambda: "/opt/magnitude")
+        monkeypatch.setattr(magnitude, "alive", lambda _url: False)
+        monkeypatch.setattr(magnitude, "_health", lambda _url: None)
+        monkeypatch.setattr(magnitude.Engine, "SIGN_OF_LIFE", 0.05)
+        monkeypatch.setattr(magnitude.subprocess, "Popen", lambda *_a, **_k: _Process(code=1))
+        assert magnitude.engine.ensure() is False
+    assert magnitude.engine.trouble.startswith(f"Another program is using port {port},")
+    assert not magnitude.engine.broken
+
+
 def test_an_engine_that_was_already_running_is_left_alone(monkeypatch):
     monkeypatch.setattr(magnitude, "alive", lambda _url: True)
     monkeypatch.setattr(magnitude.subprocess, "Popen", lambda *_a, **_k: pytest.fail("started"))
     assert magnitude.engine.ensure()
     magnitude.engine.stop()
+
+
+@pytest.fixture()
+def served(cli, monkeypatch):
+    """The copies of `magnitude serve` that this process started, one after the other."""
+    copies: list[_Process] = []
+    before = threading.enumerate()
+    start, run = magnitude.subprocess.Popen, magnitude.subprocess.run
+
+    def end(command, **_k):  # as Windows does it
+        ends = Path(command[0]).stem.lower() == "taskkill"
+        return copies[-1].terminate() if ends else run(command, **_k)
+
+    def begin(command, **_k):
+        if command[1:] != ["serve"]:
+            return start(command, **_k)
+        copies.append(_Process())
+        return copies[-1]
+
+    monkeypatch.setattr(magnitude, "alive", lambda _url: any(c.poll() is None for c in copies))
+    monkeypatch.setattr(magnitude.subprocess, "Popen", begin)
+    monkeypatch.setattr(magnitude.subprocess, "run", end)
+    monkeypatch.setattr(magnitude.Engine, "REST", 0.05)
+    yield copies
+    magnitude.engine._over = True
+    for thread in threading.enumerate():
+        # Or it goes on with what the next test puts there. Those of other tests sleep for minutes.
+        if thread.name == "cagentic-magnitude" and thread not in before:
+            thread.join(5)
+
+
+def test_the_magnitude_we_started_ends_once_nothing_needs_it(cli, served):
+    # After "Unload" it kept 600 MB and more until Cagentic was closed, while somebody played a game,
+    # and nothing on the page showed that or could end it.
+    busy = [
+        {"_tag": "Installed", "residencyState": {"_tag": "Ready"}},
+        {"_tag": "Installing", "progress": {}},
+        {"_tag": "Optimizing"},
+    ]
+    cli.models = [record(busy[0])]
+    assert magnitude.engine.ensure()
+    for held in busy:
+        cli.models = [record(held)]
+        time.sleep(0.3)
+        assert not served[0].ended
+    cli.models = [record(INSTALLED)]
+    deadline = time.monotonic() + 5
+    while not served[0].ended and time.monotonic() < deadline:
+        magnitude.engine.known_models()  # what the menu asks for doesn't keep it
+        time.sleep(0.01)
+    assert served[0].ended and len(served) == 1
+    assert [m["id"] for m in magnitude.engine.known_models()] == [MODEL]  # still offered
+    assert magnitude.engine.ensure() and len(served) == 2 and not served[1].ended
+
+
+def test_a_magnitude_that_is_too_busy_to_answer_is_not_taken_for_an_idle_one(
+    cli, served, monkeypatch
+):
+    # Its list is empty here for as long as it says nothing, as with a big model on its way in: two
+    # such moments would have ended it in the middle of an answer.
+    cli.models = [record({"_tag": "Installed", "residencyState": {"_tag": "Ready"}})]
+    assert magnitude.engine.ensure()
+    monkeypatch.setattr(magnitude, "alive", lambda _url: False)
+    magnitude.engine.changed()  # a look that is still under way has seen it alive
+    time.sleep(0.4)
+    assert magnitude.engine.rows() == [] and not served[0].ended
+    cli.error = "Magnitude can't be reached"
+    time.sleep(0.4)
+    assert not served[0].ended
+
+
+@pytest.mark.parametrize("asked_for", ["a load", "a message"])
+def test_what_it_was_asked_for_and_has_not_begun_is_not_nothing_to_do(
+    cli, served, server, monkeypatch, asked_for
+):
+    # Its list says "installed" until it has taken the order to load, which was 20 s and more before
+    # a first one. Cagentic took it for idle, and the load failed with "Magnitude closed while it
+    # was loading this model" (GitHub's Windows machine with a shorter `REST`, Dec 2026).
+    cli.models = [record(INSTALLED)]
+    begins, run = threading.Event(), magnitude.subprocess.run
+
+    def slowly(command, **kwargs):
+        if command[1:3] == ["models", "load"]:
+            begins.wait(5)
+        return run(command, **kwargs)
+
+    def answer(_body):
+        begins.wait(5)
+        return 200, json.dumps({"choices": [{"message": {"content": "Hello."}}]}).encode()
+
+    monkeypatch.setattr(magnitude.subprocess, "run", slowly)
+    server.reply = answer
+    asked = {
+        "a load": lambda: magnitude.engine.act("load", MODEL),
+        "a message": lambda: _client(server).chat(MODEL, [{"role": "user", "content": "Hi"}]),
+    }
+    assert magnitude.engine.ensure()
+    order = threading.Thread(target=asked[asked_for], daemon=True)
+    order.start()
+    time.sleep(0.5)
+    assert not served[0].ended
+    begins.set()
+    order.join(5)
+    deadline = time.monotonic() + 5
+    while not served[0].ended and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert served[0].ended  # nothing came of it here, so nobody needs it any more
+
+
+def test_a_message_in_the_moment_it_ends_starts_it_again(cli, served, monkeypatch):
+    cli.models = [record(INSTALLED)]
+    ending, end = threading.Event(), _Process.terminate
+
+    def slowly(process):
+        ending.set()
+        time.sleep(0.2)  # it still answers for that long
+        end(process)
+
+    monkeypatch.setattr(_Process, "terminate", slowly)
+    assert magnitude.engine.ensure() and ending.wait(5)
+    assert magnitude.engine.ensure() and served[0].ended
+    assert len(served) == 2 and not served[1].ended
 
 
 def test_nothing_starts_it_again_once_the_app_quits(monkeypatch):
@@ -1064,8 +1319,103 @@ def test_a_failed_install_can_be_tried_again(monkeypatch):
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(magnitude.requests, "get", refuse)
     for _ in range(2):
-        with pytest.raises(magnitude.MagnitudeError, match="couldn't be reached"):
+        with pytest.raises(magnitude.MagnitudeError, match="can't be reached"):
             magnitude.engine.install()
+
+
+@pytest.mark.parametrize("why", ["no internet", "full disk", "refused"])
+def test_an_install_that_fails_says_what_helps(monkeypatch, why):
+    # "Magnitude's installer didn't finish. The reason is in Cagentic's log." On Windows that was
+    # also the answer to a missing internet: the installer is fetched by PowerShell there, which
+    # says what is wrong in the language of the computer.
+    def head(*_a, **_k):
+        if why == "no internet":
+            raise magnitude.requests.ConnectionError("no route")
+
+    free = 300 * 10**6 if why == "full disk" else 900 * 10**9
+    script = SimpleNamespace(content=b"", raise_for_status=lambda: None)
+    monkeypatch.setattr(magnitude.requests, "get", lambda *_a, **_k: script)
+    line = [sys.executable, "-c", "import sys; sys.exit('Er is iets misgegaan')"]
+    monkeypatch.setattr(magnitude, "install_command", lambda _script="": line)
+    monkeypatch.setattr(magnitude, "executable", lambda: None)
+    monkeypatch.setattr(magnitude.requests, "head", head)
+    monkeypatch.setattr(magnitude.shutil, "disk_usage", lambda _path: SimpleNamespace(free=free))
+    with pytest.raises(magnitude.MagnitudeError) as told:
+        magnitude.Engine().install()
+    words, passes = {
+        "no internet": ("magnitude.dev can't be reached. Check your internet", magnitude.WAIT),
+        "full disk": ("needs about 2 GB to install, and the drive has 300 MB free. Free some", ""),
+        "refused": ("didn't finish. Try again, or install it yourself from magnitude.dev", ""),
+    }[why]
+    assert words in str(told.value)
+    assert not passes or told.value.problem.passes == passes  # the download goes on by itself
+
+
+def _installer(monkeypatch, tmp_path, seconds=20.0):
+    """A stand-in for the installer. A program it starts does the work, as one that unpacks does,
+    and leaves a file where temporary ones go. Returns what that program writes to as it works."""
+    works = tmp_path / "works.txt"
+    child = (
+        "import sys, tempfile, time\n"
+        "open(tempfile.mkstemp()[1], 'w').write('half of Magnitude')\n"
+        "open(sys.argv[1], 'w').write(tempfile.gettempdir())\n"
+        "for _ in range(int(float(sys.argv[2]) * 20)):\n"
+        "    open(sys.argv[1], 'a').write('.')\n"
+        "    time.sleep(0.05)\n"
+    )
+    parent = (
+        "import subprocess, sys\n"
+        f"sys.exit(subprocess.call([sys.executable, '-c', {child!r}, *sys.argv[1:]]))\n"
+    )
+    line = [sys.executable, "-c", parent, str(works), str(seconds)]
+    monkeypatch.setattr(magnitude, "install_command", lambda _script="": line)
+    script = SimpleNamespace(content=b"", raise_for_status=lambda: None)
+    monkeypatch.setattr(magnitude.requests, "get", lambda *_a, **_k: script)
+    return works
+
+
+def _until(condition, seconds=10.0):
+    end = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < end, "it never happened"
+        time.sleep(0.01)
+
+
+def _at_work(works):
+    before = works.stat().st_size
+    time.sleep(0.4)
+    return works.stat().st_size > before
+
+
+@pytest.mark.parametrize("how", ["cancel", "quit"])
+def test_the_installer_ends_with_the_download_it_is_for(monkeypatch, tmp_path, how):
+    # "Cancelled", said the row, and the installer went on unseen for minutes, also after a quit.
+    works, big = _installer(monkeypatch, tmp_path), local_models.PREFIX + MODEL
+    downloads = local_models.Downloads()
+    downloads.start(big)
+    _until(lambda: works.exists() and works.stat().st_size)
+    if how == "cancel":
+        assert downloads.cancel(big)
+    else:
+        downloads.stop()
+    _until(lambda: downloads.over(big), 5.0)
+    assert not _at_work(works)
+    # And what it had fetched so far isn't left among the temporary files.
+    assert not os.path.isdir(works.read_text().rstrip("."))
+
+
+def test_the_installer_goes_on_for_another_model_that_waits_for_it(monkeypatch, tmp_path):
+    works = _installer(monkeypatch, tmp_path)
+    first, second = (local_models.PREFIX + m for m in (MODEL, OTHER))
+    downloads = local_models.Downloads()
+    downloads.start(first)
+    _until(lambda: works.exists() and works.stat().st_size)
+    downloads.start(second)
+    time.sleep(0.3)
+    assert downloads.cancel(first) and _at_work(works)
+    assert downloads.cancel(second)
+    _until(lambda: downloads.over(first) and downloads.over(second), 5.0)
+    assert not _at_work(works)
 
 
 def test_the_port_follows_magnitudes_own_settings(monkeypatch, tmp_path):
@@ -1096,8 +1446,8 @@ def gateway(monkeypatch, tmp_path):
 def test_a_spec_is_split_and_named():
     spec = f"magnitude:{MODEL}"
     assert providers.parse_model(spec) == ("magnitude", MODEL)
-    assert model_display_name(spec) == ("Qwen4-35B-A3B", "unsloth")
-    assert model_display_name("magnitude:local:My model:ab12") == ("My model", "")
+    assert model_names.parts(spec)[:2] == ("Qwen4 35B A3B", "unsloth")
+    assert model_names.parts("magnitude:local:My model:ab12")[:2] == ("My model", "")
     cfg: dict = {}
     config.set_model_capability(cfg, spec, "context_window", 5000)
     assert providers.context_window_for(spec, cfg) == 5000

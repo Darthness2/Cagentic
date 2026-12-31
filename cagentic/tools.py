@@ -7,6 +7,8 @@ fed back to the model as the tool's output.
 from __future__ import annotations
 
 import base64
+import contextlib
+import errno
 import functools
 import itertools
 import json
@@ -19,6 +21,7 @@ import sys
 import textwrap
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
@@ -29,13 +32,14 @@ from . import diff as _diff
 from . import documents as _documents
 from . import inbox as _inbox
 from . import integrations as _integrations
+from . import known_folders, text_files, ui, web_text, when
 from . import notes as _notes
 from . import personal_os as _personal_os
 from . import proactive as _proactive
 from . import reminders as _reminders
 from . import routines as _routines
 from . import search as _search
-from . import text_files, ui, web_text, when
+from . import tasks as _task_store
 from . import web as _web
 from .config import config_dir, config_path
 from .fmt import fmt_bytes
@@ -154,12 +158,34 @@ def _contain(p: Path, root: Path) -> Path:
     return target_real
 
 
+def _from_git_bash(path: str) -> str:
+    """``/c/Users/Ada`` as Windows writes it.
+
+    That is what `pwd` and `ls` say in Git Bash, and a model takes it from there to the file tools:
+    "path escapes workspace: C:\\c\\Users\\Ada".
+    """
+    drive = re.match(r"/(?:mnt/|cygdrive/)?([A-Za-z])(?=/|$)", path)
+    if not drive or os.path.isdir(drive[0]):
+        return path
+    return f"{drive[1].upper()}:/{path[drive.end() + 1 :]}"
+
+
 def _resolve(path: str, root: Path) -> Path:
     expanded = os.path.expanduser(os.path.expandvars(path))
+    expanded = _from_git_bash(expanded) if _WINDOWS else expanded
     p = Path(expanded)
     if not p.is_absolute():
         p = root / p
-    return p
+    if _from_the_top(expanded) and not os.path.exists(p):
+        # Small models take the folder they work in for the top of everything.
+        inside = root / expanded.lstrip("/\\")
+        p = inside if os.path.exists(inside) else p
+    return known_folders.really(p, root)
+
+
+def _from_the_top(path: str) -> bool:
+    """ "/src/app.py", which names no drive on Windows and no other computer."""
+    return path[:1] in ("/", "\\") and path[1:2] not in ("/", "\\")
 
 
 def _resolve_contained(path: str, root: Path) -> Path:
@@ -167,7 +193,14 @@ def _resolve_contained(path: str, root: Path) -> Path:
 
     Returns the resolved (real) path, which callers may use directly.
     """
-    return _contain(_resolve(path, root), root)
+    p = _resolve(path, root)
+    try:
+        return _contain(p, root)
+    except PathEscapeError as exc:
+        if not _from_the_top(path) or os.path.exists(p):
+            raise
+        inside = path.lstrip("/\\")
+        raise PathEscapeError(f"{exc} For a file in this folder write {inside}, without the slash.")
 
 
 @dataclass
@@ -195,6 +228,8 @@ class ToolContext:
     pending_images: list = field(default_factory=list)
     # What the call did to a memory or a skill (memory.change), for the Undo beside it in the chat.
     undo: dict | None = None
+    # Which entry of the edit history the call made, for the Undo beside a changed file.
+    edit: str = ""
     # Says what a long call is at, to whoever waits for it.
     progress: Callable[[str], None] | None = None
 
@@ -308,8 +343,24 @@ def _find_file(path: Any, root: Path) -> Path:
     raise ToolError(_not_found(path, p, root))
 
 
+_ALLOWED_IN = (
+    "The user can allow it in System Settings > Privacy & Security > {}, for Cagentic or for the "
+    "terminal it runs in."
+)
+
+
 def _blocked(path: str, exc: OSError) -> str:
     """Why the system refused, in words that say what to do about it."""
+    with contextlib.suppress(OSError, TypeError, ValueError):
+        if text_files.elsewhere(os.stat(exc.filename)):
+            return (
+                f"{path} is only online (OneDrive or iCloud) and could not be downloaded now. Ask "
+                "the person to check the internet connection, and that OneDrive or iCloud is on."
+            )
+    if sys.platform == "darwin" and exc.errno == errno.EPERM:
+        # Not "access denied" (EACCES), which is about whose file it is. This is the answer when
+        # the person said "Don't Allow" once: macOS never asks again.
+        return f"macOS keeps {path} back. {_ALLOWED_IN.format('Files and Folders')}"
     if isinstance(exc, PermissionError):
         # What Windows answers for a file that Word or Excel has open, as well as for one that
         # is read-only or somebody else's.
@@ -318,6 +369,24 @@ def _blocked(path: str, exc: OSError) -> str:
             "read-only, or belong to another user. Ask the person to check that."
         )
     return f"could not open {path}: {exc.strerror or exc}"
+
+
+def _not_saved(path: str, p: Path, exc: OSError) -> str:
+    """Why a file could not be written. Windows calls two things "not found" that are something
+    else, and a model then looked for a folder that was there all along."""
+    if _WINDOWS and isinstance(exc, FileNotFoundError):
+        if len(str(p)) > 259:
+            return (
+                f"{path} is too long for Windows: {len(str(p))} characters with all its folders, "
+                "and it takes 259. Use shorter names."
+            )
+        if p.parent.is_dir():
+            return (
+                f'Windows did not let {path} be saved. "Controlled folder access" may be on, in '
+                "Windows Security under Ransomware protection. Ask the person to allow Cagentic "
+                "there, or save it outside Documents, Desktop and Pictures."
+            )
+    return _blocked(path, exc)
 
 
 def _numbered(lines: list[str], first: int) -> tuple[str, int]:
@@ -340,6 +409,8 @@ def t_read_file(args: dict, ctx: ToolContext) -> str:
     try:
         start = max(1, _as_line(args.get("start_line"), "start_line") or 1)
         end = _as_line(args.get("end_line"), "end_line")
+        if end == -1:  # the last line, as in many other tools
+            end = None
         if end is not None and end < start:
             return f"ERROR: end_line ({end}) is before start_line ({start})"
         p = _find_file(path, ctx.root)
@@ -392,6 +463,10 @@ def t_read_file(args: dict, ctx: ToolContext) -> str:
         else:
             lines = text_files.split_lines(text_files.load(p)[0])
     except _documents.DocumentError as exc:
+        # Open in Word or Excel, for instance: only the system's own refusal names the file.
+        why = exc.__cause__
+        if isinstance(why, OSError) and why.filename:
+            return f"ERROR: {_blocked(path, why)}"
         return f"ERROR: {exc}"
     except text_files.NotTextError:
         size = _size(p.stat().st_size)
@@ -550,8 +625,10 @@ def _record_edit(
         import time as _t
 
         hist: list = getattr(state, "edit_history", None) or []
+        ctx.edit = uuid.uuid4().hex
         hist.append(
             {
+                "id": ctx.edit,
                 "ts": _t.time(),
                 "path": str(path.resolve()),
                 "before": before,
@@ -588,6 +665,66 @@ def _record_edit(
     # leaving the pre-edit fingerprint to trip the staleness guard on our
     # own next write.
     _note_file_version(ctx, path)
+
+
+def revert_edits(entries: list[dict]) -> tuple[int, list[str]]:
+    """Restore the given edit-history entries. Returns (reverted, problems).
+
+    Shared by /undo, /rewind and Undo in the app so that all enforce the same guard: never
+    revert a file the user has touched since Cagentic wrote it. Entries must already be
+    ordered newest-first, because two edits to one file only unwind correctly
+    in reverse.
+
+    All or nothing: with a problem anywhere, no file is touched. /rewind says
+    that it reverted nothing, and with some files already put back the next try
+    found those "changed after Cagentic's edit", so it could never succeed.
+    """
+    problems: list[str] = []
+    now: dict[Path, str | None] = {}
+    for entry in entries:
+        path = Path(entry["path"])
+        created = entry.get("op", "edit") == "create"
+        try:
+            if path not in now:
+                now[path] = _read_text_robust(path) if path.exists() else None
+        except (OSError, ValueError) as exc:
+            problems.append(f"{path} couldn't be read: {getattr(exc, 'strerror', None) or exc}")
+            now[path] = None
+            continue
+        if now[path] is None and not created:
+            problems.append(f"{path} no longer exists")
+        elif now[path] not in (None, entry.get("after", "")):
+            problems.append(f"{path} changed after Cagentic's edit, so it was left as it is")
+        now[path] = None if created else entry.get("before", "")
+    if problems:
+        return 0, list(dict.fromkeys(problems))
+
+    reverted = 0
+    held: dict[Path, bytes | None] = {}
+    for entry in entries:
+        path = Path(entry["path"])
+        try:
+            if path not in held:
+                held[path] = path.read_bytes() if path.exists() else None
+            if entry.get("op", "edit") == "create":
+                path.unlink(missing_ok=True)
+            else:
+                # Same raw write the edit tools use: Path.write_text would
+                # translate "\n" to os.linesep and turn an LF file into CRLF
+                # on Windows, so a revert would leave a whole-file diff behind.
+                _write_text_raw(path, entry.get("before", ""), entry.get("encoding"))
+            reverted += 1
+        except OSError as exc:
+            # A file that another program holds open on Windows: the ones before it go back too.
+            problems.append(f"{path} couldn't be written: {exc.strerror or exc}")
+            for done, data in held.items():
+                try:
+                    if data is not None:
+                        text_files._put(done, data, done.exists())
+                except OSError as again:
+                    problems.append(f"{done}: {again}")
+            return 0, list(dict.fromkeys(problems))
+    return reverted, problems
 
 
 def _syntax_note(p: Path, before: str, after: str) -> str:
@@ -689,40 +826,104 @@ def _find_text(raw: str, old: str) -> list[tuple[int, int]]:
     return [m.span() for m in re.finditer(r"(?:\r\n|\r|\n)".join(lines), raw)]
 
 
-def _shared_indent(region: list[str], want: list[str]) -> str | None:
-    """The indentation that `region` has in front of every line of `want`, if it is one and the
-    same; "" when they differ only at the line ends; None when they differ in more."""
-    shared: str | None = None
+def _indent(line: str) -> str:
+    return line[: len(line) - len(line.lstrip())]
+
+
+def _indents(region: list[str], want: list[str]) -> dict[str, str] | None:
+    """What stands in front of the lines in the file, by what stands in front of them in `want`.
+
+    None when the lines differ in more than that, or when one indentation would have to be two.
+    """
+    pairs: dict[str, str] = {}
     for have, line in zip(region, want):
-        have, line = have.rstrip(), line.rstrip()
-        extra = have[: len(have) - len(line)]
-        if extra + line != have or extra.strip() or (line and shared not in (None, extra)):
+        if have.strip() != line.strip():
             return None
-        if line:
-            shared = extra
-    return shared or ""
+        if line.strip() and pairs.setdefault(_indent(line), _indent(have)) != _indent(have):
+            return None
+    return pairs
+
+
+def _indent_there(lead: str, pairs: dict[str, str]) -> str:
+    """The indentation a new line gets in the file, where the model has given it `lead`."""
+    if lead in pairs or not lead or not pairs:
+        return pairs.get(lead, lead)
+    known = sorted((len(k), len(v)) for k, v in pairs.items())
+    (first, there), (last, there_too) = known[0], known[-1]
+    signs = "".join(pairs.values())
+    sign = "\t" if "\t" in signs else " " if signs else lead[0]
+    # How far one of its spaces goes: half as far where it writes two and the file has four.
+    if last > first and there_too > there:
+        far = (there_too - there) / (last - first)
+    elif sign == lead[0]:
+        far = 1.0
+    else:
+        far = there / first if first and there else 1 / 4 if sign == "\t" else 4.0
+    near = max((k for k in known if k[0] <= len(lead)), default=known[0])
+    return sign * max(0, round(near[1] + (len(lead) - near[0]) * far))
 
 
 def _loose_edit(rows: list[str], old: str, new: str) -> tuple[int, int, list[str], str] | None:
-    """Where `old` fits apart from trailing spaces or missing indentation, and what to put there.
+    """Where `old` fits apart from the spaces in front of its lines and behind them, and what to
+    put there.
 
     Only when there is exactly one such place. Lines the edit doesn't change keep the file's own
-    spaces, and new ones get the indentation that was left out. Anything looser is a guess.
+    spaces, and new ones get the file's indentation. Anything looser is a guess.
     """
     want = old.strip("\n").split("\n")
     found = []
     for i in range(len(rows) - len(want) + 1):
         if rows[i].strip() == want[0].strip():
-            indent = _shared_indent(rows[i : i + len(want)], want)
-            if indent is not None:
-                found.append((i, indent))
+            pairs = _indents(rows[i : i + len(want)], want)
+            if pairs is not None:
+                found.append((i, pairs))
     if len(found) != 1:
         return None
-    i, indent = found[0]
+    i, pairs = found[0]
     kept = {line.rstrip(): row for line, row in zip(want, rows[i : i + len(want)])}
     put = new.strip("\n").split("\n") if new.strip("\n") else []
-    put = [kept.get(line.rstrip(), indent + line if line.strip() else line) for line in put]
-    return i, i + len(want), put, indent
+    put = [
+        kept.get(line.rstrip())
+        or (_indent_there(_indent(line), pairs) + line.lstrip() if line.strip() else line)
+        for line in put
+    ]
+    return i, i + len(want), put, "" if all(k == v for k, v in pairs.items()) else "indented"
+
+
+_ESCAPES = re.compile(r"\\([nrt\"'\\])")
+
+
+def _unescaped(text: str) -> str:
+    return _ESCAPES.sub(lambda m: {"n": "\n", "t": "\t", "r": ""}.get(m[1], m[1]), text)
+
+
+def _escaped_twice(text: str, suffix: str) -> bool:
+    """Whether the line breaks of a text for a file came as a backslash and an n.
+
+    Some small models send all of them that way, and the file was one long line. Only when there
+    is no real one, and not between quotes: a script of one line that prints "a\\nb" means it.
+    """
+    first = text.find("\\n")
+    if first < 0 or "\n" in text.strip() or re.search(r"[A-Za-z]:\\", text):
+        return False
+    if suffix in (".tex", ".bat", ".cmd", ".ps1", ".reg"):  # \newcommand, src\new
+        return False
+    before = re.sub(r"\w'\w", "", text[:first])
+    return not any(before.count(quote) % 2 for quote in "\"'`") and (
+        text.count("\\n") > 1 or text.endswith("\\n")
+    )
+
+
+def _text_meant(text: str, suffix: str) -> str:
+    """What a file is to say, without what small models do to it on the way."""
+    if _escaped_twice(text, suffix):
+        text = _unescaped(text)
+    if suffix not in ("", ".md", ".markdown", ".mdx", ".rst", ".txt"):
+        # A whole answer in a code block. In a .py file the first line was "```python".
+        fenced = re.fullmatch(r"\s*```[\w+.#-]*[ \t]*\r?\n(.*?\n)[ \t]*```\s*", text, re.DOTALL)
+        if fenced and not re.search(r"(?m)^[ \t]*```", fenced[1]):
+            text = fenced[1]
+    return text
 
 
 def _closest_region(text: str, old: str) -> str:
@@ -781,11 +982,17 @@ def _plan_edit(raw: str, old: str, new: str, replace_all: bool) -> tuple[str | N
             "ERROR: old_string is empty. Copy the text to change from the file, or use "
             "replace_lines or write_file",
         )
-    spans, label = _find_text(raw, old), "exact"
-    if not spans and (plain := _without_line_numbers(old)) is not None:
-        spans = _find_text(raw, plain) if plain.strip() else []
-        if spans:
-            old, new, label = plain, re.sub(r"(?m)^ *\d+(?:  |$)", "", _norm_eol(new)), "numbered"
+    tries = [(old, new, "exact")]
+    if (plain := _without_line_numbers(old) or "").strip():
+        tries.append((plain, re.sub(r"(?m)^ *\d+(?:  |$)", "", _norm_eol(new)), "numbered"))
+    if (plain := _unescaped(old)) != old and plain.strip():
+        tries.append((plain, new if "\n" in new.strip() else _unescaped(new), "escaped"))
+    spans: list[tuple[int, int]] = []
+    label = ""
+    for sent, put, label in tries:
+        if spans := _find_text(raw, sent):
+            new = put
+            break
 
     if len(spans) == 1 or (spans and replace_all):
         # The model writes LF; splicing that into a CRLF file would leave mixed
@@ -798,8 +1005,8 @@ def _plan_edit(raw: str, old: str, new: str, replace_all: bool) -> tuple[str | N
         return "".join([*parts, raw[at:]]), label, ""
 
     if spans:
-        lines = [raw.count("\n", 0, begin) + 1 for begin, _ in spans]
-        where = ", ".join(map(str, lines[:10])) + (", …" if len(lines) > 10 else "")
+        numbers = [raw.count("\n", 0, begin) + 1 for begin, _ in spans]
+        where = ", ".join(map(str, numbers[:10])) + (", …" if len(numbers) > 10 else "")
         return (
             None,
             "",
@@ -808,12 +1015,14 @@ def _plan_edit(raw: str, old: str, new: str, replace_all: bool) -> tuple[str | N
         )
 
     rows = text_files.split_lines(raw)
-    loose = _loose_edit([row.rstrip("\r\n") for row in rows], _norm_eol(old), _norm_eol(new))
+    plain_rows = [row.rstrip("\r\n") for row in rows]
+    fits = (_loose_edit(plain_rows, _norm_eol(sent), _norm_eol(put)) for sent, put, _ in tries)
+    loose = next((found for found in fits if found), None)
     if loose is None:
         return None, "", _EDIT_NOT_FOUND
-    i, j, put, indent = loose
+    i, j, lines, indent = loose
     label = f"lines {i + 1}-{j}, indented" if indent else "spaces at the line ends"
-    return "".join(rows[:i] + _as_rows(put, rows, i, j) + rows[j:]), label, ""
+    return "".join(rows[:i] + _as_rows(lines, rows, i, j) + rows[j:]), label, ""
 
 
 def _as_rows(lines: list[str], rows: list[str], i: int, j: int) -> list[str]:
@@ -912,6 +1121,9 @@ def _plan_write(args: dict, root: Path, ctx: ToolContext | None) -> Change:
     path, content = args.get("path"), args.get("content")
     if content is None:
         raise ToolError("missing argument 'content': the whole text of the file")
+    if isinstance(content, (dict, list)) and str(path).lower().endswith(".json"):
+        # The object itself, where its text was asked for. There is one way to write it down.
+        content = json.dumps(content, indent=2, ensure_ascii=False) + "\n"
     if not isinstance(content, str):
         raise ToolError(f"'content' must be a string, got {type(content).__name__}")
     if not isinstance(path, str) or not path.strip():
@@ -940,7 +1152,7 @@ def _plan_write(args: dict, root: Path, ctx: ToolContext | None) -> Change:
             f"If you really meant to empty it, pass allow_empty=true."
         )
     plain = _without_line_numbers(content, 1)
-    content = content if plain is None else plain
+    content = _text_meant(content if plain is None else plain, p.suffix.lower())
     if existed:
         # Overwriting a CRLF file with the model's LF text would flip every
         # line ending in it; keep the file's own convention.
@@ -955,6 +1167,8 @@ def _plan_write(args: dict, root: Path, ctx: ToolContext | None) -> Change:
 
 def _plan_edit_file(args: dict, path: str, p: Path, before: str) -> Change:
     old, new = args.get("old_string"), args.get("new_string")
+    if old is None and args.get("edits"):  # several at once, the way multi_edit takes them
+        return _plan_batch(args, path, p, before)
     if not isinstance(old, str) or not isinstance(new, str):
         missing = "old_string" if not isinstance(old, str) else "new_string"
         raise ToolError(
@@ -968,15 +1182,47 @@ def _plan_edit_file(args: dict, path: str, p: Path, before: str) -> Change:
         # The pure planner doesn't know the path; name it here so the model
         # still gets the file in the message it has to act on.
         raise ToolError(f"in {path}: {error.removeprefix('ERROR: ')}")
-    return Change(path, p, before, after, "edit", f"edited {path}", _loose_note(label))
+    note = _loose_note(label)
+    if _syntax_note(p, before, after) and (fitting := _indented_like(p, before, old, new)):
+        again = _plan_edit(before, old, fitting, False)[0]
+        if again is not None and not _syntax_note(p, before, again):
+            after, note = again, _INDENT_NOTE
+    return Change(path, p, before, after, "edit", f"edited {path}", note)
+
+
+def _with_indent(text: str, by: str, *, after_first: bool = False) -> str:
+    """`text` with `by` in front of its lines, or of all but the first."""
+    head, _, rest = text.partition("\n") if after_first else ("", "", text)
+    rest = re.sub(r"(?m)^(?=[^\n]*\S)", by, rest)
+    return f"{head}\n{rest}" if after_first and "\n" in text else head or rest
+
+
+def _indented_like(p: Path, before: str, old: str, new: str) -> str:
+    """The replacement with the indentation of the line it goes into, "" when that isn't it.
+
+    Small models leave it out of the new text, or give it to the first line alone, and the file
+    no longer ran. Python itself says whether that was all that was wrong.
+    """
+    spans = _find_text(before, old)
+    if p.suffix.lower() != ".py" or len(spans) != 1:
+        return ""
+    at = spans[0][0]
+    line = before[max(before.rfind("\n", 0, at), before.rfind("\r", 0, at)) + 1 :]
+    lead = _indent(line.splitlines()[0]) if line else ""
+    inside = at > 0 and before[at - 1] not in "\r\n"
+    fitting = _with_indent(_norm_eol(new), lead, after_first=inside) if lead else ""
+    return fitting if fitting != _norm_eol(new) else ""
+
+
+_INDENT_NOTE = "NOTE: the new text came without its indentation, so it was given that of the file."
 
 
 def _loose_note(label: str) -> str:
     if not label.endswith("indented"):
         return ""
     return (
-        f"NOTE: old_string was missing the file's indentation ({label.removesuffix(', indented')})"
-        ", so the new text got the same one."
+        f"NOTE: old_string had another indentation than {label.removesuffix(', indented')}, so the "
+        "new text was given the file's."
     )
 
 
@@ -1008,14 +1254,23 @@ def _plan_line_range(args: dict, path: str, p: Path, before: str) -> Change:
             f"missing argument 'new_content': the text for lines {start}-{end}. "
             'To delete them, pass new_content="".'
         )
+    new_content = _text_meant(new_content, p.suffix.lower())
     after, s, e, error = _plan_replace_lines(before, start, end, new_content)
     if error or after is None:
         raise ToolError(f"{path}: {error.removeprefix('ERROR: ')}")
+    said = ""
+    if p.suffix.lower() == ".py" and _syntax_note(p, before, after):
+        there = next((row for row in text_files.split_lines(before)[s:e] if row.strip()), "")
+        short = _indent(there)[len(_indent(new_content.splitlines()[0])) :] if new_content else ""
+        again = _plan_replace_lines(before, start, end, _with_indent(new_content, short))[0]
+        if short and again is not None and not _syntax_note(p, before, again):
+            after, said = again, _INDENT_NOTE
     moved = len(text_files.split_lines(after)) - len(text_files.split_lines(before))
     note = ""
     if moved and e < len(text_files.split_lines(before)):
         # The next call of a batch still has the numbers from before this one.
         note = f"NOTE: what was line {e + 1} is now line {e + 1 + moved}."
+    note = "\n".join(filter(None, (said, note)))
     return Change(path, p, before, after, "replace_lines", f"replaced {path}:{s + 1}-{e}", note)
 
 
@@ -1023,6 +1278,8 @@ def _plan_batch(args: dict, path: str, p: Path, before: str) -> Change:
     from .coding_tools import plan_multi_edit
 
     edits = args.get("edits")
+    if not edits and args.get("old_string"):  # a single one, the way edit_file takes it
+        edits = [args]
     after, error, notes = plan_multi_edit(before, edits if isinstance(edits, list) else [])
     if error or after is None:
         raise ToolError(error.removeprefix("ERROR: "))
@@ -1050,10 +1307,16 @@ def plan_change(name: str, args: dict, root: Path, ctx: ToolContext | None = Non
     p = _find_file(path, root)
     assert isinstance(path, str)
     blocked = _stale_file_error(ctx, p, path) if ctx is not None else None
-    if blocked:
+    known = str(p.resolve()) in (getattr(getattr(ctx, "state", None), "file_versions", None) or {})
+    if blocked and (known or name == "replace_lines"):
         raise ToolError(blocked.removeprefix("ERROR: "))
     before, encoding = _text_to_edit(path, p)
     change = _EDIT_PLANS[name](args, path, p, before)
+    if blocked and change.note:
+        # Never read. Text that is in the file word for word is no guess, though: it was in a
+        # search, or in the part of the chat from before a restart. Refusing it cost a round for
+        # nothing, and stood in the chat as a failure.
+        raise ToolError(blocked.removeprefix("ERROR: "))
     change.encoding = encoding
     if change.after == before:
         raise ToolError(f"{path} already says that, so nothing would change")
@@ -1076,6 +1339,33 @@ def change_problem(name: str, args: dict, ctx: ToolContext) -> str:
     return ""
 
 
+def _for_windows_programs(change: Change) -> tuple[text_files.Encoding | None, str]:
+    """How to save a text that has just got its first letters beyond ASCII, and what to say of it.
+
+    Windows PowerShell, Excel and cmd.exe take UTF-8 for the computer's old code page unless they
+    are told. A "–" ends in a quotation mark then, so a script with one in it broke off with
+    "unexpected token", a folder was called "Åžubat" and Excel, where we send every table, showed
+    "MÃ¼ller". The first two read the mark that says UTF-8. A project's tables are for its programs,
+    which stumble over that mark.
+    """
+    kind, text, encoding = change.file.suffix.lower(), change.after, change.encoding
+    if encoding not in (None, text_files.UTF8) or not change.before.isascii() or text.isascii():
+        return encoding, ""
+    if kind in (".ps1", ".psm1", ".psd1") and not text.startswith("#!"):
+        return text_files.MARKED, ""
+    if kind == ".csv" and not any((folder / ".git").exists() for folder in change.file.parents):
+        return text_files.MARKED, (
+            "NOTE: It starts with a byte order mark, for Excel. In Python read it with "
+            "encoding='utf-8-sig'."
+        )
+    if kind in (".bat", ".cmd") and "65001" not in text:
+        return encoding, (
+            "NOTE: Opened with a double click it shows the wrong letters for some of its text. "
+            "The line `chcp 65001 >nul` at the top prevents that."
+        )
+    return encoding, ""
+
+
 def apply_change(name: str, args: dict, ctx: ToolContext) -> str:
     """The body of every tool that changes one text file."""
     try:
@@ -1089,12 +1379,14 @@ def apply_change(name: str, args: dict, ctx: ToolContext) -> str:
         return "ERROR: user denied edit"
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
-        recoded = _write_text_raw(p, after, change.encoding)
+        encoding, letters = _for_windows_programs(change)
+        recoded = _write_text_raw(p, after, encoding)
     except OSError as exc:
-        return f"ERROR: {_blocked(change.path, exc)}"
+        return f"ERROR: {_not_saved(change.path, p, exc)}"
     _record_edit(ctx, p, before, after, change.op, change.encoding)
     adds, dels = _diff.stats(before, after)
-    notes = "".join(f"\n{note}" for note in (change.note, recoded and f"NOTE: {recoded}") if note)
+    said = (change.note, recoded and f"NOTE: {recoded}", letters)
+    notes = "".join(f"\n{note}" for note in said if note)
     return f"OK: {change.done} +{adds} -{dels}{notes}" + _syntax_note(p, before, after)
 
 
@@ -1234,10 +1526,15 @@ def t_grep(args: dict, ctx: ToolContext) -> str:
     # `.*word` finds the lines `word` finds, but Python tries it from every letter of a line. On
     # a minified file, one line of a megabyte, that stopped the whole app.
     pattern = re.sub(r"^(?:\.\*\??)+(?!\+)", "", pattern)
-    path = args.get("path") or "."
+    path = str(args.get("path") or ".")
     before, after, file_glob, mode = _grep_options(args)
     root = ctx.root.resolve()
     try:
+        if not file_glob and set(path) & set("*?{") and not _resolve(path, root).exists():
+            # "src/**/*.py" as the place to look in: that is a folder and a filter.
+            path, wanted = _split_glob(path)
+            within = _shown(_resolve_contained(path, root), root)
+            file_glob = wanted if within == "." else f"{within}/{wanted}"
         base = _resolve_contained(path, root)
         if not base.is_dir():
             named = base.exists() or base.suffix
@@ -1298,21 +1595,33 @@ def t_grep(args: dict, ctx: ToolContext) -> str:
         )
     if skipped.big:
         notes.append(f"[Not searched, too big: {', '.join(skipped.big[:5])}]")
+    if skipped.elsewhere:
+        names = ", ".join(skipped.elsewhere[:5])
+        more = len(skipped.elsewhere) - 5
+        notes.append(
+            f"[Not searched, because they are only online (OneDrive, iCloud): {names}"
+            f"{f' and {more:,} more' if more > 0 else ''}. read_file on one downloads it.]"
+        )
     return "\n".join([*(rows or ["(no matches)"]), *notes])
 
 
+def _split_glob(pattern: str) -> tuple[str, str]:
+    """("src", "**/*.py"): the folders that are written out, and what is searched for in there."""
+    parts = pattern.replace("\\", "/").split("/")
+    fixed = next(
+        (i for i, part in enumerate(parts[:-1]) if set(part) & set("*?[{")), len(parts) - 1
+    )
+    return "/".join(parts[:fixed]), "/".join(parts[fixed:])
+
+
 def t_glob(args: dict, ctx: ToolContext) -> str:
-    pattern = str(args.get("pattern") or "").strip().replace("\\", "/")
+    pattern = str(args.get("pattern") or "").strip()
     if not pattern:
         return "ERROR: missing argument 'pattern', for example **/*.md"
     root = ctx.root.resolve()
     # The folders that are written out are walked to, not searched for. That takes no time, and
     # it is the only way into one that searches leave out, such as node_modules.
-    parts = pattern.split("/")
-    fixed = next(
-        (i for i, part in enumerate(parts[:-1]) if set(part) & set("*?[{")), len(parts) - 1
-    )
-    folder, wanted = "/".join(parts[:fixed]), "/".join(parts[fixed:])
+    folder, wanted = _split_glob(pattern)
     try:
         inside = _contain(_resolve(folder or ".", _find_folder(args.get("path"), root)), root)
     except (PathEscapeError, ToolError) as exc:
@@ -1429,8 +1738,20 @@ def t_note_get(args: dict, ctx: ToolContext) -> str:
         return "ERROR: note_get requires 'name'"
     note = _notes.get(name)
     if not note:
-        return f"(no note named '{name}')"
+        return f"(no note named '{name}'){_the_notes()}"
     return _truncate(f"--- {note.name} ({note.path}) ---\n{note.body}")
+
+
+def _the_notes() -> str:
+    """The names there are, for a model that has made one up from what the person said."""
+    there = [n.name for n in _notes.list_all()]
+    more = f" and {len(there) - 30} more" if there[30:] else ""
+    return (
+        f"\n[The notes there are: {', '.join(there[:30])}{more}. note_search finds one by a word "
+        "that is in it.]"
+        if there
+        else "\n[There are no notes at all so far.]"
+    )
 
 
 def t_note_list(args: dict, ctx: ToolContext) -> str:
@@ -1464,7 +1785,7 @@ def t_note_delete(args: dict, ctx: ToolContext) -> str:
         return "ERROR: user denied"
     note = _notes.get(name)
     if note is None or not _notes.delete(name):
-        return f"ERROR: no note named '{name}'"
+        return f"ERROR: no note named '{name}'{_the_notes()}"
     return f"OK: deleted note '{note.name}'"
 
 
@@ -1482,7 +1803,7 @@ def t_chat_search(args: dict, ctx: ToolContext) -> str:
             f"({_sessions.fmt_time(chat['updated_at'])}, id {chat['id']}) ---"
         )
         around = _sessions.snippets(
-            chat["messages"], query, before=80, after=160, most=3, title=chat["title"]
+            chat["said"], query, before=80, after=160, most=3, title=chat["title"]
         )
         out.extend(f"  [{role}] {text}" for role, text in around)
         if len(out) >= 40:
@@ -1512,31 +1833,57 @@ def t_chat_get(args: dict, ctx: ToolContext) -> str:
 # ============================================================================
 
 
-def _which(kind: str, args: dict) -> tuple[str, str]:
+def _which(kind: str, args: dict, items: _Items | None = None) -> tuple[str, str]:
     """The id of the one thing a call is about, or "" and what to tell the model instead.
 
     A small model passes on what the person said, "the dentist one", where an id belongs, and "no
     such reminder" was all it got to work with. What is open comes before what is done or over.
     """
     asked = str(args.get("id") or args.get("text") or args.get("title") or args.get("name") or "")
-    asked = asked.strip().casefold()
+    asked = " ".join(asked.casefold().split())
     if not asked:
         return "", f"ERROR: give the 'id' of the {kind}"
-    items = _KINDS[kind]()
+    items = _KINDS[kind]() if items is None else items
     if any(i == asked for i, *_ in items):
         return asked, ""
     # A prefix, or words, can mean several, and acting on the first of them changed the wrong one.
     hits = [i for i, *_ in items if i.startswith(asked)]
     hits = hits or [i for i, name, _, current in items if current and name.casefold() == asked]
-    hits = hits or [i for i, name, _, current in items if current and asked in name.casefold()]
-    hits = hits or [i for i, name, *_ in items if asked in name.casefold()]
+    hits = hits or [i for i, name, _, current in items if current and _named_by(asked, name)]
+    hits = hits or [i for i, name, *_ in items if _named_by(asked, name)]
+    every = not hits and bool(_EVERY_ONE.fullmatch(asked))
+    if not hits and not every:  # "the dentist one", "my dentist reminder"
+        words = [w for w in re.split(r"[\s,.]+", asked) if w not in {*_POINTING, *kind.split()}]
+        for some in (True, False):
+            hits = hits or [
+                i
+                for i, name, _, current in items
+                if words and (current or not some) and all(_named_by(w, name) for w in words)
+            ]
     if len(hits) == 1:
         return hits[0], ""
     lines = [f"{i}  {line}" for i, _, line, current in items if (i in hits if hits else current)]
     listed = "\n".join(lines[:15]) or "(there is none)"
+    if every:
+        return "", f"ERROR: one {kind} at a time, each by its id:\n{listed}"
     if hits:
         return "", f"ERROR: '{asked}' matches {len(hits)}, use the full id:\n{listed}"
     return "", f"ERROR: no {kind} '{asked}'. There is:\n{listed}"
+
+
+# What stands around the name of a thing when somebody points at it.
+_POINTING = frozenset("the a an my this that one to about for of on event appointment item".split())
+_EVERY_ONE = re.compile(r"\*|(?:all|every|everything|every one|both|alle|hepsi)\b.*")
+
+
+def _named_by(asked: str, name: str) -> bool:
+    """Whether *asked* stands in *name*, from the beginning of a word on. "Delete all my reminders"
+    came as the id "all", and that is in "Call Ben"."""
+    name = name.casefold()
+    at = name.find(asked)
+    while at > 0 and asked[0].isascii() and name[at - 1].isascii() and name[at - 1].isalnum():
+        at = name.find(asked, at + 1)
+    return at >= 0
 
 
 # (id, name, the line that shows it, whether it can still be meant by its name)
@@ -1592,13 +1939,49 @@ def _mailbox_items() -> _Items:
     ]
 
 
+def _inbox_items() -> _Items:
+    return [
+        (
+            item["id"],
+            str(item.get("title") or ""),
+            _inbox_line(item).partition("  ")[2],
+            item.get("status") in _inbox.OPEN,
+        )
+        for item in _inbox.every_item()
+    ]
+
+
+def _task_items(graph: _task_store.TaskGraph | None = None) -> _Items:
+    listed = (graph or _task_store.TaskGraph()).list()
+    return [(t.id, t.title, t.line(), t.status in _task_store.OPEN) for t in listed]
+
+
+def _job_items(work: Any = None) -> _Items:
+    from . import background
+
+    jobs = [job for one in ([work] if work else background.executors()) for job in one.list()]
+    return [
+        (j.id, j.label, f"{j.label}  ({_JOB_IS[j.status]})", j.status == "running") for j in jobs
+    ]
+
+
+_JOB_IS = {
+    "running": "still running",
+    "done": "it has ended",
+    "failed": "it ended with an error",
+    "cancelled": "it was stopped",
+    "closed": "it ended when Cagentic was closed",
+}
 _KINDS: dict[str, Callable[[], _Items]] = {
     "reminder": _reminder_items,
+    "task": _task_items,
+    "background job": _job_items,
     "goal": _goal_items,
     "event": _event_items,
     "routine": _routine_items,
     "calendar": _calendar_items,
     "mailbox": _mailbox_items,
+    "inbox item": _inbox_items,
 }
 
 
@@ -1608,6 +1991,10 @@ def _kind_of(tool: str) -> str:
         return "calendar"
     if tool.startswith("email_connection_"):
         return "mailbox"
+    if tool.startswith("inbox_"):
+        return "inbox item"
+    if tool in ("task_stop", "task_wait", "task_status", "task_output"):
+        return "background job"
     return tool.removeprefix("calendar_").split("_")[0]
 
 
@@ -1633,16 +2020,23 @@ def times_and_names(tool: str, args: dict) -> dict:
             text, said = _reminders.apart(
                 str(shown.get("text") or ""), str(shown.get("when") or "")
             )
-            shown.pop("when", None)
-            if text:
-                shown["text"] = text
-            moment, rhythm = when.parse(said), when.parse_repeat(said)
-            if rhythm:
-                said = when.say_repeat(rhythm.days, rhythm.clock)
-            elif moment and moment.kind != "offset":  # "in 20 minutes" counts from the yes
-                said = when.say(moment.at)
             if said:
                 shown["when"] = said
+            else:
+                shown.pop("when", None)
+            if text:
+                shown["text"] = text if found else _reminders.thing(text)
+            known, moment = _reminders.get(found), when.parse(said)
+            from_the_yes = moment and moment.kind == "offset"  # "in 20 minutes"
+            if known and known.due_at and when.shifted(said, known.due_at):
+                from_the_yes = False  # "an hour later" counts from the time it has
+            if found and said.lower() in ("", "never", *_NOTHING):
+                shown |= {"when": "without a time"} if "when" in args else {}
+            elif said and not from_the_yes:
+                at, repeat = _reminders.moved(known, said) if known else _reminders.time_of(said)
+                shown["when"] = (
+                    when.say_repeat(repeat["days"], repeat["time"]) if repeat else when.say(at)
+                )
         if kind == "event" and (times := _event_times(shown)):
             event = _personal_os.get_event(found)
             span = (
@@ -1661,7 +2055,7 @@ def times_and_names(tool: str, args: dict) -> dict:
                     "it searches the web by itself, and doesn't see your calendar or notes"
                 )
         if shown.get("target"):
-            target = _personal_os.parse_timestamp(shown["target"], "target")
+            target = _personal_os.target_day(shown["target"])
             shown["target"] = when.say(target or 0, timed=False)
     except ValueError:
         pass  # shown as it came; the tool says what is wrong with it
@@ -1677,11 +2071,9 @@ def _as_tag_list(raw) -> list[str]:
     """
     if not raw:
         return []
-    if isinstance(raw, str):
-        return [t.strip() for t in raw.split(",") if t.strip()]
-    if isinstance(raw, (list, tuple, set)):
-        return [str(t).strip() for t in raw if str(t).strip()]
-    return [str(raw)]
+    # A lone string is in a list by now (`tidy_arguments`), and "work, home" was one tag again.
+    given = raw if isinstance(raw, (list, tuple, set)) else [raw]
+    return [t.strip() for each in given for t in str(each).split(",") if t.strip()]
 
 
 def _unclear(problem: Exception | str) -> str:
@@ -1726,14 +2118,25 @@ def _reminder_status(raw: Any) -> str | None:
     return _reminders.STATUSES.get(str(raw or "").strip().lower())
 
 
+def t_clock(args: dict, ctx: ToolContext) -> str:
+    """ "Is it too late to call?" ended in a guess, or in a question to allow the command `date`."""
+    zone = time.strftime("%z")
+    return f"It is {when.say_now()} (UTC{zone[:3]}:{zone[3:]})."
+
+
 def t_reminder_list(args: dict, ctx: ToolContext) -> str:
     status = _reminder_status(args.get("status"))
     every = bool(args.get("include_done")) or args.get("status") == "all"
     rems = _reminders.list_all(status=status, include_done=every)
-    if not rems:
-        return "(no reminders)"
-    more = f"\n  … {len(rems) - 80} more" if len(rems) > 80 else ""
-    return "\n".join(r.short() for r in rems[:80]) + more
+    lines = [r.short() for r in rems[:80]] or ["(no reminders)"]
+    if len(rems) > 80:
+        lines.append(f"  … {len(rems) - 80} more")
+    # Asked for those that are done, "(no reminders)" was passed on as "you have none", with three
+    # of them open.
+    if status not in (None, "pending") and (left := len(_reminders.list_all())):
+        lines[0] = f"(none are {status})" if not rems else lines[0]
+        lines.append(f"[{left} are open: reminder_list without a status lists them.]")
+    return "\n".join(lines + _elsewhere(ctx, "reminder_list"))
 
 
 def t_reminder_done(args: dict, ctx: ToolContext) -> str:
@@ -1756,18 +2159,19 @@ def t_reminder_delete(args: dict, ctx: ToolContext) -> str:
 
 def t_reminder_update(args: dict, ctx: ToolContext) -> str:
     rid, problem = _which("reminder", args)
-    if problem:
-        return problem
+    known = _reminders.get(rid)
+    if problem or known is None:
+        return problem or f"ERROR: no reminder {rid}"
     changes: dict = {}
     if args.get("id") and str(args.get("text") or "").strip():
         changes["text"] = str(args["text"]).strip()
     if "when" in args:
         said = str(args["when"] or "").strip()
-        if said.lower() in ("", "none", "null", "never", "no time"):
+        if said.lower() in ("", "never", *_NOTHING):
             changes.update(due_at=None, repeat=None)
         else:
             try:
-                changes["due_at"], repeat = _reminders.time_of(said)
+                changes["due_at"], repeat = _reminders.moved(known, said)
             except ValueError as e:
                 # It went on without its time, and never rang again.
                 return _unclear(e)
@@ -1794,26 +2198,41 @@ def t_reminder_update(args: dict, ctx: ToolContext) -> str:
 # ============================================================================
 
 
-def _goal_line(goal: dict) -> str:
+def _goal_line(goal: dict, note: str = "") -> str:
     done, target = goal.get("progress"), goal.get("target_at")
     status = goal.get("status", "active")
     said = [
         f"{done}%" if done else "",
         f"by {when.say(target, timed=False).removeprefix('on ')}" if target else "",
         status if status != "active" else "",
+        note,
     ]
     return goal["title"] + (f"  ({', '.join(filter(None, said))})" if any(said) else "")
+
+
+def _same_goal(goal: dict, title: str) -> bool:
+    return goal.get("status") == "active" and goal["title"].casefold() == title.casefold()
 
 
 def t_goal_create(args: dict, ctx: ToolContext) -> str:
     if not args.get("title"):
         return "ERROR: goal_create requires 'title'"
     try:
-        target = _personal_os.parse_timestamp(args.get("target"), "target")
+        target = _personal_os.target_day(args.get("target"))
         if target and target < time.time() - 86400:
             raise ValueError(f"the target '{args['target']}' is over")
+        title = str(args["title"]).strip()
+        again = next((g for g in _personal_os.list_goals() if _same_goal(g, title)), None)
+        if again:
+            changes = {
+                key: args[key] for key in ("description", "category", "progress") if args.get(key)
+            }
+            if target:
+                changes["target_at"] = args["target"]
+            goal = _personal_os.update_goal(again["id"], **changes) or again
+            return f"OK: {goal['id']}  {_goal_line(goal, 'it was there already')}"
         goal = _personal_os.create_goal(
-            args["title"],
+            title,
             description=args.get("description", ""),
             target_at=target,
             category=args.get("category", "personal"),
@@ -1842,6 +2261,8 @@ def t_goal_update(args: dict, ctx: ToolContext) -> str:
         changes["title"] = args["title"]
     if "target" in args:
         changes["target_at"] = args["target"]
+    if not changes:
+        return "ERROR: nothing to change: give a progress, status, title, target or description"
     try:
         goal = _personal_os.update_goal(goal_id, **changes)
     except ValueError as e:
@@ -1857,20 +2278,20 @@ def t_goal_delete(args: dict, ctx: ToolContext) -> str:
     return f"OK: deleted: {goal['title']}"
 
 
-def _event_line(event: dict, calendars: dict[str, str] | None = None) -> str:
+def _event_line(event: dict, calendars: dict[str, str] | None = None, note: str = "") -> str:
     """An event in one line. *calendars* names those whose events are copies (`names`)."""
     status = str(event.get("status") or "confirmed")
-    more = [event.get("location"), status if status != "confirmed" else ""]
+    more = [event.get("location"), status if status != "confirmed" else "", note]
     if name := (calendars or {}).get(str(event.get("source"))):
         more.append(f"in {name}")
     said = ", ".join(str(part) for part in (_personal_os.say_span(event), *more) if part)
     return f"{event['title']}  ({said})"
 
 
-def _saved_event(event: dict) -> str:
+def _saved_event(event: dict, note: str = "") -> str:
     # A model writes the year it was trained in. Yesterday is a slip as well, more often than not.
     over = float(event.get("end_at") or 0) < time.time()
-    return f"OK: {event['id']}  {_event_line(event)}" + (
+    return f"OK: {event['id']}  {_event_line(event, _integrations.names(), note)}" + (
         f"\n[That is in the past, it is now {when.say_now()}. Unless the user meant that, "
         "correct it with calendar_event_update]"
         if over
@@ -1886,45 +2307,105 @@ def _event_times(args: dict) -> dict:
         "duration_minutes": "length",
         "all_day": "all_day",
     }
-    return {name: args[key] for key, name in names.items() if args.get(key) not in (None, "")}
+    times = {name: args[key] for key, name in names.items() if args.get(key) not in (None, "")}
+    if isinstance(start := times.get("start_at"), str) and not {"end_at", "length"} & times.keys():
+        if both := when.from_to(start):  # "Thursday 14:00-15:00"
+            times["start_at"], times["end_at"] = both
+    return times
+
+
+def _only_once(args: dict) -> str:
+    """What a model hears that asked for an event every week: it was saved once, under an "OK", and
+    the person was told that it comes back."""
+    asked = [args.get(key) for key in ("recurrence", "repeat", "repeats", "frequency", "rrule")]
+    asked += [args.get("start")]
+    said = next((str(one) for one in asked if one and _comes_back(str(one))), "")
+    return (
+        f"an event here is once, and doesn't come back ('{said}'). Add each date that matters, or "
+        "set a reminder that comes back: reminder_add, when 'every monday at 18:00'"
+        if said
+        else ""
+    )
+
+
+def _comes_back(said: str) -> bool:
+    return when.repeats(said) or bool(
+        re.search(r"\b(?:yearly|annual|every|freq=|biweekly|fortnight|true)", said, re.I)
+    )
 
 
 def t_calendar_event_add(args: dict, ctx: ToolContext) -> str:
     if not args.get("title") or not args.get("start"):
         return "ERROR: calendar_event_add requires 'title' and 'start'"
+    once = _only_once(args)
+    if once and when.repeats(str(args["start"])):
+        return f"ERROR: nothing was saved: {once}."
+    title, times = str(args["title"]).strip(), _event_times(args)
     try:
+        start, end, all_day = _personal_os.event_span(**times)
+        # A model that repeats its call, or is asked a second time.
+        again = next(
+            (
+                event
+                for event in _personal_os.list_events(start_at=start, end_at=start)
+                if event["title"].casefold() == title.casefold() and event["start_at"] == start
+            ),
+            None,
+        )
+        about = {key: args[key] for key in ("description", "location") if args.get(key)}
+        if again:
+            if times.keys() & {"end_at", "length"}:
+                about |= {"start_at": start, "end_at": end, "all_day": all_day}
+            if about and again.get("source") not in _integrations.names():
+                again = _personal_os.update_event(again["id"], **about) or again
+            return _saved_event(again, "it was there already")
         event = _personal_os.create_event(
-            args["title"],
-            description=args.get("description", ""),
-            location=args.get("location", ""),
-            **_event_times(args),
+            title, start_at=start, end_at=end, all_day=all_day, **about
         )
     except ValueError as e:
         return _unclear(e)
-    return _saved_event(event)
+    return _saved_event(event) + (f"\n[Tell the user: {once}.]" if once else "")
 
 
 def t_calendar_event_list(args: dict, ctx: ToolContext) -> str:
     try:
         # Whole days: "today" to "today" was no time at all, and never had anything in it.
-        start, end, _ = _personal_os.event_span(
+        start, end = _personal_os.asked_span(
             args.get("start") or "today",
             args.get("end") or (None if args.get("start") else "in 30 days"),
-            all_day=True,
-            ahead=False,  # last January can be asked for
         )
+        other = ""
     except ValueError:  # "this week": showing more than was asked beats an error
-        start, end, _ = _personal_os.event_span("today", "in 30 days", all_day=True)
+        start, end = _personal_os.asked_span("today", "in 30 days")
+        # "Last week" was answered with the month to come, as if that was it.
+        other = (
+            "\n[Those days weren't understood, so this is from today on, for 30 days. For others "
+            "give start and end as YYYY-MM-DD.]"
+        )
     events = _personal_os.list_events(start_at=start + 1, end_at=end - 1)
     behind = "".join(f"\n[{line}]" for line in _integrations.behind())
+    if not args.get("start") and not args.get("end") or not events:
+        # "When is my dentist appointment?" was looked up in the next 30 days, and there was none.
+        if later := [e for e in _personal_os.list_events(start_at=end) if e["start_at"] >= end]:
+            more = f", and {len(later) - 1} more: give start and end for those" if later[1:] else ""
+            other += f"\n[After that comes {_event_line(later[0], _integrations.names())}{more}.]"
     if not events:
         span = {"start_at": start, "end_at": end, "all_day": True}
         said = _personal_os.say_span(span).removesuffix(", all day")
-        return f"(no calendar events {said}){behind}"
+        if not _integrations.names():  # "nothing tomorrow" was said with a full day on the phone
+            behind = (
+                "\n[None of the user's own calendars is connected: this knows only what was added "
+                f"here. {_join_there('calendar')}]"
+            )
+        return f"(no calendar events {said}){other}{behind}"
     calendars = _integrations.names()
     more = f"\n… {len(events) - 100} more" if len(events) > 100 else ""
-    lines = [f"{e['id']}  {_event_line(e, calendars)}" for e in events[:100]]
-    return "\n".join(lines) + more + behind
+    now = time.time()  # "this week" has the days that are over in it too
+    lines = [
+        f"{e['id']}  {_event_line(e, calendars, 'over' if float(e.get('end_at') or 0) < now else '')}"
+        for e in events[:100]
+    ]
+    return "\n".join(lines) + more + other + behind
 
 
 def _event_to_change(args: dict) -> tuple[str, str]:
@@ -1961,6 +2442,8 @@ def t_calendar_event_update(args: dict, ctx: ToolContext) -> str:
     if args.get("id") and args.get("title"):
         changes["title"] = args["title"]
     changes |= _event_times(args)
+    if not changes:
+        return "ERROR: nothing to change: give a start, end, title, location, description or status"
     try:
         event = _personal_os.update_event(event_id, **changes)
     except ValueError as e:
@@ -1987,9 +2470,18 @@ def t_personal_briefing(args: dict, ctx: ToolContext) -> str:
     return "\n".join(lines)
 
 
+def _join_there(what: str) -> str:
+    """A password or a private address that is typed into a chat stays in it, and a model in the
+    cloud reads it. So the way that needs neither is named, instead of asking for them."""
+    return (
+        f"The user connects a {what} in the Cagentic app: Settings > Tools, 'Add a {what}' under "
+        f"'Calendar and goals'. Tell them so, and don't ask for a password or an address here."
+    )
+
+
 def t_calendar_connection_create(args: dict, ctx: ToolContext) -> str:
     if not args.get("url"):
-        return "ERROR: missing argument 'url': the address of the calendar"
+        return f"ERROR: the address of the calendar is needed\n[{_join_there('calendar')}]"
     try:
         result = _integrations.connect(
             str(args.get("name") or ""),
@@ -2029,7 +2521,7 @@ def t_calendar_connection_create(args: dict, ctx: ToolContext) -> str:
 def t_calendar_connection_list(args: dict, ctx: ToolContext) -> str:
     connections = _integrations.list_connections()
     if not connections:
-        return "(no calendars are connected)"
+        return f"(no calendars are connected)\n[{_join_there('calendar')}]"
     return "\n".join(
         f"{item['id']}  {item['name']}  ({_calendar_words(item)}: {item['detail']})"
         + (f" {item['note']}" if item["note"] else "")
@@ -2104,58 +2596,113 @@ def t_notification_update(args: dict, ctx: ToolContext) -> str:
 
 
 def t_inbox_capture(args: dict, ctx: ToolContext) -> str:
-    if not args.get("title"):
-        return "ERROR: inbox_capture requires 'title'"
-    item = _inbox.create_item(
-        args["title"],
-        summary=args.get("summary", ""),
-        kind=args.get("kind", "capture"),
-        priority=args.get("priority", 0),
-        tags=args.get("tags") or [],
-    )
-    return f"OK: {item['id']} — {item['title']}"
+    title = " ".join(str(args.get("title") or "").split())
+    if not title:
+        return "ERROR: missing argument 'title': what to put into the inbox"
+    kind = str(args.get("kind") or "").strip().lower()
+    more: dict[str, Any] = {
+        "summary": str(args.get("summary") or ""),
+        "priority": args.get("priority") or 0,
+        "tags": _as_tag_list(args.get("tags")),
+    }
+    # Said a second time, it is still one thing.
+    again = next((i for i in _inbox.put_aside() if i["title"].casefold() == title.casefold()), None)
+    if again:
+        _inbox.update_item(again["id"], **{key: value for key, value in more.items() if value})
+        return f"OK: {again['id']}  {again['title']}  (it was in the inbox already)"
+    kind = {"todo": "task", "to-do": "task", "to_do": "task", "reminder": "task"}.get(kind, kind)
+    kind = kind if kind in ("message", "document", "task") else "capture"
+    return f"OK: {_inbox_line(_inbox.create_item(title, kind=kind, **more))}"
 
 
 def t_inbox_list(args: dict, ctx: ToolContext) -> str:
-    items = _inbox.list_items(
-        status=args.get("status"),
-        include_archived=bool(args.get("include_archived", False)),
-        limit=args.get("limit", 100),
-    )
-    about = "".join(f"\n[{line}]" for line in _inbox.about_mail())
-    if not items:
-        return "(inbox is empty)" + about
-    return "\n".join(_inbox_line(item) for item in items) + about
+    """What is open, or what the model asks for. What was done stayed on it for good."""
+    said, now = str(args.get("status") or "").strip().lower(), time.time()
+    every = _inbox.list_items(include_archived=True, limit=500)
+    later = [i for i in _inbox.every_item() if float(i.get("snoozed_until") or 0) > now]
+    if (
+        said in _inbox.ITEM_STATUSES
+        or _inbox.STATUSES.get(said, "new") != "new"
+        or said == "unread"
+    ):
+        items = [i for i in every + later if i.get("status") == _inbox.STATUSES[said]]
+    elif said in ("all", "any", "every", "everything") or args.get("include_archived"):
+        items = every + later
+    else:
+        items = [i for i in every if i.get("status") in _inbox.OPEN]
+    room = max(1, min(500, int(args.get("limit") or 100)))
+    lines = [_inbox_line(item) for item in items[:room]] or ["(no items in the inbox)"]
+    if len(items) > room:
+        lines.append(f"\u2026 {len(items) - room} more")
+    left = {
+        "done": sum(i.get("status") == "done" for i in every if i not in items),
+        "put off": sum(i.get("status") in _inbox.OPEN for i in later if i not in items),
+    }
+    if hidden := ", ".join(f"{n} {what}" for what, n in left.items() if n):
+        lines.append(f"[Not listed: {hidden}. status='all' lists these too.]")
+    known = _inbox.about_mail()
+    if not _inbox.list_email_connections():
+        known.append(_join_there("mailbox"))
+    lines += [f"[{line}]" for line in known]
+    return "\n".join(lines + _elsewhere(ctx, "inbox_list"))
 
 
 def _inbox_line(item: dict) -> str:
-    came = item.get("kind") == "email" and item.get("received_at")
-    return (
-        f"{item['id']}  [{item.get('status', 'new')}/{item.get('kind', 'item')}]  "
-        f"{item['title']}"
-        + (f" — {item['sender']}" if item.get("sender") else "")
-        + (f" ({when.say(float(came))})" if came else "")
+    """ "x1a2b3c4  Call the bank — about the card  (task, urgent)"."""
+    mail, now = item.get("kind") == "email", time.time()
+    said = str(item.get("sender") or "")
+    said = said or textwrap.shorten(str(item.get("summary") or ""), 100, placeholder="…")
+    came = f" ({when.say(float(item['received_at']))})" if mail and item.get("received_at") else ""
+    state = str(item.get("status") or "new")
+    until = float(item.get("snoozed_until") or 0)
+    facts = (
+        "" if mail or item.get("kind") == "capture" else str(item.get("kind") or ""),
+        ("unread" if mail else "") if state == "new" else "" if state == "read" else state,
+        ("", "medium priority", "high priority", "urgent")[
+            _inbox.priority_of(item.get("priority"))
+        ],
+        f"put off until {when.say(until, fixed=True).removeprefix('on ')}" if until > now else "",
     )
+    about = f" \u2014 {said}" if said else ""
+    extra = ", ".join(fact for fact in facts if fact)
+    return f"{item['id']}  {item['title']}{about}{came}" + (f"  ({extra})" if extra else "")
 
 
 def t_inbox_update(args: dict, ctx: ToolContext) -> str:
-    item_id = str(args.get("id", ""))
-    if not item_id:
-        return "ERROR: inbox_update requires 'id'"
-    changes = {
-        key: args[key]
-        for key in ("title", "summary", "status", "priority", "tags", "snoozed_until")
-        if key in args
-    }
+    item_id, problem = _which("inbox item", args)
+    if problem:
+        return problem
+    changes = {key: args[key] for key in ("summary", "priority") if key in args}
+    if args.get("id") and args.get("title"):  # without an id, the title says which one it is
+        changes["title"] = args["title"]
+    if "tags" in args:
+        changes["tags"] = _as_tag_list(args["tags"])
+    said = str(args.get("status") or "").strip().lower()
+    if said and not (said in ("snoozed", "snooze") and args.get("snoozed_until")):
+        if said not in _inbox.STATUSES:
+            return f"ERROR: status is one of new, read, done, archived, and not '{said}'"
+        changes["status"] = _inbox.STATUSES[said]
+    if "snoozed_until" in args:
+        try:
+            until = _personal_os.parse_timestamp(args["snoozed_until"], "snoozed_until")
+        except ValueError as e:
+            return _unclear(e)
+        changes["snoozed_until"] = until
+    if not changes:
+        return "ERROR: nothing to change: give a status, title, summary, priority or snoozed_until"
     item = _inbox.update_item(item_id, **changes)
-    return f"OK: {item['id']} — {item['title']}" if item else f"ERROR: no inbox item {item_id}"
+    if not item:
+        return f"ERROR: no inbox item {item_id}"
+    quiet = "\n[It is only listed again then. For something that rings, use reminder_add.]"
+    return f"OK: {_inbox_line(item)}" + (quiet if changes.get("snoozed_until") else "")
 
 
 def t_inbox_delete(args: dict, ctx: ToolContext) -> str:
-    item_id = str(args.get("id", ""))
-    if not item_id:
-        return "ERROR: inbox_delete requires 'id'"
-    return "OK: deleted" if _inbox.delete_item(item_id) else f"ERROR: no inbox item {item_id}"
+    item_id, problem = _which("inbox item", args)
+    title = next((name for i, name, *_ in _inbox_items() if i == item_id), "")
+    if not _inbox.delete_item(item_id):
+        return problem or f"ERROR: no inbox item {item_id}"
+    return f"OK: deleted: {title}"
 
 
 _MAILBOX = ("username", "password", "host")
@@ -2189,7 +2736,7 @@ def t_email_connection_create(args: dict, ctx: ToolContext) -> str:
 def t_email_connection_list(args: dict, ctx: ToolContext) -> str:
     connections = _inbox.list_email_connections()
     if not connections:
-        return "(no mailboxes are connected)"
+        return f"(no mailboxes are connected)\n[{_join_there('mailbox')}]"
     return "\n".join(
         f"{item['id']}  {item['name']}  ({item['endpoint']}: {item['detail']})"
         for item in connections
@@ -2219,7 +2766,7 @@ def t_email_connection_delete(args: dict, ctx: ToolContext) -> str:
     named = {c["id"]: c["name"] for c in _inbox.list_email_connections()}
     if not _inbox.delete_email_connection(connection_id, remove_items=remove):
         return f"ERROR: there is no mailbox '{connection_id}'"
-    what = "Its mails are gone from the inbox here" if remove else "Its mails stay in the inbox"
+    what = "Its emails are gone from the inbox here" if remove else "Its emails stay in the inbox"
     return (
         f"OK: disconnected {named.get(connection_id, connection_id)}\n"
         f"{what}. The mailbox itself is as it was."
@@ -2254,8 +2801,8 @@ def _saved_routine(routine: dict, ctx: ToolContext) -> str:
             "Notifications. Tell the user."
         )
     said += (
-        f"\nIt runs next {when.say(routine['next_run_at'])}, while the Cagentic app is open or in the "
-        "tray. The result comes as a notification and is kept in a chat of that name."
+        f"\nThe next time is {when.say(routine['next_run_at'])}, while the Cagentic app is open or in "
+        "the tray. The result comes as a notification and is kept in a chat of that name."
     )
     if routine.get("web"):
         return said + " It can use the web, and doesn't see the calendar, notes or chats."
@@ -2428,6 +2975,48 @@ def _mcp_problem(server: Any, args: dict, ctx: ToolContext) -> str:
     return problem
 
 
+def _nothing_to_say_yes_to(name: str, args: dict, ctx: ToolContext) -> str:
+    """What is wrong with a call about a reminder, an event, a goal, a routine or a note, as far as
+    it is wrong whatever the person answers: "Delete a reminder: r12345678" was asked about one that
+    isn't there, and "when: after lunch" allowed, for the answer that it isn't understood."""
+    kind = _kind_of(name)
+    if name == "note_delete":
+        named = str(args.get("name") or "")
+        return "" if _notes.get(named) else f"ERROR: no note named '{named}'{_the_notes()}"
+    if kind not in _KINDS or not name.endswith(("_add", "_create", "_update", "_delete", "_done")):
+        return ""
+    found = ""
+    if not name.endswith(("_add", "_create")):
+        items = _task_items(_tasks(ctx)) if kind == "task" else None
+        found, problem = _which(kind, args, items)
+        if problem:
+            return problem
+    said = str(args.get("when") or "").strip()
+    try:
+        if name == "reminder_add":
+            _, said = _reminders.apart(str(args.get("text") or ""), said)
+            if said:
+                _reminders.time_of(said)
+        elif name == "reminder_update" and said and said.lower() not in ("never", *_NOTHING):
+            if known := _reminders.get(found):
+                _reminders.moved(known, said)
+        elif kind == "routine":
+            _routine_times(args, _routines.get_routine(found))
+        elif kind == "goal" and args.get("target"):
+            _personal_os.target_day(args["target"])
+        elif (
+            kind == "event" and name.endswith(("_add", "_update")) and (times := _event_times(args))
+        ):
+            event = _personal_os.get_event(found)
+            if event:
+                _personal_os.moved_span(event, times)
+            elif not _only_once(args) and "start_at" in times:
+                _personal_os.event_span(**times)
+    except ValueError as e:
+        return _unclear(e)
+    return ""
+
+
 def call_problem(name: str, args: dict, ctx: ToolContext) -> str:
     """What a call would come back with whatever the person answers, or "".
 
@@ -2436,10 +3025,29 @@ def call_problem(name: str, args: dict, ctx: ToolContext) -> str:
     """
     name = TOOL_ALIASES.get(name.lower(), name)
     if name in ("calendar_event_update", "calendar_event_delete"):
-        return _event_to_change(args)[1]
+        if problem := _event_to_change(args)[1]:
+            return problem
+    if problem := _nothing_to_say_yes_to(name, args, ctx):
+        return problem
     if name == "email_connection_create":
-        problem = _inbox.not_possible(*(str(args.get(key) or "") for key in _MAILBOX))
-        return f"ERROR: {problem}" if problem else ""
+        address, password, host = (str(args.get(key) or "") for key in _MAILBOX)
+        if not (problem := _inbox.not_possible(address, password, host)):
+            return ""
+        # Outlook.com can't be connected there either.
+        could = not _inbox.not_possible(address or "a@example.com", "x", host)
+        return f"ERROR: {problem}" + (f"\n[{_join_there('mailbox')}]" if could else "")
+    if name == "calendar_connection_create" and not args.get("url"):
+        return t_calendar_connection_create(args, ctx)
+    if name in ("gh_create_issue", "github_api"):
+        from . import github
+
+        return github.problem(name, args, ctx)
+    if name == "config_set":
+        return _setting_problem(args)
+    if name == "git_commit":
+        from .git_tools import commit_problem
+
+        return commit_problem(args, ctx)
     if name != "mcp_call":
         return change_problem(name, args, ctx)
 
@@ -3011,7 +3619,9 @@ def windows_posix_shell() -> str | None:
     none. Cached — this stats the disk and runs before every shell command."""
     for name in ("bash", "sh"):
         found = shutil.which(name)
-        if found and not _is_wsl_launcher(found):
+        # Not one in the folder we stand in, where Windows looks first: at the terminal that is
+        # the project, and it would get to run every command.
+        if found and os.path.isabs(found) and not _is_wsl_launcher(found):
             return found
     # Git for Windows ships bash but frequently isn't on PATH under that name
     # (only <install>\cmd is added, which holds git.exe but not bash.exe).
@@ -3026,8 +3636,14 @@ def windows_posix_shell() -> str | None:
     return None
 
 
-def _shell_run_invocation(cmd: str):
-    """Return (args, shell) for subprocess to execute `cmd` under a shell.
+# Git Bash takes the command line that starts it apart by rules of its own, in which "\\" is one
+# backslash: `sed 's/\\/\//g'` reached it broken. What it finds in a variable it takes as it is.
+_BASH_COMMAND = "CAGENTIC_COMMAND"
+_RUN_IT = f'eval "unset {_BASH_COMMAND}; ${_BASH_COMMAND}"'
+
+
+def _shell_run_invocation(cmd: str) -> "tuple[str | list[str], bool, dict[str, str]]":
+    """Return (args, shell, variables) for subprocess to execute `cmd` under a shell.
 
     On POSIX, shell=True uses /bin/sh. On Windows, shell=True uses cmd.exe,
     which rejects the Unix shell syntax the model often emits (&&, $VAR,
@@ -3043,9 +3659,102 @@ def _shell_run_invocation(cmd: str):
     if os.name == "nt":
         posix_shell = windows_posix_shell()
         if posix_shell:
-            return ([posix_shell, "-c", cmd], False)
-        return (_cmd_line(cmd), False)
-    return (cmd, True)
+            variables = {_BASH_COMMAND: cmd}
+            if _SLASH_OPTIONS.search(cmd) and not re.search(r"\s//[A-Za-z?]", cmd):
+                variables |= {"MSYS_NO_PATHCONV": "1", "MSYS2_ARG_CONV_EXCL": "*"}
+            return [posix_shell, "-c", _RUN_IT], False, variables
+        return _cmd_line(cmd), False, {}
+    return cmd, True, {}
+
+
+# Programs of Windows whose options begin with a slash. Git Bash takes those for paths:
+# `taskkill /F /PID 12` arrived as "taskkill F:/ C:/Program Files/Git/PID 12", and failed. What says
+# "//F" has thought of that.
+_SLASH_OPTIONS = re.compile(
+    r"(?:^|[;&|(\n])\s*(?:attrib|chkdsk|cmd|dism|driverquery|explorer|findstr|getmac|gpresult|gpupdate"
+    r"|icacls|ipconfig|msiexec|net|netsh|powercfg|reg|regedit|robocopy|sc|schtasks|sfc|shutdown"
+    r"|systeminfo|takeown|taskkill|tasklist|tree|where|wmic|xcopy)(?:\.exe|\.com)?"
+    r"\s(?:[^;&|\n]*\s)?/[A-Za-z?]",
+    re.IGNORECASE,
+)
+# Two that don't end with 0 when all went well. The model read "FAIL", said it couldn't, or did it
+# again: Explorer opens the window and ends with 1, whatever happens, and Robocopy counts what it did.
+_EXPLORER = re.compile(r"(?:^|[;&|\n])\s*explorer(?:\.exe)?(?:\s[^;&|\n]*)?$", re.IGNORECASE)
+_ROBOCOPY = re.compile(r"(?:^|[;&|\n])\s*robocopy(?:\.exe)?\s(?:[^;&|\n]|>&)*$", re.IGNORECASE)
+
+# What models write for Windows, and what there is instead. wmic is gone since Windows 11 24H2.
+_START = "On Windows it is `start`, for example `start report.html`."
+_WINGET = (
+    "Windows has winget for programs, for example `winget install -e --id VideoLAN.VLC "
+    "--accept-package-agreements --accept-source-agreements`."
+)
+_INSTEAD = {
+    "wmic": "Windows 11 has no wmic any more. PowerShell answers the same questions, for example "
+    "`Get-CimInstance Win32_Battery`.",
+    "zip": "Windows has no `zip`. PowerShell does it: "
+    "`Compress-Archive -Path folder -DestinationPath folder.zip`.",
+    "sudo": "Windows has no `sudo`. What needs an administrator, the user has to run in a terminal "
+    'that they opened with "Run as administrator".',
+    **dict.fromkeys(("open", "xdg-open"), _START),
+    **dict.fromkeys(("apt", "apt-get", "brew"), _WINGET),
+}
+
+
+def python_here() -> str:
+    """The command that starts Python on this computer, "" when there is none.
+
+    Its installer leaves `python` off the PATH unless asked, and Windows has links of that name to
+    its own Store. So the `python script.py` that every model writes failed on a PC with Python.
+    """
+    from . import processes
+
+    if sys.platform == "darwin" and processes.program("python3") in (None, "/usr/bin/python3"):
+        # Apple's own opens a window that offers the developer tools, as long as they aren't there.
+        its = ("/Library/Developer/CommandLineTools", "/Applications/Xcode.app")
+        return "python3" if any(map(os.path.isdir, its)) else ""
+    if os.name != "nt":
+        return "python3"
+    found = processes.program("python")
+    folder = Path(found).parent if found else None
+    # The Store's own Python has its links there too, and beside them a folder with its name.
+    if folder and (folder.name != "WindowsApps" or any(folder.glob("PythonSoftwareFoundation*"))):
+        return "python"
+    return "py" if processes.program("py") else ""
+
+
+def _where_python_is() -> str:
+    here = python_here()
+    if here:
+        return f"Python is `{here}` here: `{here} script.py`, `{here} -m pip install name`."
+    return (
+        "Python isn't installed on this PC. Do it with PowerShell, or ask the user to install "
+        "Python from python.org."
+    )
+
+
+def end_on_windows(cmd: str, code: int, printed: str) -> tuple[int, list[str]]:
+    """The exit code to believe, and what a person who knows Windows would say about it."""
+    cmd = cmd.strip()
+    if os.name != "nt" or code == 0:
+        return code, []
+    if code == 1 and not printed.strip() and _EXPLORER.search(cmd):
+        return 0, ["NOTE: explorer ended with 1, as it always does. The window should be open."]
+    if 0 < code < 8 and _ROBOCOPY.search(cmd):
+        return 0, [f"NOTE: robocopy ended with {code}. Up to 7 it worked; from 8 on it didn't."]
+    if "about_Execution_Policies" in printed or "PSSecurityException" in printed:
+        return code, [
+            "NOTE: this PC is set to run no script files. This one can be allowed by itself: "
+            "`powershell -ExecutionPolicy Bypass -File script.ps1`."
+        ]
+    python = dict.fromkeys(("python", "python3", "pip", "pip3"), "")
+    for name, instead in {**_INSTEAD, **python}.items():
+        # The system's own sentence about it is in the language of the PC.
+        missing = f"{name}: command not found" in printed or re.search(
+            rf"['\"]{name}['\"]", printed
+        )
+        if missing and re.search(rf"(?:^|[;&|\n(])\s*{name}(?:\s|$)", cmd):
+            return code, [f"NOTE: {instead or _where_python_is()}"]
+    return code, []
 
 
 def _cmd_line(cmd: str) -> str:
@@ -3079,6 +3788,8 @@ def shell_description(config: object = None, commands: bool = True) -> str:
         return system
     if not windows:
         text = f"{system}. run_bash is sh."
+        if not python_here():
+            text += " There is no Python on this Mac."
     elif windows_posix_shell():
         text = "Windows. run_bash is Git Bash: Unix commands, paths like /c/Users."
     else:
@@ -3088,9 +3799,22 @@ def shell_description(config: object = None, commands: bool = True) -> str:
         )
     if windows:
         text += " Every command starts in the working dir, so write `cd folder && ...`."
-    if sandbox.backend(config or {}) == "none":
+        python = python_here()
+        text += f" Python is `{python}`." if python else " There is no Python on this PC."
+    if sandbox.unconfined(config):
         text += " Commands are not sandboxed here, and always have the network."
+    elif windows:
+        text += " Commands write only in the working dir, and have no network without network=true."
     return text
+
+
+def shell_goes_on(config: object = None) -> bool:
+    """Whether `cd` and exported variables last from one run_bash to the next."""
+    from .shell_session import POOL
+
+    shell = config.get("shell") if isinstance(config, dict) else None
+    session = shell.get("session", "auto") if isinstance(shell, dict) else "auto"
+    return POOL.supported() and str(session).lower() != "off"
 
 
 def shell_sandbox_settings(ctx: ToolContext, args: dict) -> tuple[bool, bool]:
@@ -3130,9 +3854,23 @@ def seconds_argument(args: dict, default: float, most: float = 3600.0) -> float:
 # What a command prints when it asked something and got no answer.
 _WANTED_INPUT = re.compile(
     r"EOFError|EOF when reading|not a (?:tty|terminal)|no tty present|terminal is required|"
-    r"stdin is not|could not read (?:Username|Password)|\[y/n\]|\(y(?:es)?/n(?:o)?\)",
+    r"stdin is not|could not read (?:Username|Password)|\[y/n\]|\(y(?:es)?/n(?:o)?\)|"
+    r"NonInteractive mode|PSInvalidOperationException",  # PowerShell
     re.IGNORECASE,
 )
+
+
+def _refused(network: bool, confined: bool) -> list[str]:
+    """Why the system may have said no to a command. `mkdir` outside the workspace was told on a
+    Mac that it had no network, asked for it, and failed again."""
+    said = ""
+    if confined:
+        said = " A command may only change files inside the workspace"
+        said += "." if network else ", and has no network unless you pass network=true."
+        said += " set_workspace switches to another folder."
+    if sys.platform == "darwin":
+        said += f" macOS also keeps some folders back. {_ALLOWED_IN.format('Files and Folders')}"
+    return [f"NOTE:{said}"] if said else []
 
 
 def command_result(
@@ -3141,12 +3879,14 @@ def command_result(
     *,
     ended: str = "",
     network: bool = True,
+    confined: bool = False,
     notes: "list[str] | None" = None,
 ) -> str:
     """What the model, and the person who opens the row, reads about a command.
 
     `ended` says why it was cut off, if it was. What it printed until then is kept:
     "timed out after 60s" alone told nobody that the server had been up all along.
+    `network` and `confined` say what it was allowed: to connect, and to change files anywhere.
     """
     from . import sandbox as _sandbox
 
@@ -3170,15 +3910,23 @@ def command_result(
                 "command genuinely needs the network, call run_bash again with "
                 "network=true — the user will be shown that it wants network access."
             )
+        elif any(word in printed.lower() for word in _sandbox.REFUSALS):
+            parts.extend(_refused(network, confined))
         if _WANTED_INPUT.search(printed):
             parts.append(
                 "NOTE: nobody can type into a command here. Put the answer in the command "
-                "itself, for example with -y or `echo y | …`."
+                "itself, for example with -y, -Force or `echo y | …`."
             )
-        if "Python was not found" in printed:
+        if sys.platform == "darwin":
+            # The text is in the language of the Mac, the numbers are not.
+            for sign, where in (("(-1743)", "Automation"), ("(-25211)", "Accessibility")):
+                if sign in printed:
+                    parts.append(f"NOTE: macOS doesn't let it. {_ALLOWED_IN.format(where)}")
+        if re.search(r"\bPython\b.{0,200}Microsoft Store", printed, re.DOTALL):
+            # In the language of the PC, too: "Python was not found; run without arguments to …".
             parts.append(
-                "NOTE: Python isn't installed on this PC. This `python` is only Windows' link "
-                "to the Microsoft Store. Try `py`, or ask the user to install it from python.org."
+                "NOTE: this name is only Windows' link to its Microsoft Store. "
+                + _where_python_is()
             )
         hint = _analyze_failure(printed, "")
         if hint:
@@ -3189,8 +3937,8 @@ def command_result(
 
 TIMED_OUT_NOTE = (
     "NOTE: it was ended, with everything it started. Pass a longer timeout if it needs one. "
-    "A server or a watcher never finishes: use bash_async for that. If it was waiting for "
-    "input, it can't get any here."
+    "A server, a watcher or a program with a window never finishes: use bash_async for that. "
+    "If it was waiting for input, it can't get any here."
 )
 
 
@@ -3221,15 +3969,13 @@ def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: float) -> s
     from . import sandbox as _sandbox
     from .shell_session import EXITED, NOT_RUNNING, POOL, STOPPED
 
-    if not POOL.supported():
-        return None
     engine = getattr(ctx, "engine", None)
     cfg = getattr(engine, "config", None) or {}
-    shell_cfg = cfg.get("shell") if isinstance(cfg, dict) else None
-    shell_cfg = shell_cfg if isinstance(shell_cfg, dict) else {}
-    if str(shell_cfg.get("session", "auto")).lower() == "off":
+    if not shell_goes_on(cfg):
         return None
     enabled, network = shell_sandbox_settings(ctx, args)
+    confined = enabled and _sandbox.backend(cfg) != "none"
+    network = network or not confined  # nothing takes it away
     # The sandbox profile is baked into the shell at launch, so a call whose
     # confinement differs from the session's cannot reuse it.
     # A chat has a shell of its own, or one chat's `cd` moved the next one's commands.
@@ -3265,6 +4011,7 @@ def _session_result(cmd: str, ctx: ToolContext, args: dict, timeout: float) -> s
         [("output", output)],
         ended=ended,
         network=network,
+        confined=confined,
         notes=[*notes, *_confinement_note(ctx)],
     )
 
@@ -3286,8 +4033,10 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
         if via_session is not None:
             return via_session
 
-    run_cmd, use_shell = _shell_run_invocation(cmd)
+    run_cmd, use_shell, variables = _shell_run_invocation(cmd)
     enabled, network = shell_sandbox_settings(ctx, args)
+    config = getattr(getattr(ctx, "engine", None), "config", None)
+    confined = enabled and _sandbox.backend(config) != "none"
     try:
         # sandbox.run picks the mechanism: a wrapped argv (Seatbelt,
         # bubblewrap) or a launch inside the Windows AppContainer.
@@ -3298,30 +4047,67 @@ def t_run_bash(args: dict, ctx: ToolContext) -> str:
             timeout=timeout,
             network=network,
             enabled=enabled,
-            config=getattr(getattr(ctx, "engine", None), "config", None),
+            config=config,
             stop=stop_requested(ctx),
+            variables=variables,
+            leave_windows=True,
         )
     except (subprocess.TimeoutExpired, processes.Stopped) as exc:
         return ended_result(exc)
-    except FileNotFoundError as exc:
-        # The sandbox binary vanished between the availability check and the
-        # run. Say so rather than reporting it as the command's own failure.
-        return (
-            f"ERROR: could not start the sandbox ({exc}). Set shell.sandbox=off to run unconfined."
-        )
     except OSError as exc:
-        # The Windows AppContainer couldn't start. Never fall back to running
-        # unconfined behind the user's back: they turned the sandbox on.
+        return not_started(
+            exc, cmd, Path(ctx.root), _sandbox.backend(config) if enabled else "none"
+        )
+    code, said = end_on_windows(cmd, proc.returncode, proc.stdout + proc.stderr)
+    return command_result(
+        code,
+        [("stdout", proc.stdout), ("stderr", proc.stderr)],
+        # Without a sandbox there is a network. A server that wasn't up yet was "the shell sandbox
+        # denies network access" on Windows, and the model asked for what it had.
+        network=network or not confined,
+        confined=confined,
+        notes=[*said, *left_open(proc), *_confinement_note(ctx)],
+    )
+
+
+def left_open(done: subprocess.CompletedProcess) -> list[str]:
+    """What to say when a command wasn't waited for, because it opened a window."""
+    window = getattr(done, "window", "")
+    if not window:
+        return []
+    return [
+        f"NOTE: {window} has a window open, so it wasn't waited for. It goes on until the user "
+        "closes it, or until it is done. Whatever follows it in the command runs after that."
+    ]
+
+
+def not_started(exc: OSError, cmd: str, folder: Path, sandbox: str = "none") -> str:
+    """Why a command never ran. `sandbox` is the one it was to run in.
+
+    Whatever it was, this used to blame the sandbox: with the project's folder renamed, or its
+    drive unplugged, the advice was to let commands out of a sandbox that wasn't even on.
+    """
+    if not folder.is_dir():
+        return (
+            f"ERROR: the working dir {folder} isn't there any more. It was moved, renamed or "
+            "deleted, or its drive isn't connected. Ask the user which folder to use."
+        )
+    if getattr(exc, "winerror", None) == 206:
+        return (
+            f"ERROR: this command is too long for Windows ({len(cmd):,} characters). Write long "
+            "text into a file with write_file first."
+        )
+    # Never fall back to running unconfined behind the user's back: they turned the sandbox on.
+    if sandbox == "appcontainer":
         return (
             f"ERROR: could not start the Windows sandbox ({exc}). Turn off "
             '"Confine commands" in Settings > Tools to run commands unconfined.'
         )
-    return command_result(
-        proc.returncode,
-        [("stdout", proc.stdout), ("stderr", proc.stderr)],
-        network=network,
-        notes=_confinement_note(ctx),
-    )
+    if sandbox != "none":
+        return (
+            f"ERROR: could not start the sandbox ({exc}). Set shell.sandbox=off to run unconfined."
+        )
+    return f"ERROR: the command could not be started ({exc})."
 
 
 def ended_result(exc: Exception) -> str:
@@ -3371,22 +4157,72 @@ def t_task_get(args: dict, ctx: ToolContext) -> str:
     tg = _tasks(ctx)
     if tg is None:
         return "ERROR: task graph not available"
-    task = tg.get(args["id"])
+    tid, problem = _which("task", args, _task_items(tg))
+    task = tg.get(tid)
     if not task:
-        return f"ERROR: no task with id {args['id']}"
-    import json as _json
-
-    return _json.dumps(task.to_dict(), indent=2)
+        return problem or f"ERROR: no task {tid}"
+    after = [other.title for dep in task.deps if (other := tg.get(dep)) and other.id != tid]
+    facts = {
+        "Details": task.description,
+        "Result": task.result,
+        "Comes after": ", ".join(after),
+        "Folder": task.worktree or "",
+    }
+    return "\n".join([task.short(about=False), *(f"{k}: {v}" for k, v in facts.items() if v)])
 
 
 def t_task_list(args: dict, ctx: ToolContext) -> str:
+    """What is still to be done, or what the model asks for.
+
+    The finished ones used to come along for good, and a list of the "open" ones, which is no state
+    a task can be in, was empty: "you have no open tasks", with five of them on it.
+    """
     tg = _tasks(ctx)
     if tg is None:
         return "ERROR: task graph not available"
-    tasks = tg.list(status=args.get("status"))
-    if not tasks:
-        return "(no tasks)"
-    return "\n".join(t.short() for t in tasks[:60])
+    said = str(args.get("status") or "").strip().lower()
+    wanted = _task_store.status_of(said)
+    # In the order they were written down: they are the steps of something.
+    every = sorted(tg.list(), key=lambda t: t.created_at)
+    opened = [t for state in _task_store.OPEN for t in every if t.status == state]
+    shown, notes = opened, []
+    if said in ("all", "any", "every", "everything"):
+        shown = opened + [t for t in reversed(every) if t.status not in _task_store.OPEN]
+    elif said and (wanted == said or wanted not in ("", "pending")):  # "open" is all that is left
+        shown = [t for t in every if t.status == wanted]
+        if not shown and opened and wanted in _task_store.OPEN:
+            shown, notes = opened, [f"None of them is {wanted}. These are all that are open."]
+    if over := len(every) - len(opened) if shown is opened else 0:
+        notes.append(f"{over} finished or given up, which status='all' lists too.")
+    lines = [t.short() for t in shown[:60]] or ["(no tasks)"]
+    if len(shown) > 60:
+        lines.append(f"\u2026 {len(shown) - 60} more")
+    return "\n".join([*lines, *(f"[{note}]" for note in notes), *_elsewhere(ctx, "task_list")])
+
+
+def _elsewhere(ctx: ToolContext, asked: str) -> list[str]:
+    """Where else the things to do stand, for a model that has looked into one list.
+
+    "Put it on my list" ends up as a reminder, a task, an inbox item or a line of the checklist,
+    whichever tool a model takes. The next day it looked into another one: "your list is empty".
+    """
+    from .permissions import tool_is_enabled
+
+    state, there = getattr(ctx, "state", None), []
+    if state is None:
+        return []
+    count = {
+        "reminder_list": lambda: len(_reminders.list_all()),
+        "task_list": lambda: sum(current for *_, current in _task_items(_tasks(ctx))),
+        "inbox_list": lambda: len(_inbox.put_aside()),
+    }
+    for tool, open_ones in count.items():
+        if tool != asked and tool_is_enabled(tool, state) and (n := open_ones()):
+            there.append(f"{n} in {tool}")
+    if todos := [t["text"] for t in state.todos if t.get("status") in _task_store.OPEN]:
+        said = "; ".join(todos).translate(str.maketrans("[]", "()"))
+        there.append(f"on this chat's checklist: {said}")
+    return [f"[Also open: {', '.join(there)}.]"] if there else []
 
 
 def _job_text(job) -> str:
@@ -3398,46 +4234,54 @@ def _job_text(job) -> str:
     return job.result
 
 
-def t_task_status(args: dict, ctx: ToolContext) -> str:
+def job_meant(args: dict, ctx: ToolContext) -> tuple[Any, str]:
+    """The background job a call means, by its number or a part of its command, or what to say."""
     bg = getattr(ctx, "background", None)
     if bg is None:
-        return "ERROR: background executor not available"
-    job = bg.status(args["task_id"])
-    if not job:
-        return f"ERROR: no background job {args['task_id']}"
-    text = _job_text(job) if job.status == "running" else "\n".join(job.result.splitlines()[:1])
-    return f"{job.id}  status={job.status}  kind={job.kind}  label={job.label[:80]}\n{text}"
+        return None, "ERROR: background executor not available"
+    found, problem = _which("background job", args, _job_items(bg))
+    return bg.status(found), problem
+
+
+def job_told(job, said: str = "") -> str:
+    """What a call about a background job answers: which one, how it is, and what it printed."""
+    return (
+        f"OK: {job.id}  {textwrap.shorten(job.label, 80, placeholder='…')}"
+        f"  ({said or _JOB_IS[job.status]})\n[a background job, status={job.status}]\n"
+        f"{_job_text(job)}"
+    ).rstrip()
+
+
+def t_task_status(args: dict, ctx: ToolContext) -> str:
+    job, problem = job_meant({"id": args["task_id"]}, ctx)
+    return job_told(job) if job else problem
 
 
 def t_task_wait(args: dict, ctx: ToolContext) -> str:
-    bg = getattr(ctx, "background", None)
-    if bg is None:
-        return "ERROR: background executor not available"
+    job, problem = job_meant({"id": args["task_id"]}, ctx)
+    if job is None:
+        return problem
+    bg: Any = ctx.background
     timeout = seconds_argument(args, 60)
-    job = bg.wait(args["task_id"], timeout=timeout, stop=stop_requested(ctx))
-    if not job:
-        return f"ERROR: no background job {args['task_id']}"
+    job = bg.wait(job.id, timeout=timeout, stop=stop_requested(ctx))
     if job.status == "running":
-        return f"still running after {timeout:g}s\n{_job_text(job)}"
+        return job_told(job, f"still running after {timeout:g} seconds")
     bg.heard(job.id)
-    return _truncate_ends(f"{job.id} finished {job.status}\n\n{job.result}")
+    return _truncate_ends(job_told(job))
 
 
 def t_task_output(args: dict, ctx: ToolContext) -> str:
-    bg = getattr(ctx, "background", None)
-    tasks = getattr(ctx, "tasks", None)
-    tid = args["id"]
-    if bg is not None:
-        job = bg.status(tid)
-        if job:
-            if job.status != "running":
-                bg.heard(job.id)
-            return _truncate_ends(f"[bg {job.id} status={job.status}]\n{_job_text(job)}")
-    if tasks is not None:
-        t = tasks.get(tid)
-        if t:
-            return _truncate(f"[task {t.id} status={t.status}]\n{t.result}")
-    return f"ERROR: no task/job with id {tid}"
+    job, problem = job_meant({"id": args["id"]}, ctx)
+    if job:
+        bg: Any = ctx.background
+        if job.status != "running":
+            bg.heard(job.id)
+        return _truncate_ends(job_told(job))
+    tg = _tasks(ctx)
+    task = tg.get(_which("task", {"id": args["id"]}, _task_items(tg))[0]) if tg else None
+    if task:
+        return _truncate(f"OK: {task.short(about=False)}\n{task.result or '(no result noted)'}")
+    return problem
 
 
 # ============================================================================
@@ -3530,26 +4374,38 @@ def t_exit_plan_mode(args: dict, ctx: ToolContext) -> str:
     return "OK: plan mode OFF."
 
 
-def t_todo_write(args: dict, ctx: ToolContext) -> str:
+def t_checklist(args: dict, ctx: ToolContext) -> str:
+    from .permissions import tool_is_enabled
+
     state = getattr(ctx, "state", None)
     if state is None:
         return "ERROR: state not available"
-    items = args.get("items")
-    if not isinstance(items, list):
-        return "ERROR: items must be a list of {text, status?}"
-    todos: list[dict] = []
-    for it in items:
-        if isinstance(it, str):
-            todos.append({"text": it, "status": "pending"})
-        elif isinstance(it, dict) and "text" in it:
-            # `get("status", "pending")` only defaults when the key is absent;
-            # the model can send "status": "" or null, which would then crash
-            # t['status'][0] below. Coerce falsy to "pending".
-            status = it.get("status") or "pending"
-            todos.append({"text": it["text"], "status": status})
-    state.update(todos=todos)
-    out = "\n".join(f"  [{t['status'][0]}] {t['text']}" for t in todos)
-    return f"OK: {len(todos)} todo(s):\n{out}"
+    if args.get("items") is None:
+        return "ERROR: missing argument 'items': the whole list, each item {text, status}"
+    try:
+        todos = _task_store.checklist(args["items"])
+    except ValueError as e:
+        return f"ERROR: nothing was changed, because it can't be read: {e}"
+    # What the person has put on it with /todo is theirs. The next list of the model, which had
+    # never heard of it, took it away.
+    theirs = {t["text"].casefold(): t for t in state.todos if t.get("by") == "user"}
+    for todo in todos:
+        if theirs.pop(todo["text"].casefold(), None):
+            todo["by"] = "user"
+    kept = [t for t in theirs.values() if t.get("status") in _task_store.OPEN]
+    said = [f"OK: {len(todos)} on the checklist:"]
+    said += [f"  [{t['status']}] {t['text']}" for t in todos + kept]
+    if not state.todos and len(todos) in (1, 2) and tool_is_enabled("reminder_add", state):
+        # Hardly a job with several steps, so it may be the user's: in the next chat it is gone.
+        said.append(
+            "[This checklist is for your own steps and stays in this chat. If it is the user who "
+            "has to do this, put it on their to-do list now: reminder_add, without when.]"
+        )
+    if kept:
+        theirs_too = "; ".join(t["text"] for t in kept)
+        said.append(f"[The user put on this list themselves: {theirs_too}]")
+    state.update(todos=todos + kept)
+    return "\n".join(said)
 
 
 # What a request for a tool says besides the thing that it is about.
@@ -3674,23 +4530,40 @@ def t_config_get(args: dict, ctx: ToolContext) -> str:
     return f"{key} = {v}"
 
 
-# Keys the model is allowed to set via the config_set tool. Anything that
-# affects security posture (insecure_ssl), networking (ports/hosts), secrets
-# (tokens/keys), or process execution (MCP commands) is deliberately excluded —
-# those must be edited in the config file by the user directly.
-_CONFIG_SET_ALLOWLIST = frozenset(
-    {
-        "model",
-        "temperature",
-        "max_tokens",
-        "system_prompt",
-        "theme",
-        "editor",
-        "default_workspace",
-        "yolo",
-        "auto_continue",
-    }
-)
+# All that the model itself may change: it counts from the next message on, in every chat, and gives
+# no permission away. "theme", "editor" and "yolo" were among eight more. Nothing reads some of
+# them, and the others count from the next start only: "dark mode is on now", said the model, and
+# the page stayed light.
+_CONFIG_SET_ALLOWLIST = frozenset({"user_name"})
+# Where the user finds the others, by the words a model may ask with.
+_SETTING_PLACES = {
+    "theme appearance dark light color colour font text_size": "in Settings > Appearance",
+    "keep_alive num_ctx temperature top_ think tuning token": "in Settings > Tuning",
+    "effort": "in Settings > Models, or in the terminal with /effort",
+    "model provider api_key": "in the model menu and in Settings > Models, or in the terminal with /model",
+    "prompt instruction style tone language memory": "in Settings > Personalization",
+    "yolo approv permission sandbox tool mcp github": "in Settings > Tools",
+    "notif proactive sound": "in Settings > Notifications",
+    "voice speech": "in Settings > Voice",
+    "workspace folder director": "in Settings > General",
+}
+
+
+def _setting_problem(args: dict) -> str:
+    """Why the model can't make this change, "" when it can."""
+    key = str(args.get("key") or "").strip()
+    if key in _CONFIG_SET_ALLOWLIST:
+        name = args.get("value")
+        name = name.strip() if isinstance(name, str) else name
+        if name is not None and (not isinstance(name, str) or len(name) > 60 or "\n" in name):
+            return f"ERROR: {key} is a name, on one short line."
+        return ""
+    asked = key.casefold()
+    place = next(
+        (at for words, at in _SETTING_PLACES.items() if any(w in asked for w in words.split())),
+        "in Settings",
+    )
+    return f"ERROR: nothing was changed. '{key}' is for the user to change, {place}."
 
 
 def t_config_set(args: dict, ctx: ToolContext) -> str:
@@ -3699,20 +4572,19 @@ def t_config_set(args: dict, ctx: ToolContext) -> str:
         return "ERROR: config not available"
     from .config import save, set_value
 
-    key = args["key"]
-    val = args["value"]
-    if key not in _CONFIG_SET_ALLOWLIST:
-        return (
-            f"ERROR: config_set refuses to write '{key}'. Only user-facing keys "
-            f"are settable here ({', '.join(sorted(_CONFIG_SET_ALLOWLIST))}). "
-            f"Security/networking/secret/MCP keys must be edited in the config "
-            f"file manually."
-        )
-    if not ctx.confirm("config set", f"{key} = {val}"):
+    if problem := _setting_problem(args):
+        return problem
+    name = str(args.get("value") or "").strip() or None
+    if not ctx.confirm("config set", f"user_name = {name}"):
         return "ERROR: user denied"
-    set_value(engine.config, key, val)
+    set_value(engine.config, "user_name", name)
     save(engine.config)
-    return f"OK: {key} = {val} (saved)"
+    # The next message is asked with it. Building the prompt anew right here would make a local
+    # model read the whole chat again in the middle of its answer.
+    engine.state.update(user_name=name)
+    return (
+        f"OK: the user is called {name} from now on" if name else "OK: the user's name is removed"
+    )
 
 
 def t_sleep(args: dict, ctx: ToolContext) -> str:
@@ -3809,8 +4681,11 @@ def t_memory(args: dict, ctx: ToolContext) -> str:
         # Copies from before, because remember() and update() change the record itself.
         old = {m.id: m for m in _mem.list_memories(everything=True)}
         if op == "remember":
+            text = str(args.get("text") or "")
+            if text.strip() and _mem.says_nothing(text):
+                return "(there is nothing to remember in that, so nothing was saved)"
             m, action = _mem.remember(
-                str(args.get("text") or ""),
+                text,
                 str(args.get("kind") or "about"),
                 workspace=_memory_scope(args, ctx),
                 source="told",
@@ -3909,7 +4784,7 @@ def t_skill_save(args: dict, ctx: ToolContext) -> str:
 # ============================================================================
 
 
-# Every panel kind cagentic/gateway_assets/app.js:buildPanelInner can draw.
+# Every kind of card cagentic/gateway_assets/app.js:cardOf can draw.
 # Keep the two in step: a type missing here is a renderer the model can never
 # reach, and a type here with no case there renders nothing at all.
 _WIDGET_TYPES = {
@@ -3938,8 +4813,8 @@ _WIDGET_TYPES = {
 # The shape `data` must take, per type. Sent to the model in the schema so it
 # doesn't have to guess key names.
 _WIDGET_SHAPES = (
-    "bar/pie: {labels:[str], values:[num]} · "
-    "line: {labels:[str], datasets:[{label,values:[num]}]} · "
+    "bar/pie: {labels:[str], values:[num], unit} · "
+    "line: {labels:[str], datasets:[{label,values:[num]}], unit} · "
     "table: {columns:[str], rows:[[cell]]} · "
     "list: {items:[str]} · "
     "stats: {items:[{label,value}]} · "
@@ -4001,9 +4876,11 @@ def t_show_widget(args: dict, ctx: ToolContext) -> str:
     emitted = ctx.widget_action(widget_type, title, data) if ctx.widget_action else None
     if emitted == "emitted":
         return f"OK: displayed {widget_type} widget '{title}'"
+    # It said "widget fallback", and the model told the person to look at the chart.
     return _truncate(
-        f"OK: widget fallback — {title} ({widget_type})\n"
-        + json.dumps(data, indent=2, ensure_ascii=False, default=str)
+        "OK: no card can be drawn here, so the user doesn't see one. Put this into your answer, in "
+        "words or as a Markdown table:\n"
+        + json.dumps({"title": title, **data}, indent=2, ensure_ascii=False, default=str)
     )
 
 
@@ -4035,6 +4912,7 @@ TOOLS: dict[str, ToolFn] = {
     # reminders
     "reminder_add": t_reminder_add,
     "reminder_list": t_reminder_list,
+    "clock": t_clock,
     "reminder_done": t_reminder_done,
     "reminder_delete": t_reminder_delete,
     "reminder_update": t_reminder_update,
@@ -4106,7 +4984,7 @@ TOOLS: dict[str, ToolFn] = {
     "ask_user_question": t_ask_user_question,
     "enter_plan_mode": t_enter_plan_mode,
     "exit_plan_mode": t_exit_plan_mode,
-    "todo_write": t_todo_write,
+    "checklist": t_checklist,
     "tool_search": t_tool_search,
     "config_get": t_config_get,
     "config_set": t_config_set,
@@ -4370,7 +5248,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "reminder_add",
-            "description": "Remind the user later. when: what they said, like 'tomorrow 9:00', 'in 20 minutes' or 'every monday 8:00', or YYYY-MM-DD HH:MM",
+            "description": "Remind the user later, or put something on their to-do list (then without when). when: what they said, like 'tomorrow 9:00', 'in 20 minutes' or 'every monday 8:00', or YYYY-MM-DD HH:MM",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -4386,7 +5264,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "reminder_list",
-            "description": "List open reminders (include_done=true for all).",
+            "description": "List the user's open reminders and to-dos (include_done=true for all).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -4394,6 +5272,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "status": {"type": "string"},
                 },
             },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "clock",
+            "description": "What time it is now, with the date and the time zone.",
+            "parameters": {"type": "object", "properties": {}},
         },
     },
     {
@@ -4573,7 +5459,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "personal_briefing",
-            "description": "Read today's proactive briefing across calendar events, deadlines, and goals.",
+            "description": "What is ahead: calendar events, deadlines, reminders and goals.",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -4581,7 +5467,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "calendar_connection_create",
-            "description": "Connect the user's calendar. kind ical: the secret iCal address of a Google or Outlook calendar, only read. kind caldav: an account with a password, like iCloud (caldav.icloud.com), Fastmail or Nextcloud, both ways; most want an app password.",
+            "description": "Connect the user's calendar. kind ical: the secret iCal address of a Google or Outlook calendar, only read. kind caldav: an account with a password, like iCloud (caldav.icloud.com), Fastmail or Nextcloud, both ways; most want an app password. Only for an address the user has typed here by themselves: otherwise they connect it in the app, in Settings > Tools.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -4673,7 +5559,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "title": {"type": "string"},
                     "summary": {"type": "string"},
                     "kind": {"type": "string", "enum": ["capture", "task", "message", "document"]},
-                    "priority": {"type": "integer", "minimum": 0, "maximum": 3},
+                    "priority": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 3,
+                        "description": "0 normal, 1 medium, 2 high, 3 urgent",
+                    },
                     "tags": {"type": "array", "items": {"type": "string"}},
                 },
                 "required": ["title"],
@@ -4684,11 +5575,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "inbox_list",
-            "description": "List active items in the local unified inbox.",
+            "description": "List what is open in the local unified inbox (status='all' for everything).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "status": {"type": "string", "enum": ["new", "read", "done", "archived"]},
+                    "status": {
+                        "type": "string",
+                        "enum": ["new", "read", "done", "archived", "all"],
+                    },
                     "include_archived": {"type": "boolean"},
                     "limit": {"type": "integer"},
                 },
@@ -4709,7 +5603,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "status": {"type": "string", "enum": ["new", "read", "done", "archived"]},
                     "priority": {"type": "integer", "minimum": 0, "maximum": 3},
                     "tags": {"type": "array", "items": {"type": "string"}},
-                    "snoozed_until": {"type": "number"},
+                    "snoozed_until": {
+                        "type": "string",
+                        "description": "When to list it again, like 'tomorrow 9:00'",
+                    },
                 },
                 "required": ["id"],
             },
@@ -4733,14 +5630,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "name": "email_connection_create",
             "description": (
                 "Connect the user's mailbox (IMAP), so that inbox_list shows their unread mail: who "
-                "wrote, when and about what, not the text. Needs their e-mail address and a "
+                "wrote, when and about what, not the text. Needs their email address and a "
                 "password. Gmail, iCloud and Yahoo want an app password, made on their website. "
-                "Outlook.com and Hotmail can't be connected."
+                "Outlook.com and Hotmail can't be connected. Only for a password the user has typed "
+                "here by themselves: otherwise they connect it in the app, in Settings > Tools."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "username": {"type": "string", "description": "The e-mail address."},
+                    "username": {"type": "string", "description": "The email address."},
                     "password": {"type": "string"},
                     "host": {
                         "type": "string",
@@ -4761,7 +5659,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "email_connection_list",
-            "description": "The mailboxes that are connected: their ids, how many mails are unread, and whether they can be read.",
+            "description": "The mailboxes that are connected: their ids, how many emails are unread, and whether they can be read.",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -4781,14 +5679,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "email_connection_delete",
-            "description": "Disconnect a mailbox. Its mails leave the inbox here; the mailbox itself isn't touched.",
+            "description": "Disconnect a mailbox. Its emails leave the inbox here; the mailbox itself isn't touched.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "id": {"type": "string", "description": "Its id or its name."},
                     "remove_items": {
                         "type": "boolean",
-                        "description": "false keeps its mails in the inbox here.",
+                        "description": "false keeps its emails in the inbox here.",
                     },
                 },
                 "required": ["id"],
@@ -5290,7 +6188,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     },
                     "session": {
                         "type": "boolean",
-                        "description": "Default true: run in the workspace's persistent shell, so a `cd` or an exported variable carries over to your next call. Pass false to run in a clean one-shot shell instead.",
+                        "description": "false: a clean shell. Otherwise `cd` and exported variables last to your next call.",
                     },
                 },
                 "required": ["command"],
@@ -5301,7 +6199,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "bash_async",
-            "description": "Run a shell command in the background: a server, a watcher, anything slow. Returns a job id for task_status (what it printed so far) and task_wait. No network unless you pass network=true. It ends when Cagentic closes. Like run_bash, it writes only inside the workspace.",
+            "description": "Run a shell command in the background: a server, a watcher, a program with a window, anything slow. Returns a job id for task_status (what it printed so far) and task_wait. No network unless you pass network=true. It ends when Cagentic closes. Like run_bash, it writes only inside the workspace.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -5333,7 +6231,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "task_list",
-            "description": "List tasks, optionally filtered by status.",
+            "description": "List the open tasks of longer projects (status='all' for every one).",
             "parameters": {"type": "object", "properties": {"status": {"type": "string"}}},
         },
     },
@@ -5419,11 +6317,24 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "todo_write",
-            "description": "Replace this session's todo list. Use reminder_add for persistent reminders.",
+            "name": "checklist",
+            "description": "Your own checklist for a job with several steps in this chat. Send the "
+            "whole list each time. What the user has to do goes to reminder_add.",
             "parameters": {
                 "type": "object",
-                "properties": {"items": {"type": "array", "items": {}}},
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "text": {"type": "string"},
+                                "status": {"type": "string", "enum": ["pending", "active", "done"]},
+                            },
+                            "required": ["text"],
+                        },
+                    }
+                },
                 "required": ["items"],
             },
         },
@@ -5463,7 +6374,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "config_get",
-            "description": "Read a value from the persistent config (e.g. 'user_name').",
+            "description": "Read a setting (e.g. 'user_name', 'model').",
             "parameters": {
                 "type": "object",
                 "properties": {"key": {"type": "string"}},
@@ -5475,7 +6386,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "config_set",
-            "description": "Set a config value. Asks for approval.",
+            "description": (
+                "Change what the user is called: key user_name. The user changes every other "
+                "setting; for those the answer says where they find it."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -5626,6 +6540,7 @@ TOOL_GROUPS: dict[str, list[str]] = {
         "reminder_done",
         "reminder_delete",
         "reminder_update",
+        "clock",
     ],
     "life": [
         "goal_create",
@@ -5696,7 +6611,7 @@ TOOL_GROUPS: dict[str, list[str]] = {
         "brief",
     ],
     "interaction": ["ask_user_question"],
-    "planning": ["enter_plan_mode", "exit_plan_mode", "todo_write"],
+    "planning": ["enter_plan_mode", "exit_plan_mode", "checklist"],
     "system": ["config_get", "config_set", "sleep", "skill", "skill_save", "tool_search"],
     # Long-term memory of the user. On by default: it is one small schema, and
     # without it nothing the user says outlives the chat it was said in.
@@ -5728,6 +6643,7 @@ TOOL_GROUPS: dict[str, list[str]] = {
         "gh_get_repo",
         "gh_get_file",
         "gh_list_issues",
+        "gh_get_issue",
         "gh_create_issue",
         "gh_list_pulls",
         "gh_get_pull",
@@ -5818,12 +6734,48 @@ def _compact_schema(schema: dict) -> dict:
     return {**schema, "function": new_fn}
 
 
+# What the shell tools say that isn't so on every computer.
+_CONFINED = (
+    " It has no network unless you pass network=true, and writes only inside the workspace.",
+    " No network unless you pass network=true.",
+    " Like run_bash, it writes only inside the workspace.",
+)
+_LASTING = (
+    " Commands share one persistent shell, so `cd` and exported variables persist between calls."
+)
+
+
+def _as_it_is_here(schema: dict, confined: bool, lasting: bool) -> dict:
+    """A shell tool without the sandbox, or without the lasting shell, where there is none.
+
+    Windows has neither, unless "Confine commands" is on. The model was told there that it can
+    write only inside the workspace, and a small one believed that over the line in its prompt.
+    """
+    fn = schema.get("function") or {}
+    if fn.get("name") not in ("run_bash", "bash_async") or (confined and lasting):
+        return schema
+    text, takes = fn["description"], dict(fn["parameters"]["properties"])
+    if not confined:
+        takes.pop("network")
+        for said in _CONFINED:
+            text = text.replace(said, "")
+    if not lasting:
+        takes.pop("session", None)
+        text = text.replace(_LASTING, "")
+    fn = {**fn, "description": text, "parameters": {**fn["parameters"], "properties": takes}}
+    return {**schema, "function": fn}
+
+
 def all_tool_schemas(
     enabled_groups: set[str] | None = None,
     compact: bool = True,
+    confined: bool = True,
+    lasting: bool = True,
 ) -> list[dict]:
+    """The definitions of the tools in these groups. *confined* and *lasting* say what a command
+    is on this computer: kept to the workspace, and run in a shell that goes on."""
     groups = DEFAULT_GROUPS if enabled_groups is None else resolve_groups(enabled_groups)
-    return list(_cached_tool_schemas(frozenset(groups), compact))
+    return list(_cached_tool_schemas(frozenset(groups), compact, confined, lasting))
 
 
 # Group names that have been renamed. `TOOL_GROUPS.get(g, ())` yields nothing
@@ -5846,15 +6798,78 @@ def active_groups(groups) -> set[str]:
     return set(DEFAULT_GROUPS) if groups is None else resolve_groups(groups)
 
 
+def _shell_on_windows(schema: dict) -> dict:
+    """What the shell tools are there. The definitions tell of one shell for all commands and of a
+    sandbox, and the prompt next to them said that Windows has neither."""
+    function = schema["function"]
+    said = {
+        "run_bash": (
+            "Run a shell command in the workspace folder. The user approves each call. Nobody can "
+            "type into it: pass -y and the like. Every call starts in that folder again."
+        ),
+        "bash_async": (
+            "Run a shell command in the background: a server, a watcher, a program with a window, "
+            "anything slow. Returns a job id for task_status (what it printed so far) and "
+            "task_wait. It ends when Cagentic closes."
+        ),
+        "powershell": "Run a PowerShell command. The user approves each call."
+        # What nearly every PC has, and what models write for the newer one.
+        + ("" if shutil.which("pwsh") else " It is version 5.1: `;` between commands, never `&&`."),
+    }.get(function["name"])
+    if not said:
+        return schema
+    parameters = function["parameters"]
+    kept = {name: spec for name, spec in parameters["properties"].items() if name != "session"}
+    parameters = {**parameters, "properties": kept}
+    return {**schema, "function": {**function, "description": said, "parameters": parameters}}
+
+
+def _signs_of_the_country() -> tuple[str, str]:
+    """What stands between the entries of a list and before the cents, in Windows' settings."""
+    if sys.platform != "win32":
+        return ",", "."
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\International") as key:
+            return tuple(str(winreg.QueryValueEx(key, name)[0]) for name in ("sList", "sDecimal"))
+    except OSError:
+        return ",", "."
+
+
+def _tables_on_windows(schema: dict) -> dict:
+    """Excel reads a .csv by the country set in Windows. With a comma in its numbers it splits at
+    ";", so a table with commas stood in one column, and it made the third of May out of 3.5."""
+    function = schema["function"]
+    if function["name"] != "write_file":
+        return schema
+    between, decimal = _signs_of_the_country()
+    wants = [f"{between} between columns"] if between == ";" else []
+    if decimal == ",":
+        wants.append("12,50 for numbers")
+    if not wants:
+        return schema
+    said = f"{function['description']} In a .csv, Excel here wants {' and '.join(wants)}."
+    return {**schema, "function": {**function, "description": said}}
+
+
 @lru_cache(maxsize=32)
-def _cached_tool_schemas(groups: frozenset[str], compact: bool) -> tuple[dict, ...]:
+def _cached_tool_schemas(
+    groups: frozenset[str], compact: bool, confined: bool = True, lasting: bool = True
+) -> tuple[dict, ...]:
     from .coding_tools import CODING_TOOL_SCHEMAS
     from .git_tools import GIT_TOOL_SCHEMAS
     from .github import GITHUB_TOOL_SCHEMAS
 
     allowed = {n for g in groups for n in TOOL_GROUPS.get(g, ())}
     schemas = TOOL_SCHEMAS + CODING_TOOL_SCHEMAS + GIT_TOOL_SCHEMAS + GITHUB_TOOL_SCHEMAS
-    filtered = [s for s in schemas if s.get("function", {}).get("name") in allowed]
+    filtered = [
+        _as_it_is_here(s, confined, lasting)
+        for s in schemas
+        if s.get("function", {}).get("name") in allowed
+    ]
+    if _WINDOWS:
+        filtered = [_tables_on_windows(s if confined else _shell_on_windows(s)) for s in filtered]
     result = [_compact_schema(s) for s in filtered] if compact else filtered
     return tuple(result)
 
@@ -5869,18 +6884,31 @@ TOOL_ALIASES: dict[str, str] = {
     "cat": "read_file",
     "write": "write_file",
     "create": "write_file",
+    "create_file": "write_file",
+    "save_file": "write_file",
+    "write_to_file": "write_file",
     "edit": "edit_file",
+    "str_replace": "edit_file",
+    "multiedit": "multi_edit",
     "patch": "edit_file",
     "replace": "edit_file",
     "ls": "list_dir",
     "list": "list_dir",
     "dir": "list_dir",
+    "list_directory": "list_dir",
+    "list_files": "list_dir",
     "search": "grep",
+    "grep_search": "grep",
+    "search_file_content": "grep",
     "find": "glob",
+    "find_files": "glob",
     "bash": "run_bash",
     "shell": "run_bash",
     "exec": "run_bash",
     "run": "run_bash",
+    "run_command": "run_bash",
+    "execute_command": "run_bash",
+    "run_shell_command": "run_bash",
     "cd": "set_workspace",
     "fetch": "web_fetch",
     "curl": "web_fetch",
@@ -5893,8 +6921,12 @@ TOOL_ALIASES: dict[str, str] = {
     "google": "web_search",
     "google_search": "web_search",
     "internet_search": "web_search",
-    "todo": "todo_write",
-    "todos": "todo_write",
+    # Its name until Dec 2026, in saved chats and rules. Asked for "my to-do list", a small model
+    # took the tool with "todo" in its name, and the next chat had nothing on the list.
+    "todo_write": "checklist",
+    "todowrite": "checklist",
+    "todo": "checklist",
+    "todos": "checklist",
     # personal-assistant friendly aliases
     "note": "note_write",
     "save_note": "note_write",
@@ -5911,9 +6943,9 @@ TOOL_ALIASES: dict[str, str] = {
 
 def canonical_name(name: str) -> str:
     """The tool a call by this name runs, found the way dispatch() finds it."""
-    if name in _all_tools():
-        return name
-    return TOOL_ALIASES.get(str(name).lower(), name)
+    known, low = _all_tools(), str(name).lower()
+    # "Grep" and "Glob", as another program calls its own, were no tools at all here.
+    return name if name in known else low if low in known else TOOL_ALIASES.get(low, name)
 
 
 # What models call an argument when they misremember its name.
@@ -5924,22 +6956,31 @@ _ARGUMENT_ALIASES: dict[str, tuple[str, ...]] = {
         "file",
         "filename",
         "file_name",
+        "absolute_path",
+        "target_file",
         "directory",
         "dir",
         "folder",
+        "endpoint",
     ),
     "paths": ("files", "file_paths", "path", "file"),
-    "content": ("text", "contents", "file_content", "file_text"),
+    "content": ("text", "contents", "file_content", "file_text", "message", "body", "code"),
     "new_content": ("content", "text", "new_text", "new_string"),
     "text": (
         *("fact", "memory", "reminder", "title", "message", "task", "content", "note", "value"),
         "what",
     ),
-    "old_string": ("old_str", "old_text", "old"),
-    "new_string": ("new_str", "new_text", "new"),
+    "old_string": ("old_str", "old_text", "old", "search", "find"),
+    "new_string": ("new_str", "new_text", "new", "replace", "replacement", "new_content"),
     "start_line": ("start", "line_start"),
     "end_line": ("end", "line_end"),
     "pattern": ("query", "regex", "name", "glob"),
+    "glob": ("include", "file_pattern", "file_glob", "include_pattern"),
+    "mode": ("output_mode",),
+    "case_insensitive": ("ignore_case", "-i"),
+    "context": ("context_lines", "-C"),
+    "before": ("-B",),
+    "after": ("-A",),
     "command": ("cmd",),
     "server": ("server_name", "mcp_server", "mcp"),
     "tool": ("name", "tool_name", "function", "method"),
@@ -5947,11 +6988,38 @@ _ARGUMENT_ALIASES: dict[str, tuple[str, ...]] = {
     "url": ("address", "link", "uri", "href", "page_url", "website"),
     "query": ("q", "search_query", "search_term", "search", "keywords", "question"),
     "part": ("page", "part_number"),
-    "title": ("name", "event", "event_name", "goal", "summary", "subject", "text"),
-    "id": ("reminder_id", "event_id", "goal_id", "routine_id"),
-    "name": ("title", "routine"),
+    "title": (
+        *("name", "event", "event_name", "goal", "summary", "subject", "text"),
+        *("task", "item", "todo"),
+    ),
+    "id": (
+        *("reminder_id", "event_id", "goal_id", "routine_id", "task_id", "job_id", "item_id"),
+        "inbox_id",
+    ),
+    "task_id": ("id", "job_id", "job", "name"),
+    "snoozed_until": ("snooze_until", "snooze", "until", "when", "remind_at"),
+    "items": ("todos", "todo", "tasks", "list", "todo_list", "checklist", "steps"),
+    "name": ("title", "routine", "teammate", "teammate_name", "member", "team", "team_name", "id"),
+    "to": ("recipient", "teammate", "teammate_name", "name"),
+    "role": ("description", "persona", "instructions", "prompt"),
     "prompt": ("task", "instructions", "instruction", "description", "text", "content", "what"),
     "web": ("internet", "web_access", "use_web", "needs_web"),
+    "message": ("commit_message", "msg", "title", "subject", "text"),
+    "all": ("add_all", "all_files"),
+    "staged": ("cached",),
+    "count": ("limit", "n", "max_count", "number"),
+    "limit": ("count", "max_results", "num_results", "per_page", "n"),
+    "repo": ("repository", "repo_name", "full_name"),
+    "number": ("issue_number", "pull_number", "pr_number", "issue", "pull_request", "pr", "id"),
+    "body": ("description", "content", "text"),
+    "state": ("status",),
+    "ref": ("branch", "commit", "sha", "tag"),
+    "commit": ("commit_hash", "hash", "sha", "revision", "rev", "ref"),
+    # Left aside, "forget" under another name than op saved what was to be forgotten.
+    "op": ("action", "operation", "command", "mode"),
+    "kind": ("category", "type"),
+    "enabled": ("active", "on", "status"),
+    "result": ("notes", "note", "outcome", "comment"),
 }
 # One moment, as models spread it over fields of their own: the day apart from the hour.
 _TIME_ALIASES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
@@ -5959,6 +7027,7 @@ _TIME_ALIASES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         (
             *("due_at", "due", "due_date", "remind_at", "reminder_time", "datetime", "date", "day"),
             *("schedule", "days", "repeat", "frequency", "recurrence"),
+            *("snooze_until", "snoozed_until", "until"),
         ),
         ("time", "at", "due_time", "schedule_time"),
     ),
@@ -5989,8 +7058,73 @@ def tidy_arguments(name: str, args: dict) -> dict:
     if not args or not isinstance(args, dict):
         return args
     name = canonical_name(name)
-    tidy = _tidy(args, _argument_schemas().get(name, {}))
+    if name == "edit_file" and args.get("edits"):
+        name = "multi_edit"  # a list of edits is one whichever of the two it is sent to
+    schema = _argument_schemas().get(name, {})
+    if name in _ABOUT_THE_PERSON:
+        args = _the_new_one(args, schema.get("properties") or {})
+        return _without_blanks(name, _tidy(args, schema), schema)
+    tidy = _tidy(args, schema)
+    if name == "read_file":
+        _tidy_page(tidy)
     return _tidy_mcp_call(tidy) if name == "mcp_call" else tidy
+
+
+def _tidy_page(args: dict) -> None:
+    """`offset` and `limit`, or "20-40", as the lines they mean.
+
+    Other programs page through a file that way, and models have learned it. Left aside without a
+    word, every page of a long file was its first one.
+    """
+    if args.get("start_line") is None and args.get("end_line") is None:
+        span = re.fullmatch(r"\s*(\d+)\s*(?:-|:|,|to)\s*(\d+)\s*", str(args.pop("lines", "")))
+        first, most = (
+            _as_type(args.pop(k, None), {"type": "integer"}) for k in ("offset", "limit")
+        )
+        if span:
+            args["start_line"], args["end_line"] = int(span[1]), int(span[2])
+        elif isinstance(first, int) or isinstance(most, int):
+            start = max(1, first) if isinstance(first, int) else 1
+            args["start_line"] = start
+            if isinstance(most, int) and most > 0:
+                args["end_line"] = start + most - 1
+
+
+# What small models write for an argument they mean to leave out.
+_NOTHING = frozenset(
+    ("none", "null", "n/a", "undefined", "unknown", "unspecified", "not specified", "no time")
+)
+_ABOUT_THE_PERSON = frozenset(TOOL_GROUPS["reminders"] + TOOL_GROUPS["life"] + TOOL_GROUPS["tasks"])
+
+
+def _without_blanks(name: str, args: dict, schema: dict) -> dict:
+    """The arguments that say something.
+
+    A small model fills in every one there is, with "" or "none". "Move the meeting to Friday" took
+    its place away, a new text for a reminder its time, and an event was refused for its end
+    "null". Alone in a change it is meant: this reminder is to have no time any more.
+    """
+    blank = {
+        key
+        for key, value in args.items()
+        if key not in schema.get("required", ())
+        and (value == [] or isinstance(value, str) and value.strip().lower() in ("", *_NOTHING))
+    }
+    said = {key: value for key, value in args.items() if key not in blank}
+    named = set(said) <= {"id"} or "id" not in said and len(said) == 1
+    return args if name.endswith("_update") and named else said
+
+
+def _the_new_one(args: dict, takes: dict) -> dict:
+    """`new_start` is the start, and beside a `new_title` the title says which event is meant.
+    Both were left aside, under an "OK: updated"."""
+    tidy = dict(args)
+    for key in [key for key in args if key.startswith("new_") and key not in takes]:
+        plain = key.removeprefix("new_")
+        if plain in tidy and "id" in takes and tidy.get("id") in (None, ""):
+            tidy["id"] = tidy.pop(plain)
+        tidy[plain] = tidy.pop(key)
+    return tidy
 
 
 def _tidy_mcp_call(args: dict) -> dict:
@@ -6046,11 +7180,18 @@ def _each_of(days: str) -> str:
 def _tidy(args: dict, schema: dict) -> dict:
     takes = schema.get("properties") or {}
     tidy = dict(args)
+    for key in [k for k in args if k not in takes]:
+        # `filePath` and `oldString`, as other programs name them.
+        snake = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key).lower()
+        means = snake in takes or any(snake in _ARGUMENT_ALIASES.get(k, ()) for k in takes)
+        if snake != key and snake not in args and means:
+            tidy[snake] = tidy.pop(key)
     _join_times(tidy, takes)
     for right, wrong in _ARGUMENT_ALIASES.items():
         if right in takes and tidy.get(right) is None:
             sent = next((w for w in wrong if w not in takes and tidy.get(w) is not None), None)
-            if sent:
+            # A text is no object, but one field of it: github_api takes what stands beside `body`.
+            if sent and _can_be(tidy[sent], takes[right]):
                 tidy[right] = tidy.pop(sent)
     for key, spec in takes.items():
         if key not in tidy:
@@ -6065,21 +7206,30 @@ def _tidy(args: dict, schema: dict) -> dict:
     return tidy
 
 
+def _can_be(value: Any, spec: dict) -> bool:
+    """False for a plain text where an object is asked for."""
+    return spec.get("type") != "object" or isinstance(_as_type(value, spec), dict)
+
+
+_NUMBERS = ("integer", "number")
+# "Up to the end", which is what leaving the number out means. Llama 3 reads a file to line "inf".
+_NO_LIMIT = frozenset(
+    "inf infinity nan undefined n/a all end eof last max auto default any".split()
+)
+
+
 def _as_type(value: Any, spec: dict) -> Any:
     """`value` as the type the schema asks for, or as it is when that isn't clear."""
     kind, items = spec.get("type"), spec.get("items") or {}
     if isinstance(value, str) and kind not in (None, "string"):
         word = value.strip().lower()
-        if word in ("", "null", "none"):
+        if word in ("", "null", "none") or kind in _NUMBERS and word.lstrip("+-") in _NO_LIMIT:
             return None
         if kind == "boolean":
             return {
-                "true": True,
-                "yes": True,
-                "1": True,
-                "false": False,
-                "no": False,
-                "0": False,
+                **dict.fromkeys(("true", "yes", "1", "on", "enabled", "active"), True),
+                **dict.fromkeys(("false", "no", "0", "off", "disabled", "inactive"), False),
+                **dict.fromkeys(("paused", "stopped"), False),
             }.get(word, value)
         try:
             parsed = json.loads(value)
@@ -6089,6 +7239,8 @@ def _as_type(value: Any, spec: dict) -> Any:
         value = value if kind == "array" and isinstance(parsed, (int, float)) else parsed
     if kind == "integer" and isinstance(value, float) and value.is_integer():
         return int(value)
+    if kind == "string" and isinstance(value, list) and len(value) == 1:
+        value = value[0]  # ["r12ab34cd"] for an id
     if kind == "string" and isinstance(value, (int, float)):
         return json.dumps(value)
     if kind == "array" and isinstance(value, (str, dict)):
@@ -6108,6 +7260,9 @@ def _plain_path(path: str) -> str:
         from urllib.request import url2pathname
 
         path = url2pathname(urlsplit(path).path)
+    if _WINDOWS:
+        # C:\notes, whose backslash a model didn't write twice, came as "C:", a line break and "otes".
+        path = re.sub(r"[\b\t\n\f\r]", lambda m: json.dumps(m[0])[1:-1], path)
     return path
 
 
@@ -6115,8 +7270,8 @@ def dispatch(name: str, args: dict, ctx: ToolContext) -> str:
     all_tools = _all_tools()
     fn = all_tools.get(name)
     if fn is None:
-        canonical = TOOL_ALIASES.get(name.lower())
-        if canonical and canonical in all_tools:
+        canonical = canonical_name(name)
+        if canonical in all_tools:
             # Run the aliased tool under the same exception guard as a canonical
             # call so a KeyError/ValueError surfaces as an "ERROR: ..." string
             # instead of propagating uncaught out of the tool dispatch.
@@ -6127,6 +7282,8 @@ def dispatch(name: str, args: dict, ctx: ToolContext) -> str:
                     "tool %r (alias %r) missing argument %s", canonical, name, e, exc_info=True
                 )
                 return f"ERROR: missing argument {e}"
+            except ToolError as e:
+                return f"ERROR: {e}"
             except Exception as e:
                 logger.warning(
                     "tool %r (alias %r) raised %s", canonical, name, type(e).__name__, exc_info=True
@@ -6138,6 +7295,14 @@ def dispatch(name: str, args: dict, ctx: ToolContext) -> str:
             return result
         import difflib
 
+        if re.match(
+            r"(delete|remove|move|rename|copy|make|create)_?(file|dir|folder|path)|mkdir", name
+        ):
+            # It got "did you mean write_file", and the file to be deleted was emptied.
+            return (
+                f"ERROR: there is no tool '{name}'. run_bash does that, with rm, mv, cp or mkdir "
+                "(del, move, copy and md in cmd.exe)."
+            )
         pool = list(all_tools.keys()) + list(TOOL_ALIASES.keys())
         suggestions = difflib.get_close_matches(name.lower(), pool, n=3, cutoff=0.4)
         canonical_suggestions: list[str] = []
@@ -6154,6 +7319,8 @@ def dispatch(name: str, args: dict, ctx: ToolContext) -> str:
     except KeyError as e:
         logger.warning("tool %r missing argument %s", name, e, exc_info=True)
         return f"ERROR: missing argument {e}"
+    except ToolError as e:
+        return f"ERROR: {e}"
     except Exception as e:
         logger.warning("tool %r raised %s", name, type(e).__name__, exc_info=True)
         return f"ERROR: {type(e).__name__}: {e}"

@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import pytest
 
-from cagentic import cli, model_choice, sessions
+from cagentic import cli, config, learn, model_choice, sessions, versions
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
+from cagentic.ollama_client import OllamaError
 
 pytestmark = pytest.mark.usefixtures("model_is_there")
 
@@ -160,6 +161,73 @@ def test_a_chat_that_goes_on_is_shown_and_can_be_retried(folders, monkeypatch, c
     assert "Tell me what you need" not in out, "that is for a new chat"
     assert "retrying: second question" in out
     assert _questions(chat["id"]) == ["first", "second question"]
+
+
+def test_retry_keeps_the_reply_that_was_there(folders, monkeypatch, capsys):
+    """It was gone for good, with every other version that the app had kept of it, and also when
+    nothing came in its place."""
+    one, _two = folders
+    chat = sessions.make("test-model")
+    first, second = (
+        [{"role": "user", "content": "a poem", "_id": n}, {"role": "assistant", "content": n}]
+        for n in ("poem 1", "poem 2")
+    )
+    chat["messages"] = versions.keep(first, second, 0)  # written anew in the app
+    sessions.save(chat)
+
+    def stored() -> tuple[str, list[str]]:
+        """The reply on show, and the others."""
+        question, reply = sessions.load(chat["id"])["messages"]
+        return reply["content"], [v[1]["content"] for v in question["_versions"]["others"]]
+
+    while_asked = []  # what is left if the window is closed then
+
+    class Poet(_Client):
+        poems = iter(["", "poem 3"])
+
+        def chat_stream_assembled(self, *_args, **_kwargs):
+            while_asked.append(stored())
+            if not (poem := next(self.poems)):
+                self.chat()
+            yield "done", {"message": {"role": "assistant", "content": poem}}
+
+        def chat(self, *_args, **_kwargs):
+            raise OllamaError("Out of ink.")
+
+    agent = Agent(Poet(), "test-model", one, config={})
+    _talk(agent, monkeypatch, "/retry", resumed=cli._resume_session(agent, _again()))
+    assert stored() == ("poem 2", ["poem 1"])
+    said = capsys.readouterr()
+    assert "Out of ink." in said.err and "the earlier one stays" in said.out
+
+    _talk(agent, monkeypatch, "/retry", resumed=cli._resume_session(agent, _again()))
+    assert stored() == ("poem 3", ["poem 1", "poem 2"])
+    assert "the earlier one stays" not in capsys.readouterr().out
+    assert while_asked == [("poem 2", ["poem 1"])] * 2
+
+
+def test_retry_takes_out_nothing_that_the_app_has_added(folders, monkeypatch):
+    """Both had the chat open. The question asked last is the app's then."""
+
+    def lines():
+        yield "first"
+        chat = sessions.load(sessions.list_all()[0]["id"])
+        chat["messages"] += [
+            {"role": "user", "content": "from the app", "_id": "a"},
+            {"role": "assistant", "content": "its reply"},
+        ]
+        sessions.save(chat)
+        yield "/retry"
+        yield "/quit"
+
+    prompt = _Typed()
+    prompt.lines = lines()
+    monkeypatch.setattr(cli, "Prompt", lambda: prompt)
+    assert cli.repl(_agent(folders[0]), {}) == 0
+    messages = sessions.load(sessions.list_all()[0]["id"])["messages"]
+    assert [m["content"] for m in messages] == ["first", "sure", "from the app", "sure"]
+    [left] = messages[2]["_versions"]["others"]
+    assert [m["content"] for m in left] == ["from the app", "its reply"]
 
 
 def test_an_unknown_chat_ends_instead_of_starting_an_empty_one(folders, monkeypatch, capsys):
@@ -330,3 +398,53 @@ def test_a_window_closed_in_the_middle_of_an_answer_loses_nothing(folders, monke
         assert "/retry asks it again" in capsys.readouterr().out
     cli._replay_conversation(sessions.load(sessions.list_all()[0]["id"])["messages"])
     assert "/retry" not in capsys.readouterr().out
+
+
+def _set_elsewhere(**values) -> None:
+    """The app, or another terminal, saves these settings."""
+    there = config.load()
+    for key, value in values.items():
+        config.set_value(there, key.replace("__", "."), value)
+    config.save(there)
+
+
+def test_an_open_terminal_follows_what_the_app_changes(folders, monkeypatch, capsys):
+    """It read the settings once, at the start. "Learn from chats" was switched off in the app, and
+    a terminal that was open went on learning, with the old name and the tools that were off."""
+    cfg = config.load()
+    agent = Agent(_Client(), "test-model", folders[0], config=cfg)
+    settings = cli._SharedSettings()
+    _set_elsewhere(
+        user_name="Nora",
+        tool_groups=["files"],
+        memory__learn=False,
+        permissions={"allow": [], "deny": ["run_bash(git push *)"]},
+    )
+
+    settings.take(agent, cfg)
+
+    assert agent.state.user_name == "Nora" and agent.state.tool_groups == {"files"}
+    assert not learn.enabled(agent.engine.config)
+    assert agent.state.permission_rules["deny"] == ["run_bash(git push *)"]
+    assert "Nora" in agent.messages[0]["content"]
+    said = " ".join(capsys.readouterr().out.split())
+    assert "changed in another window: your name, the tools, learning from chats, what" in said
+    settings.take(agent, cfg)
+    assert "another window" not in capsys.readouterr().out
+
+
+def test_rules_for_one_run_stay_in_force_whatever_is_saved_meanwhile(folders, capsys):
+    """`--disallowed-tools run_bash`, then `/rules allow web_search`: commands ran again."""
+    cfg = config.load()
+    agent = Agent(_Client(), "test-model", folders[0], config=cfg)
+    options = cli.RuntimeOptions(mode="chat", disallowed_tools="run_bash")
+    cli._apply_automation_options(agent, options)
+
+    assert cli._change_rules(agent, cfg, "allow", "web_search")
+    assert agent.state.permission_rules == {"allow": ["web_search"], "deny": ["run_bash"]}
+    assert cfg["permissions"].get("deny", []) == []  # for this run, so never saved
+    capsys.readouterr()
+    cli._change_rules(agent, cfg, "", "")
+    assert "until you quit" in capsys.readouterr().out
+    assert not cli._change_rules(agent, cfg, "remove", "run_bash")  # nothing to save
+    assert agent.state.permission_rules["deny"] == []

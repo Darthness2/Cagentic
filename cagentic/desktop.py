@@ -61,7 +61,7 @@ WEBVIEW2_DOWNLOAD_URL = (
     "https://developer.microsoft.com/microsoft-edge/webview2#download-the-webview2-runtime"
 )
 
-PROMPT_LOOK = 1.0  # seconds between looks for a question that nobody has seen
+PROMPT_LOOK = 1.0  # seconds between looks for a question or a reply that nobody has seen
 AWAKE_LOOK = 10.0  # and between those whether the computer may fall asleep
 LOG_BYTES = 2 * 1024 * 1024
 
@@ -100,8 +100,10 @@ def pick_installed_model(
         name = str(model["name"]).lower().rsplit("/", 1)[-1]
         known = [f for f in families if name.startswith(f)]
         able = model.get("capabilities") or []
+        kind = str((model.get("details") or {}).get("family") or "")
+        size = int(model.get("size") or 0)
         return (
-            hardware.fit(computer, int(model.get("size") or 0)) == "no",
+            hardware.fit(computer, size, name=str(model["name"]), architecture=kind) == "no",
             bool(able) and "tools" not in able,
             families.index(max(known, key=len)) if known else len(families),
         )
@@ -196,6 +198,8 @@ def ollama_launch_command() -> list[str] | None:
             # on a Mac that had only just got it.
             return ["open", "-g", "-j", "-a", str(_MAC_APP), "--args", "--fast-startup"]
     binary = shutil.which("ollama")
+    if binary and not os.path.isabs(binary):
+        binary = None  # one that lies in the project, where Windows looks first
     if binary is None and sys.platform == "darwin":
         binary = shutil.which("ollama", path=_MAC_FOLDERS)
     return [binary, "serve"] if binary else None
@@ -389,7 +393,7 @@ def save_prefs(prefs: dict) -> None:
             path = _desktop_dir() / "window.json"
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps(prefs.copy(), indent=2), encoding="utf-8")
-            os.replace(tmp, path)
+            config._patiently(lambda: os.replace(tmp, path))
     except OSError:
         _log.debug("could not save window preferences", exc_info=True)
 
@@ -1075,6 +1079,10 @@ class DesktopApp:
         native = getattr(self.window, "native", None)
         if sys.platform == "win32" and native is not None:
             desktop_windows.set_up_page(native, self._zoom(), self._page_lost)
+        elif sys.platform == "darwin":
+            from . import desktop_macos
+
+            desktop_macos.set_up_page(self._zoom())
 
     def on_engine(self, renderer: str) -> bool:
         """Whether to open the window with what pywebview found to show it with.
@@ -1122,10 +1130,16 @@ class DesktopApp:
         return zoom if zoom in desktop_windows.ZOOMS else 1.0
 
     def zoom(self, step: int) -> int | None:
-        if sys.platform != "win32":
-            return None
         zoom = desktop_windows.next_zoom(self._zoom(), step)
-        if not desktop_windows.set_zoom(self.window.native, zoom):
+        if sys.platform == "win32":
+            done = desktop_windows.set_zoom(self.window.native, zoom)
+        elif sys.platform == "darwin":
+            from . import desktop_macos
+
+            done = desktop_macos.set_zoom(zoom)
+        else:
+            done = False
+        if not done:
             return None
         self._keep(zoom=zoom)
         return round(zoom * 100)
@@ -1218,10 +1232,14 @@ class DesktopApp:
             return ""
         if self._warning("quit_warning"):
             return "download"
+        # A dev server has no end. "As soon as Cagentic has finished its reply", said the card about
+        # one, with no reply in sight, and the update never came.
+        if self._warning("background_warning") and not self._warning("replies_warning"):
+            return "background"
         return "reply" if self.gateway.is_busy() else ""
 
     def restart_now(self) -> None:
-        """The update card's "Restart now", while a download holds the update off."""
+        """The update card's "Restart now", while something that a restart ends holds it off."""
         if self._agrees("Restart Cagentic?", "Restart anyway"):
             self.updates.do_not_wait()
 
@@ -1444,8 +1462,11 @@ class DesktopApp:
             elif shape in ("minimized", ""):
                 window.restore()
             # Toggling on-top is the portable way to take focus from the window that has it.
-            window.on_top = True
-            window.on_top = False
+            if sys.platform == "win32":
+                desktop_windows.take_the_front(window.native)
+            else:
+                window.on_top = True
+                window.on_top = False
         except Exception:
             _log.debug("could not bring the window forward", exc_info=True)
 
@@ -1607,9 +1628,9 @@ class DesktopApp:
         gateway.proactive_monitor.in_front = self.in_front
         gateway.proactive_monitor.announce = self.announce
         threading.Thread(
-            target=self._watch_prompts, args=(gateway,), name="cagentic-prompts", daemon=True
+            target=self._watch_replies, args=(gateway,), name="cagentic-replies", daemon=True
         ).start()
-        if sys.platform == "win32":
+        if sys.platform in ("win32", "darwin"):
             threading.Thread(
                 target=self._keep_awake, args=(gateway,), name="cagentic-awake", daemon=True
             ).start()
@@ -1682,18 +1703,24 @@ class DesktopApp:
         """Show it in the corner of the screen. A click opens the bell, which has it as well.
 
         At the tray icon on Windows: the way without one (`proactive._desktop_notify`) is a message
-        from "Windows PowerShell", and a click on that did nothing.
+        from "Windows PowerShell", and a click on that did nothing. On a Mac that way is one from
+        "Script Editor".
         """
         from . import proactive
 
-        if sys.platform != "win32" or self.tray is None or not self.tray.running:
-            proactive.announce(created)
-            return
         item = created[0] if len(created) == 1 else proactive.together(created)
         title, body = proactive.on_screen(item)
         if not body:  # then Windows shows nothing at all
             title, body = "Cagentic", title
-        self.tray.notify(body, title=title, clicked=clicked or self.open_notices)
+        does = clicked or self.open_notices
+        if sys.platform == "darwin":
+            from . import desktop_macos
+
+            desktop_macos.notify(title, body, does, lambda: proactive.announce(created))
+        elif sys.platform == "win32" and self.tray is not None and self.tray.running:
+            self.tray.notify(body, title=title, clicked=does)
+        else:
+            proactive.announce(created)
 
     def open_notices(self) -> None:
         self.bring_forward()
@@ -1703,32 +1730,43 @@ class DesktopApp:
         self.bring_forward()
         self._run_js(f"loadChat({json.dumps(chat_id)})")
 
-    def _watch_prompts(self, gateway: Any) -> None:
-        """Say it when an approval or a question waits in a window that nobody is looking at.
+    def _watch_replies(self, gateway: Any) -> None:
+        """Say it when an approval or a question waits in a window that nobody is looking at, or
+        a long reply is done there.
 
         A task stood still at its first command for as long as the person did something else
-        meanwhile, trusting that Cagentic was working.
+        meanwhile, trusting that Cagentic was working. And whoever left a slow model to work on
+        an answer had to come back again and again to see whether it was there.
         """
-        known: set[str] = set()
+        said: set[str] = set()
+        before: set[str] = set()
         while not self._stop.wait(PROMPT_LOOK):
-            waiting = gateway.waiting()
-            new = [waiting[prompt] for prompt in waiting if prompt not in known]
-            known = set(waiting)
+            news = gateway.unnoticed()
+            # At the second look: a page in a browser first has to say that somebody sees it there.
+            new = [key for key in news if key in before and key not in said]
+            before = set(news)
+            said.update(new)
             if new and gateway.proactive_monitor.desktop_notifications and not self.in_front():
-                # The window can show another chat than the one that waits.
-                self.announce(new[:1], clicked=functools.partial(self.open_chat, new[0]["chat"]))
+                # The window can show another chat than the one it is about.
+                item = news[new[0]]
+                self.announce([item], clicked=functools.partial(self.open_chat, item["chat"]))
 
     def _keep_awake(self, gateway: Any) -> None:
-        """Keep Windows from sending the computer to sleep while Cagentic works.
+        """Keep the computer from going to sleep while Cagentic works.
 
-        It does that when nobody has touched it for a while, whatever is going on: a model of
-        30 GB, left to download overnight, stood at a tenth in the morning.
+        Windows and macOS send it there when nobody has touched it for a while, whatever is going
+        on: a model of 30 GB, left to download overnight, stood at a tenth in the morning.
         """
+        stay_awake = desktop_windows.stay_awake
+        if sys.platform == "darwin":
+            from . import desktop_macos
+
+            stay_awake = desktop_macos.stay_awake
         awake = False
         while not self._stop.wait(AWAKE_LOOK):
             if gateway.works_alone() != awake:
                 awake = not awake
-                desktop_windows.stay_awake(awake)
+                stay_awake(awake)
 
     def _have_page_look(self) -> None:
         """Have the page ask again which models there are, and whether Ollama is on.
@@ -1768,6 +1806,55 @@ def _get_webview2() -> None:
         webbrowser.open(WEBVIEW2_DOWNLOAD_URL)
 
 
+def _left_out() -> list[str]:
+    """What a packager can lose without anybody missing it before it is wanted: a module that only
+    a chat asks for, the certificates of every https address, the typefaces, the updates' key."""
+    import importlib
+    import pkgutil
+
+    import certifi  # which requests brings along
+
+    from . import __path__ as package
+    from . import gateway
+
+    lost = []
+    ours = [m.name for m in pkgutil.walk_packages(package, "cagentic.")]
+    for name in [*ours, "click", "prompt_toolkit", "pypdf", "ssl", "sqlite3"]:
+        if name == "cagentic.__main__":
+            continue  # starts the terminal
+        try:
+            importlib.import_module(name)
+        except Exception as exc:
+            lost.append(f"{name} can't be loaded: {exc}")
+    needed = {
+        "the certificates for https": Path(certifi.where()).is_file(),
+        "the key that updates are signed with": updater.public_key() is not None,
+        "the typefaces": bool(gateway._FONTS),
+    }
+    with contextlib.suppress(ImportError):  # which self_test() says itself
+        import webview
+
+        window = Path(webview.__file__).parent
+        needed["pywebview's part in the page"] = any(window.rglob("api.js"))
+        if sys.platform == "win32":
+            needed["what finds WebView2"] = any(window.rglob("WebView2Loader.dll"))
+    return lost + [f"{what}: not in the build" for what, there in needed.items() if not there]
+
+
+def _whose_messages() -> str:
+    """Whether macOS takes a message in Cagentic's own name. Only a real one can tell."""
+    from Foundation import NSDate, NSRunLoop
+
+    from . import desktop_macos
+
+    refused = threading.Event()
+    desktop_macos.notify("Cagentic", "A test of this build.", lambda: None, refused.set)
+    deadline = time.monotonic() + desktop_macos.TAKEN_WITHIN + 1
+    while not desktop_macos._taken and not refused.is_set() and time.monotonic() < deadline:
+        NSRunLoop.currentRunLoop().runUntilDate_(NSDate.dateWithTimeIntervalSinceNow_(0.2))
+    return "Cagentic" if desktop_macos._taken else "Script Editor"
+
+
 def self_test() -> int:
     """Check a build without opening a window: assets are present and a gateway serves them.
 
@@ -1777,7 +1864,7 @@ def self_test() -> int:
     import urllib.request
 
     failures = []
-    for name in ("splash.html", "cagentic.png", "cagentic.ico", "menubar.png"):
+    for name in ("splash.html", "update.js", "cagentic.png", "cagentic.ico", "menubar.png"):
         if not _asset_path(name).is_file():
             failures.append(f"missing desktop asset {name}")
     if not extension_origin():
@@ -1812,6 +1899,8 @@ def self_test() -> int:
 
             if not desktop_macos.install_app_hooks(on_quit=lambda: None, on_reopen=lambda: None):
                 failures.append("the macOS app hooks (Cmd+Q, Dock reopen) did not install")
+            if not desktop_macos.install_menus():
+                failures.append("the Mac's menus (Undo, Window, a right click) did not install")
         except Exception as exc:
             failures.append(f"pywebview's Cocoa backend unavailable: {exc}")
         try:
@@ -1823,6 +1912,11 @@ def self_test() -> int:
 
             if desktop_macos.cli_executable() is None:
                 failures.append("cagentic-cli is missing from Contents/MacOS")
+            # No failure: a Mac where nobody has allowed them needn't take any.
+            try:
+                _log.info("self-test: messages come from %s", _whose_messages())
+            except Exception:
+                _log.warning("self-test: can't tell who messages come from", exc_info=True)
 
     if sys.platform == "win32":
         # Load the window icon the way pywebview's WinForms window does. A PNG-compressed .ico
@@ -1850,6 +1944,7 @@ def self_test() -> int:
     os.environ["XDG_CONFIG_HOME"] = str(tmp / "config")
     (tmp / "work").mkdir()
     os.environ["CAGENTIC_WORKSPACE_ROOTS"] = str(tmp / "work")
+    failures += _left_out()
     from .agent import Agent
     from .gateway import Gateway
     from .ollama_client import OllamaClient
@@ -2019,6 +2114,7 @@ def main(argv: list[str] | None = None) -> int:
         desktop_macos.install_app_hooks(
             on_quit=app.quit, on_reopen=app.bring_forward, on_session_end=app.end_with_the_session
         )
+        desktop_macos.install_menus()
         if app._window_hidden:
             desktop_macos.set_dock_visible(False)
 

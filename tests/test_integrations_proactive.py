@@ -388,9 +388,11 @@ def test_windows_toast_keeps_other_peoples_text_off_the_command_line(monkeypatch
     monkeypatch.setattr(proactive.sys, "platform", "win32")
     monkeypatch.setattr(proactive.os, "name", "nt")
     monkeypatch.setattr(proactive.subprocess, "run", fake_run)
+    # Never the bare name: Windows looks for that in the project's folder first.
+    monkeypatch.setattr(proactive.processes, "program", lambda name: f"C:\\System32\\{name}.exe")
     evil = "'); Remove-Item -Recurse C:\\ #"
     proactive._desktop_notify({"title": evil, "body": "body " + evil})
-    assert seen["cmd"][0] == "powershell.exe"
+    assert seen["cmd"][0] == "C:\\System32\\powershell.exe"
     assert all(evil not in part for part in seen["cmd"])
     assert seen["env"]["CAGENTIC_TOAST_TITLE"] == evil
     assert seen["env"]["CAGENTIC_TOAST_BODY"] == "body " + evil

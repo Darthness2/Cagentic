@@ -35,28 +35,36 @@ RECLAIM = "reclaim"
 
 Event = tuple[str, str]
 
-# [THINK] is how Mistral's reasoning models spell it.
-_TAGS = ("<think>", "</think>", "<thinking>", "</thinking>", "[THINK]", "[/THINK]")
-_TOKEN_RX = re.compile(r"\n|`+|~{3,}|</?tool>|(?i:</?think(?:ing)?>)|\[/?THINK\]")
+# As the models of Mistral ([THINK]), Gemma 4 (<|channel>), Kimi, Seed and others spell it. A program
+# that knows the model keeps the thoughts apart itself; with a file from Hugging Face they often come
+# in the text.
+_PAIRS = {
+    **{f"<{name}>": f"</{name}>" for name in ("think", "thinking", "thought", "reasoning")},
+    "<seed:think>": "</seed:think>",
+    "<|channel>thought": "<channel|>",
+    "[THINK]": "[/THINK]",
+    "◁think▷": "◁/think▷",
+}
+_TAGS = (*_PAIRS, *_PAIRS.values())
+_TOOL_TAGS = ("<tool>", "</tool>", "<tool_call>", "</tool_call>")
+_ANY_TAG = "|".join(re.escape(tag) if tag[0] == "[" else f"(?i:{re.escape(tag)})" for tag in _TAGS)
+_TAG_RX = re.compile(_ANY_TAG)
+_TOKEN_RX = re.compile(r"\n|`+|~{3,}|</?tool(?:_call)?>|" + _ANY_TAG)
+_LONGEST_TAG = max(map(len, (*_TAGS, *_TOOL_TAGS)))
 _FENCE_LINE_RX = re.compile(r"^[ \t]*(?:`{3,}|~{3,})", re.MULTILINE)
 # "wrap it in <think>...</think>" names the pair. Anything longer between them is a thought.
 _MENTION_CHARS = 60
 
 
-def _may_have_tags(text: str) -> bool:
-    low = text.lower()
-    return "think>" in low or "thinking>" in low or "THINK]" in text
-
-
 def _held(text: str) -> int:
     """How much of the end of `text` could still turn into a tag."""
-    for start in range(max(0, len(text) - 10), len(text)):
+    for start in range(max(0, len(text) - _LONGEST_TAG), len(text)):
         tail = text[start:]
         if tail[0] == "<":
             tail = tail.lower()
-        elif tail[0] != "[":
+        elif tail[0] not in "[◁":
             continue
-        if any(tag.startswith(tail) and tag != tail for tag in (*_TAGS, "<tool>", "</tool>")):
+        if any(tag.startswith(tail) and tag != tail for tag in (*_TAGS, *_TOOL_TAGS)):
             return len(text) - start
     return 0
 
@@ -222,9 +230,9 @@ class Splitter:
     def _judge(self, token: str, before: str, buf: str, pos: int, final: bool) -> str:
         """What a tag is here: open, again (already open), close, text, or wait for more."""
         low = token.lower()
-        if low in ("<tool>", "</tool>"):
+        if low in _TOOL_TAGS:
             if not self._inside and not self._fence:
-                self._in_tool = low == "<tool>"
+                self._in_tool = low[1] != "/"
             return "text"
         if not self._inside:
             quoted = self._fence and self._fence != "?"
@@ -237,7 +245,7 @@ class Splitter:
             if closing is not None and closing.group() != "\n":
                 return "text"
             self._ticks = 0
-        if low[1] != "/":
+        if token in _PAIRS or low in _PAIRS:
             if self._inside:
                 return "again"
             if not before.strip():
@@ -252,32 +260,44 @@ class Splitter:
         return "close"
 
 
+QUIET = 3.0  # as in the page, see `quietSoon` in app.js
+
+
 class Clock:
     """How long a model reasoned: from a piece of reasoning to the next piece of the answer.
 
     The page counts the same way while the reply streams, so "Thought for 51s" still says 51s when
     the chat is opened again.
+
+    *silent* is for a model whose calls arrive as a whole, see `OllamaClient.silent_calls`: once it
+    has said nothing for `QUIET` seconds, it was writing one. That went for thinking, too.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, silent: bool = False) -> None:
         self._total = 0.0
-        self._first = self._since = -1.0
+        self._first = self._since = self._last = -1.0
+        self._silent = silent
 
     def note(self, kind: str) -> None:
         now = time.monotonic()
         if self._first < 0:
             self._first = now
         if kind == RECLAIM:
-            self._total, self._since = 0.0, self._first
-        elif kind == THINKING and self._since < 0:
-            self._since = now
-        elif kind == TEXT:
+            self._total, self._since, self._last = 0.0, self._first, now
+        elif kind == THINKING:
+            self._last = now
+            if self._since < 0:
+                self._since = now
+        else:
             self.stop()
 
     def stop(self) -> int:
         """Milliseconds so far."""
         if self._since >= 0:
-            self._total += time.monotonic() - self._since
+            now = time.monotonic()
+            if self._silent and now - self._last > QUIET:
+                now = self._last
+            self._total += now - self._since
             self._since = -1.0
         return int(self._total * 1000)
 
@@ -288,6 +308,9 @@ class Clock:
 _CIRCLE_CHARS = 3000
 _CIRCLE_ROUNDS = 3
 _PASSAGE_END = 60
+_CIRCLE_SPAN = 60_000  # as far back as is looked: a passage longer than a third of it is a draft
+# "41. United States - no 'x'", "42. United States - no 'x'": the list goes on, the thought doesn't.
+_LIST_NUMBER_RX = re.compile(r"^([ \t]*)\d+(?=[.)])", re.MULTILINE)
 
 
 def in_circles(thoughts: str) -> bool:
@@ -295,20 +318,22 @@ def in_circles(thoughts: str) -> bool:
 
     Small ones do, and none finds its way out by itself: Qwen3.5 0.8B wrote the same 364
     characters thirty times in six minutes, until somebody pressed Stop, and would have gone on
-    until its context was full. Asked again, it went round in 1324.
+    until its context was full. Asked again, it went round in 1324. Asked for countries with an x,
+    it noted "United States - no 'x'" as number 37, 38, 39 and so on.
 
     Only thoughts are looked at. Nobody sees them go round, as they are folded away, while a person
     who asks for a line a hundred times wants exactly that as the answer.
     """
     if len(thoughts) < _CIRCLE_CHARS:
         return False
-    before = thoughts.rfind(thoughts[-_PASSAGE_END:], 0, len(thoughts) - 1)
+    latest = _LIST_NUMBER_RX.sub(r"\1#", thoughts[-_CIRCLE_SPAN:])
+    before = latest.rfind(latest[-_PASSAGE_END:], 0, len(latest) - 1)
     if before < 0:
         return False
-    passage = len(thoughts) - _PASSAGE_END - before
+    passage = len(latest) - _PASSAGE_END - before
     # Every passage is the one before it, so the text is itself, moved on by one passage.
     rounds = max(_CIRCLE_ROUNDS, -(-_CIRCLE_CHARS // passage))
-    end = thoughts[-rounds * passage :]
+    end = latest[-rounds * passage :]
     return len(end) == rounds * passage and end[passage:] == end[:-passage]
 
 
@@ -325,7 +350,7 @@ def _merged(events: list[Event]) -> list[Event]:
 def split(text: str, reasoning: str = "") -> tuple[str, str]:
     """(reasoning, answer) of a finished message. `reasoning` is what came in its own field."""
     text, reasoning = text or "", reasoning or ""
-    if not _may_have_tags(text):
+    if not _TAG_RX.search(text):
         return reasoning.strip(), text.strip()
     splitter = Splitter()
     if reasoning:

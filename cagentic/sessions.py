@@ -12,6 +12,8 @@ with what this copy was read from, and joins the two when somebody else has writ
 
 from __future__ import annotations
 
+import functools
+import hashlib
 import json
 import logging
 import os
@@ -25,8 +27,8 @@ import uuid
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from . import projects, reasoning, storage
-from .config import config_dir
+from . import processes, projects, reasoning, storage
+from .config import _patiently, config_dir
 from .fmt import fmt_ago
 from .services import transcript
 from .services.compact import is_turn_start
@@ -40,6 +42,9 @@ _SAVE_LOCK = threading.Lock()
 # Kept with a session in memory, never stored: the text it was read from or last saved as. It
 # tells a save whether anyone else has written the chat since, and what they started from.
 _BASE = "_stored"
+
+# Stored with a chat for as long as a reply is written in it: which program writes it.
+_ANSWERING = "answering"
 
 _TITLE_CHARS = 60
 MENTION_RX = re.compile(r'(?<!\S)@(?:"([^"]+)"|(\S*[\\/]\S+))')
@@ -152,6 +157,71 @@ def save(session: dict, *, touch: bool = True) -> Path:
     return p
 
 
+def note(session: dict, **fields: Any) -> None:
+    """Change what stands beside the messages of a chat, such as its name, and nothing else of what
+    is stored.
+
+    `save` stores the messages of this copy with it, and those are not always the ones to keep:
+    while a message is answered again the old answer is only in the store. A new name for the chat
+    wrote over it, and was the end of it when the app was closed before the new answer was there.
+    """
+    session.update(fields)
+    noted: list[tuple[dict, str, bool]] = []
+
+    def change(stored: str | None) -> list[tuple[str, str, float]]:
+        noted.clear()
+        theirs = _read(session["id"], stored) if stored is not None else None
+        if theirs is None:
+            return []  # nothing is stored of it yet: the first save has all of it
+        item = {**theirs, **fields}
+        noted.append((item, _dump(item), stored == session.get(_BASE)))
+        return [(item["id"], text, _as_time(item["updated_at"])) for item, text, _ in noted]
+
+    with _SAVE_LOCK:
+        storage.edit("sessions", session["id"], change)
+        for item, text, only_ours in noted:
+            if only_ours:  # or the next save takes this for somebody else's change
+                session[_BASE] = text
+            _write_file(_path(item["id"]), item)
+
+
+def keep_checklist(session: dict, todos: list[dict]) -> None:
+    """Store the checklist of a chat with it: `/todo` was empty when the chat was opened again."""
+    if todos:
+        session["todos"] = [dict(todo) for todo in todos]
+    else:
+        session.pop("todos", None)
+
+
+def checklist_of(session: dict) -> list[dict]:
+    todos = session.get("todos")
+    lines = todos if isinstance(todos, list) else []
+    return [dict(todo) for todo in lines if isinstance(todo, dict) and todo.get("text")]
+
+
+def answering(session: dict, now: bool) -> None:
+    """Note beside a chat that this program is writing a reply in it, or that it has stopped to."""
+    if now:
+        session[_ANSWERING] = _this_program()
+    else:
+        session.pop(_ANSWERING, None)
+
+
+def was_cut_off(session: dict) -> bool:
+    """Whether a chat was stored in the middle of a reply by a program that is gone: a crash, or a
+    computer that went off. The question stood there without an answer, and without a word about
+    why. A reply that the terminal is writing at this moment is not cut off."""
+    who = session.pop(_ANSWERING, None)
+    if not isinstance(who, list) or len(who) != 2 or not who[1] or who == _this_program():
+        return False
+    return isinstance(who[0], int) and processes.born(who[0]) != who[1]
+
+
+@functools.cache
+def _this_program() -> list:
+    return [os.getpid(), processes.born(os.getpid())]
+
+
 def _dump(session: dict) -> str:
     kept = {k: v for k, v in session.items() if k != _BASE}
     text = json.dumps(kept, ensure_ascii=False, default=str)
@@ -184,7 +254,7 @@ def _write_file(p: Path, session: dict) -> None:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_name, p)
+        _patiently(lambda: os.replace(tmp_name, p))
     except OSError:
         logger.warning("session file not written: %s", p, exc_info=True)
         try:
@@ -202,7 +272,7 @@ def _join(ours: dict, before: dict, theirs: dict) -> dict | None:
     Returns a second chat to keep beside this one in the case that can't be joined: both went on
     and one of them also rewrote what the other built on (an edited message, a compaction).
     """
-    for key in theirs.keys() - {"id", "messages", "updated_at", _BASE}:
+    for key in theirs.keys() - {"id", "messages", "updated_at", _ANSWERING, _BASE}:
         if ours.get(key) == before.get(key):
             ours[key] = theirs[key]
     mine, old, other = (said(s.get("messages") or []) for s in (ours, before, theirs))
@@ -323,33 +393,47 @@ def delete(session_id: str) -> bool:
     # The file first: were it left behind (Windows won't delete one that is open elsewhere), the
     # next start would import it again and the deleted chat would be back.
     existed = p.exists()
-    p.unlink(missing_ok=True)
+    _patiently(lambda: p.unlink(missing_ok=True))
     # The engine's own log of the chat holds every word of it.
     transcript.forget(session_id)
     return storage.delete("sessions", session_id) or existed
 
 
+def _entry(session_id: str, stored: str) -> dict | None:
+    """What the list says about a chat. None when it can't be read."""
+    data = _read(session_id, stored)
+    if data is None:
+        return None
+    return {
+        "id": data["id"],
+        "title": data["title"],
+        "model": data.get("model", "?"),
+        "project_id": data.get("project_id", ""),
+        "project": data.get("project"),
+        "workspace": str(data.get("workspace") or ""),
+        "updated_at": data["updated_at"],
+        "turns": sum(1 for m in data["messages"] if m.get("role") == "user"),
+        "stamp": hashlib.blake2b(stored.encode(), digest_size=8).hexdigest(),  # for the search
+    }
+
+
+# Something else in it is another shape: see `storage.summaries`.
+_ENTRY_SHAPE = ",".join(_entry("", "{}") or ())
+
+
 def list_all() -> list[dict]:
-    storage.migrate_json_files("sessions", sessions_dir().glob("*.json"))
-    out = []
-    for key, stored in storage.texts("sessions"):
-        data = _read(key, stored)
-        if data is None:
-            continue
-        out.append(
-            {
-                "id": data["id"],
-                "title": data["title"],
-                "model": data.get("model", "?"),
-                "project_id": data.get("project_id", ""),
-                "project": data.get("project"),
-                "workspace": str(data.get("workspace") or ""),
-                "updated_at": data["updated_at"],
-                "turns": sum(1 for m in data["messages"] if m.get("role") == "user"),
-            }
-        )
+    """Every chat with its name and its dates, newest first. What is said in them isn't read."""
+    out = [entry for _, entry in _entries()]
+    for entry in out:
+        del entry["stamp"]
     out.sort(key=lambda s: s["updated_at"], reverse=True)
     return out
+
+
+def _entries() -> list[tuple[str, dict]]:
+    storage.migrate_json_files("sessions", sessions_dir().glob("*.json"))
+    rows = storage.summaries("sessions", _ENTRY_SHAPE, _entry)
+    return [(key, entry) for key, entry in rows if entry]
 
 
 # A chart or a question with buttons, as the model writes it into its answer.
@@ -410,41 +494,45 @@ def fold(text: str) -> str:
     return _MARKS_RX.sub("", flat)
 
 
-class _Folded(NamedTuple):
-    mark: int  # the hash of the stored text this was read from
-    title: str
-    said: str
-    project: str  # its id; the name can change without the chat
+class _Chat(NamedTuple):
+    entry: dict  # as the list has it, with the stamp of the stored text this was read from
+    said: list[tuple[str, str]]  # what `spoken` gives, for the excerpt
+    title: str  # the rest is folded
+    text: str
 
 
-# What each chat says, folded. Folding 500 chats takes half a second and the page searches at every
-# keystroke, so only what changed since the last search is read again.
-_FOLDED: dict[str, _Folded] = {}
+# What each chat says. Every key that is pressed is a search, and each one read all the chats again:
+# with pictures in sixty of three hundred that was 300 MB, half a second, and as much memory. Now
+# only what changed since the last search is read, one chat after the other.
+_KNOWN: dict[str, _Chat] = {}
+_KNOWING = threading.Lock()  # the next key's search goes on from what this one's has read
 
 
-def _library() -> list[tuple[str, str, _Folded, str]]:
-    """Every chat, newest first: (id, stored text, what it says, the folded name of its project)."""
-    storage.migrate_json_files("sessions", sessions_dir().glob("*.json"))
+def _library() -> list[tuple[str, _Chat, str]]:
+    """Every chat, newest first: (id, what it says, the folded name of its project)."""
     names = {p["id"]: " ".join(fold(p["name"]).split()) for p in projects.list_all()}
-    rows = storage.texts("sessions")
     out = []
-    for key, stored in rows:
-        chat, mark = _FOLDED.get(key), hash(stored)
-        if chat is None or chat.mark != mark:
-            data = _read(key, stored) or {"title": "", "messages": []}
-            title = " ".join(fold(data["title"]).split())
-            said_there = " ".join(fold(" ".join(t for _, t in spoken(data["messages"]))).split())
-            chat = _Folded(mark, title, said_there, str(data.get("project_id") or ""))
-            _FOLDED[key] = chat
-        out.append((key, stored, chat, names.get(chat.project, "")))
-    for gone in set(list(_FOLDED)) - {key for key, _ in rows}:
-        _FOLDED.pop(gone, None)
+    with _KNOWING:
+        rows = _entries()
+        for key, entry in rows:
+            chat = _KNOWN.get(key)
+            if chat is None or chat.entry["stamp"] != entry["stamp"]:
+                data = _read(key, storage.text("sessions", key) or "")
+                said = spoken(data["messages"]) if data else []
+                text = " ".join(fold(" ".join(t for _, t in said)).split())
+                chat = _KNOWN[key] = _Chat(
+                    entry, said, " ".join(fold(entry["title"]).split()), text
+                )
+            out.append((key, chat, names.get(str(entry.get("project_id") or ""), "")))
+        for gone in _KNOWN.keys() - {key for key, _ in rows}:
+            del _KNOWN[gone]
     return out
 
 
 def search(query: str, limit: int = 50) -> list[dict]:
     """The chats that have every word of *query* in their title, in what was said or in the name
-    of their project, those with the words together first, then the newest.
+    of their project, those with the words together first, then the newest. Each as `list_all` has
+    it, with `said` for `snippets`.
 
     It used to look for the query in the stored record. So "user" or "content" found every chat,
     a chat was found by what the model had only thought, and a quote or two lines found nothing.
@@ -453,18 +541,18 @@ def search(query: str, limit: int = 50) -> list[dict]:
     if not phrase:
         return []
     found = []
-    for at, (key, stored, chat, project) in enumerate(_library()):
-        if all(w in chat.title or w in chat.said or w in project for w in phrase.split()):
-            rank = 0 if phrase in chat.title else 1 if phrase in chat.said else 2
-            found.append((rank, at, key, stored))
-    chats = [_read(key, stored) for _, _, key, stored in sorted(found)[: max(1, limit)]]
-    return [chat for chat in chats if chat is not None]
+    for at, (_, chat, project) in enumerate(_library()):
+        if all(w in chat.title or w in chat.text or w in project for w in phrase.split()):
+            rank = 0 if phrase in chat.title else 1 if phrase in chat.text else 2
+            found.append((rank, at, chat))
+    found.sort(key=lambda hit: hit[:2])
+    return [{**chat.entry, "said": chat.said} for _, _, chat in found[: max(1, limit)]]
 
 
 # Every word the chats have, for finding one that was typed with a slip. It only grows, and the
 # texts themselves decide what is found, so a word that is gone does no harm.
 _WORDS: set[str] = set()
-_WORDS_OF: dict[str, int] = {}
+_WORDS_OF: dict[str, str] = {}
 _LETTERS_RX = re.compile(r"[^\W\d_]+")
 
 
@@ -473,10 +561,10 @@ def search_close(query: str, limit: int = 50) -> list[tuple[dict, str]]:
     has). For when `search` finds nothing: "landlrd" found nothing at all."""
     typed = fold(query).split()
     library = _library()
-    for key, _, chat, project in library:
-        if _WORDS_OF.get(key) != chat.mark:
-            _WORDS.update(_LETTERS_RX.findall(f"{chat.title} {chat.said} {project}"))
-            _WORDS_OF[key] = chat.mark
+    for key, chat, project in library:
+        if _WORDS_OF.get(key) != chat.entry["stamp"]:
+            _WORDS.update(_LETTERS_RX.findall(f"{chat.title} {chat.text} {project}"))
+            _WORDS_OF[key] = chat.entry["stamp"]
     words = list(_WORDS)
     options = []
     for word in typed:
@@ -485,15 +573,14 @@ def search_close(query: str, limit: int = 50) -> list[tuple[dict, str]]:
         close.sort(key=lambda w: (-len(os.path.commonprefix([word, w])), w))
         options.append([word, *close])
     found = []
-    for key, stored, chat, project in library:
-        texts = (chat.title, chat.said, project)
+    for _, chat, project in library:
+        texts = (chat.title, chat.text, project)
         meant = [next((w for w in some if any(w in t for t in texts)), "") for some in options]
         if meant and all(meant):
-            found.append((key, stored, " ".join(meant)))
+            found.append(({**chat.entry, "said": chat.said}, " ".join(meant)))
         if len(found) >= max(1, limit):
             break
-    chats = [(_read(key, stored), meant) for key, stored, meant in found]
-    return [(chat, words) for chat, words in chats if chat is not None]
+    return found
 
 
 def one_slip(typed: str, word: str) -> bool:
@@ -520,15 +607,15 @@ def one_slip(typed: str, word: str) -> bool:
 
 
 def snippets(
-    messages: list[dict],
+    said: list[tuple[str, str]],
     query: str,
     before: int = 30,
     after: int = 60,
     most: int = 1,
     title: str = "",
 ) -> list[tuple[str, str]]:
-    """Where *query* is said: up to *most* pairs of (role, the words around it). Empty when only
-    the title has it.
+    """Where *query* is said in what `spoken` gave: up to *most* pairs of (role, the words around
+    it). Empty when only the title has it.
 
     From the first message that has all the words, or else from the one with most of them. The
     longest word used to decide alone: "garden week 12" led to week 1, the first to say "garden",
@@ -536,7 +623,7 @@ def snippets(
     """
     words = fold(query).split()
     known = fold(title)
-    said_here = [(role, " ".join(text.split())) for role, text in spoken(messages)]
+    said_here = [(role, " ".join(text.split())) for role, text in said]
     fits = [_fit(fold(text), words, known) for _, text in said_here]
     best = max(fits, default=())
     return [

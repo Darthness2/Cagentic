@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from cagentic import gateway as gateway_module
 from cagentic import (
     permissions,
     personal_os,
@@ -171,6 +172,20 @@ def test_a_repeated_call_makes_one_routine_and_a_name_is_enough_to_change_it():
     assert _call("routine_delete", id="news") == "OK: deleted: News"
 
 
+def test_a_second_call_that_adds_the_web_changes_the_routine_and_makes_no_other():
+    """Told that it can't use the web, a model made the same one again with it: two every morning."""
+
+    def create(**args) -> str:
+        args = {"name": "Morning news", "prompt": "News about chips", **args}
+        return tools.dispatch("routine_create", tools.tidy_arguments("routine_create", args), None)
+
+    create(when="every weekday at 8")
+    assert "can use the web" in create(when="0 8 * * 1-5", web=True)
+    assert "call routine_update" in create(when="every weekday at 8", prompt="The weather")
+    (routine,) = routines.list_routines()
+    assert (routine["web"], routine["prompt"]) == (True, "News about chips")
+
+
 def test_going_on_the_web_is_asked_about_every_time(tmp_path):
     state = AppState(workspace=tmp_path, home=tmp_path)
     state.permissions["routine_create"] = "always"
@@ -251,6 +266,8 @@ def test_a_result_is_kept_in_a_chat_of_its_own(gateway):
     assert [m["role"] for m in chat["messages"]] == ["user", "assistant"]
     assert chat["messages"][0]["content"].startswith("Plan my day\n\n(This ran by itself on ")
     assert chat["messages"][1]["content"] == "Here is the **result**."
+    # The line under a reply: with a cloud model each run is paid for, and nothing said so.
+    assert chat["messages"][1]["stats"]["model"] and "cost" in chat["messages"][1]["stats"]
     (notice,) = proactive.board()["items"]
     assert notice["chat"] == chat["id"] and notice["detail"] == "Here is the result."
 
@@ -327,6 +344,47 @@ def test_a_model_that_is_gone_is_told_at_once(monkeypatch):
     )
     assert monitor.run_routines()[0]["error"] == '"m" isn\'t installed.'
     assert proactive.board()["items"][0]["failed"]
+
+
+def test_a_routine_that_waits_for_a_reply_says_so_and_can_be_stopped(gateway, monkeypatch):
+    # "Starting…" for as long as the reply took, beside a Stop that did nothing: it ran afterwards.
+    replying = [True]
+    monkeypatch.setattr(gateway, "_replying", lambda: replying[0])
+    routine = routines.create_routine("Plan", prompt="Plan my day")
+    routines.run_now(routine["id"])
+    monitor = gateway.proactive_monitor
+    assert monitor.run_routines() == []
+    (row,) = gateway.planned()["routines"]
+    assert row["running"] and row["state"] == "It starts when the reply is done."
+
+    (row,) = gateway.change_planned({"id": routine["id"], "action": "stop"})["routines"]
+    assert not row["running"] and row["state"] == "Not run yet"
+    replying[0] = False
+    assert monitor.run_routines() == []
+
+
+def test_a_missing_model_has_its_name_from_the_lists(gateway, monkeypatch):
+    # '"qwen3:14b" isn't installed' stood in Settings and in the notice, for "Qwen3 14B".
+    spec = "hf.co/unsloth/Qwen3-14B-GGUF:Q4_K_M"
+    told = f'"{spec}" isn\'t installed. Download it under Models, or pick another one.'
+
+    def run(*_args, **_kwargs):
+        raise routine_agent.RoutineFailed(told, "not_installed")
+
+    monkeypatch.setattr(routine_agent, "run_routine", run)
+    monkeypatch.setattr(gateway, "_spec_of", lambda _engine: spec)
+    monkeypatch.setattr(gateway, "_runs_here", lambda _worker: False)
+    monkeypatch.setattr(
+        gateway_module,
+        "_on_this_computer",
+        lambda *_a, **_k: SimpleNamespace(ollama=[], magnitude=[], problem=""),
+    )
+    routine = routines.create_routine("Morning plan", prompt="Plan my day")
+    routines.run_now(routine["id"])
+    gateway.proactive_monitor.run_routines()
+    why = "Qwen3 14B isn't on this computer. Download it under Models, or choose another one."
+    assert gateway.planned()["routines"][0]["state"].endswith(f". {why}")
+    assert proactive.board()["items"][0]["detail"] == f"This didn't run. {why}"
 
 
 def test_without_a_model_it_says_so_instead_of_never_running(gateway):

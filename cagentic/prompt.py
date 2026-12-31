@@ -7,6 +7,7 @@ Falls back to readline tab-completion, then plain input().
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
@@ -17,6 +18,8 @@ from typing import Any, Callable
 from . import ui
 from .config import is_secret_key
 from .text_files import decode
+
+logger = logging.getLogger(__name__)
 
 # The one command catalog: (name, argument-spec, hint), grouped for /help.
 #
@@ -35,7 +38,8 @@ COMMAND_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
             ("/rename", "<new title>", "rename the current conversation"),
             ("/delete", "<id|number>", "delete a saved conversation"),
             ("/clear", "", "delete what was said in this chat (/new keeps it)"),
-            ("/retry", "", "regenerate the most recent reply"),
+            ("/retry", "", "write the last reply anew (the app keeps both)"),
+            ("/background", "[stop <n>|all]", "what is still at work, and end it"),
         ],
     ),
     (
@@ -57,8 +61,8 @@ COMMAND_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
             ),
             ("/notes", "", "list saved notes (my knowledge base)"),
             ("/note", "<name>", "show a single note"),
-            ("/remind", "[all|add|done|delete|clear]", "manage persistent reminders"),
-            ("/todo", "[add <text>|done <n>|clear]", "manage the session todo list"),
+            ("/remind", "[all|add|done|delete|clear]", "your reminders and to-dos"),
+            ("/todo", "[add <text>|done <n>|clear]", "the checklist of this chat"),
             ("/name", "[your name]", "show or set what to call you"),
         ],
     ),
@@ -92,7 +96,7 @@ COMMAND_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
         [
             ("/mcp", "[server]", "MCP servers, or one server's tools"),
             ("/browser", "", "Chrome extension status + setup"),
-            ("/token", "[off]", "pair a phone with the desktop app"),
+            ("/token", "[off]", "pair a phone with the desktop app (paused for now)"),
             ("/login", "<service>", "save a key using a hidden prompt"),
             ("/logout", "<service>", "remove a saved key"),
             ("/whoami", "", "show the authenticated GitHub user"),
@@ -101,7 +105,7 @@ COMMAND_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
     (
         "models",
         [
-            ("/model", "[name|number]", "show or switch the model"),
+            ("/model", "[name|number]", "choose another model"),
             ("/models", "", "list the models there are"),
             ("/pull", "[name]", "download a model, or see which suit this computer"),
             ("/load", "[name]", "put a model in memory now, so its first reply is quick"),
@@ -179,36 +183,51 @@ def _toolbar_text(context: dict[str, object], columns: int) -> str:
     mode = _toolbar_clean(context.get("mode", "act")) or "act"
     approval = _toolbar_clean(context.get("approval", "ask")) or "ask"
     tools = _toolbar_clean(context.get("tools", "tools on")) or "tools on"
+    beside = [_toolbar_clean(context["beside"])] if context.get("beside") else []
     # Empty outside a git work tree, so a non-repo workspace shows nothing
     # rather than a confusing placeholder.
     branch = _toolbar_clean(context.get("branch", ""))
     if len(branch) > 20:
         branch = branch[:19] + "…"
 
-    if len(model) > 24:
-        model = model[:23] + "…"
-    if len(workspace) > 28:
-        workspace = "…" + workspace[-27:]
+    # A model's file can have any name at all.
+    if len(model) > 40:
+        model = model[:39] + "…"
+    # Where there is no room for the way to a folder: its own name.
+    last = max(workspace.rfind("/"), workspace.rfind(os.sep))
+    folder = "…" + workspace[last:] if last > 1 and len(workspace) - last > 1 else workspace
+    if len(folder) > 28:
+        folder = "…" + folder[-27:]
 
     # Branch sits next to the workspace: together they answer "where am I?",
     # which is what people get wrong when several sessions are open.
-    where = f"{workspace} ({branch})" if branch else workspace
-    if columns >= 104:
-        parts = [mode, approval, tools, model, where]
-        controls = "Enter send · Esc+Enter newline · / commands · @ files"
-    elif columns >= 72:
-        parts = [mode, approval, model, where]
-        controls = "/ commands · @ files"
-    elif columns >= 48:
-        parts = [mode, approval, where]
-        controls = "/ · @"
-    else:
-        parts = [mode, approval]
-        controls = "/ · @"
-
+    places = [f"{place} ({branch})" if branch else place for place in (workspace, folder)]
     separator = "  |  "
-    status_budget = max(1, columns - len(separator) - len(controls) - 2)
-    status = " · ".join(parts)
+    # The fullest of these that has room. It went by the width alone: "Qwen3 0.6B (Q4_K_M, uns…"
+    # at 120 columns with room for all of it, and a folder that ended before its own name at 80.
+    room = columns - len(separator) - len("/ · @") - 2
+    for parts in (
+        [mode, approval, tools, *beside, model, places[0]],
+        [mode, approval, *beside, model, places[0]],
+        [mode, approval, *beside, model, places[1]],
+        [mode, approval, *beside, places[1]],
+        [mode, approval, *beside],
+    ):
+        status = " · ".join(parts)
+        if len(status) <= room:
+            break
+    # The longest hints that leave the state whole. They took their room first, and all that was
+    # left of the folder at 110 columns was "…".
+    for controls in (
+        "Enter send · Esc+Enter newline · / commands · @ files",
+        "/ commands · @ files",
+    ):
+        status_budget = columns - len(separator) - len(controls) - 2
+        if len(status) <= status_budget:
+            break
+    else:
+        controls = "/ · @"
+        status_budget = max(1, columns - len(separator) - len(controls) - 2)
     if len(status) > status_budget:
         status = status[: max(0, status_budget - 1)] + "…"
     text = " " + status + separator + controls + " "
@@ -644,6 +663,10 @@ def show_step_result() -> None:
         ui.meta("Ctrl-O again shows the one before it")
 
 
+class Closed(EOFError):
+    """The prompt has ended because Cagentic ends, not because somebody pressed Ctrl-D."""
+
+
 def leave_open_prompt() -> bool:
     """End the question that is on the screen, the way Ctrl-D does. False when there is none.
 
@@ -651,6 +674,33 @@ def leave_open_prompt() -> bool:
     tore through prompt_toolkit's event loop, and one time in three that waited for ever: the
     window was closed and the program stayed behind.
     """
+    return _where_the_prompt_waits(lambda app: app.is_done or app.exit(exception=Closed()))
+
+
+def above_the_prompt(show: Callable[[], object]) -> bool:
+    """Have *show* print above the question that is on the screen, on the thread that waits there.
+    What was typed stands below it afterwards, as it was. False when no question is open.
+
+    Printed from any other thread it stood in the middle of the line that somebody was typing.
+    """
+
+    def print_it(app: Any) -> None:
+        from prompt_toolkit.application import run_in_terminal
+
+        def shown() -> None:
+            try:
+                show()
+            except Exception:  # prompt_toolkit would print it and wait for Enter
+                logger.warning("could not print above the prompt", exc_info=True)
+
+        if not app.is_done:
+            run_in_terminal(shown)
+
+    return _where_the_prompt_waits(print_it)
+
+
+def _where_the_prompt_waits(do: Callable[[Any], object]) -> bool:
+    """Run *do(app)* in the event loop of the prompt that is open. Can be called from anywhere."""
     try:
         from prompt_toolkit.application.current import get_app_or_none
     except ImportError:
@@ -659,10 +709,8 @@ def leave_open_prompt() -> bool:
     loop = getattr(app, "loop", None)
     if app is None or loop is None or not app.is_running:
         return False
-
-    def end() -> None:
-        if not app.is_done:
-            app.exit(exception=EOFError())
-
-    loop.call_soon_threadsafe(end)
+    try:
+        loop.call_soon_threadsafe(do, app)
+    except RuntimeError:  # it was answered just now
+        return False
     return True

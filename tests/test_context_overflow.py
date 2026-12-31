@@ -10,6 +10,7 @@ along with every request.
 from __future__ import annotations
 
 import pytest
+from cloud_services import CloudServices
 
 from cagentic.engine import _context_overflow
 from cagentic.services.compact import approx_schema_tokens, approx_tokens
@@ -217,3 +218,69 @@ def test_a_longer_context_is_only_advised_where_there_can_be_one(
     longer = advice.startswith("give")
     assert ended == [engine_module.TOO_LONG if longer else engine_module.TOO_LONG_AS_IT_IS]
     assert ("longer context length" in ended[0]) == longer
+
+
+def _lm_studio(length: int) -> dict:
+    loaded = [{"id": "gpt-4o", "config": {"context_length": length}}] if length else []
+    capable = {"vision": False, "trained_for_tool_use": True}
+    row = {"type": "llm", "key": "gpt-4o", "max_context_length": 131072, "capabilities": capable}
+    other = {"type": "embedding", "key": "nomic", "max_context_length": 2048}
+    return {"models": [other | {"loaded_instances": []}, row | {"loaded_instances": loaded}]}
+
+
+def _llama_cpp(length: int) -> dict:
+    return {"default_generation_settings": {"n_ctx": length}, "modalities": {"vision": False}}
+
+
+@pytest.fixture
+def own_server(tmp_path, monkeypatch):
+    """A chat with a model in a program of one's own, and that program."""
+    from cagentic import engine as engine_module
+    from cagentic.engine import QueryEngine
+    from cagentic.state import AppState
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(engine_module, "_told_no_tools", set())
+    with CloudServices() as program:
+        state = AppState(workspace=tmp_path, home=tmp_path, active_model_spec="openai:gpt-4o")
+        config = {"providers": {"openai": {"base_url": f"{program.url}/v1"}}}
+        yield QueryEngine(program.compatible(), state, "gpt-4o", config=config), program
+
+
+@pytest.mark.parametrize(("page", "says"), [("/api/v1/models", _lm_studio), ("/props", _llama_cpp)])
+def test_a_program_of_ones_own_is_asked_how_it_loaded_the_model(own_server, page, says) -> None:
+    """LM Studio gives a model 4,096 tokens until somebody changes that, and its list of models
+    doesn't say so. The first message was refused, the chat went on without a single tool, and
+    nothing anywhere said that a number in LM Studio is all it takes."""
+    engine, program = own_server
+    program.pages[page] = says(4096)
+    said = [e.data["text"] for e in engine.submit_message("hello") if e.kind == "warn"]
+    assert len(said) == 1 and "only 4,096 tokens" in said[0] and "16,000 or more" in said[0]
+    assert not program.refusals and "tools" not in program.asked[0]
+    assert engine.context_window() == 4096 and engine.sees_pictures() is False
+    assert not [e for e in engine.submit_message("again") if e.kind == "warn"]  # it is known now
+
+    program.pages[page] = says(32768)  # loaded anew over there, as people are advised
+    engine._own_window = {spec: (known, 0.0) for spec, (known, _) in engine._own_window.items()}
+    assert not [e for e in engine.submit_message("what is in this folder?") if e.kind == "warn"]
+    assert engine.context_window() == 32768 and len(program.asked[-1]["tools"]) > 20
+
+
+def test_what_a_refusal_taught_ends_when_the_model_is_loaded_anew(own_server) -> None:
+    """The length out of a refusal held for as long as the chat was open."""
+    engine, program = own_server
+    program.pages["/api/v1/models"] = _lm_studio(0)  # LM Studio loads it with the first message
+    assert engine.context_window() == 128_000
+    refusal = "request (8728 tokens) exceeds the available context size (4096 tokens)"
+    assert engine._too_long(RuntimeError(refusal))
+    assert engine.context_window() == 4096
+    program.pages["/api/v1/models"] = _lm_studio(32768)
+    engine._own_window.clear()
+    assert engine.context_window() == 32768
+
+
+def test_only_a_program_of_ones_own_is_asked(monkeypatch) -> None:
+    from cagentic.openai_client import OpenAIClient
+
+    monkeypatch.setattr("requests.Session.get", lambda *_a, **_kw: pytest.fail("asked"))
+    assert OpenAIClient("k", base_url="https://openrouter.ai/api/v1").model_limits("gpt-4o") == {}

@@ -277,7 +277,7 @@ def _hf_ask(url: str, params: Any = None) -> requests.Response:
     from . import __version__
 
     try:
-        r = requests.get(
+        r = hang_up.get(
             url,
             params=params,
             timeout=_HF_TIMEOUT,
@@ -480,6 +480,9 @@ def _repo_summary(item: dict) -> dict | None:
         "vision": "image-text-to-text" == item.get("pipeline_tag")
         or any(t in ("vision", "image-text-to-text", "multimodal") for t in tags),
         "cannot_chat": cannot_chat(item, files),
+        # What Hugging Face read of a split model can be its first part, which holds next to nothing,
+        # and without a size in the name nothing tells: Kimi K3 "ran well" here, with 541 GB.
+        "read_whole": not any(map(_SHARD_RX.search, files or [])) or bool(_sizes_in(name)),
         # Only asked for the rows that are shown: it takes as long as all the rest of a row.
         "weight": partial(_weight, name, gguf, files or []),
     }
@@ -666,7 +669,7 @@ def _model_key(repo: dict) -> str:
 
 def is_hopeless(row: dict) -> bool:
     """Whether it is known of a search result that nothing of it can run on this computer."""
-    return row.get("fit") == "no" or bool(row.get("unsupported"))
+    return row.get("fit") in ("no", "none") or bool(row.get("unsupported"))
 
 
 def group_repos(results: list[dict], first: str = "") -> list[dict]:
@@ -677,7 +680,8 @@ def group_repos(results: list[dict], first: str = "") -> list[dict]:
     entry with the rest under `variants`, most downloaded first, so nothing is hidden for good.
     The model's own maker leads when they publish a GGUF, then who packs everybody's models, then
     the most downloaded upload. One for which Hugging Face wants an account never does while there
-    is another, and neither does one that can't run on this computer.
+    is another, and neither does one that can't run on this computer, or slowly where another runs
+    well: what the row says is taken for the model.
     *first*, a repository somebody asked for by name, always leads. Groups keep the position of
     their first member, so the order of *results* survives.
     """
@@ -688,14 +692,16 @@ def group_repos(results: list[dict], first: str = "") -> list[dict]:
     for key, members in groups.items():
         bases = [str(member.get("base") or "") for member in members]
         maker = next(filter(None, [key if "/" in key else "", *bases]), "").partition("/")[0]
+        well = any(member.get("fit") == "good" for member in members)
 
-        def rank(member: dict) -> tuple[bool, bool, bool, bool, bool, int]:
+        def rank(member: dict) -> tuple[bool, bool, bool, bool, bool, bool, int]:
             author = str(member.get("author") or "").lower()
             asked = bool(first) and str(member.get("id") or "").lower() == first.lower()
             loads = int(member.get("downloads") or 0)
             known = author in _MAKERS or author in _PACKERS
             gated, hopeless = bool(member.get("gated")), is_hopeless(member)
-            return not asked, gated, hopeless, author != maker.lower(), not known, -loads
+            slow = well and member.get("fit") == "slow"
+            return not asked, gated, hopeless, slow, author != maker.lower(), not known, -loads
 
         ordered = sorted(members, key=rank)
         out.append({**ordered[0], "variants": [dict(m) for m in ordered[1:]]})
@@ -735,8 +741,8 @@ _FAMILIES = frozenset(
     | {"exaone", "falcon", "gemma", "gigachat", "glm", "gpt", "granite", "hermes", "hunyuan"}
     | {"inkling", "internlm", "jamba", "kimi", "laguna", "lfm", "llama", "magistral", "mimo"}
     | {"minicpm", "minimax", "ministral", "mistral", "mixtral", "muse", "nanbeige", "nemotron"}
-    | {"olmo", "ornith", "oss", "phi", "pixtral", "qwen", "qwq", "seed", "smollm", "solar"}
-    | {"starcoder", "step", "tinyllama", "yi"}
+    | {"olmo", "ornith", "oss", "phi", "pixtral", "qwen", "qwq", "seed", "smollm", "smolvlm"}
+    | {"solar", "starcoder", "step", "tinyllama", "yi"}
 )
 # These have no files, but many a model is called after the one whose answers it learned from.
 _TEACHERS = frozenset({"claude", "fable", "gemini", "grok", "haiku", "mythos", "opus", "sonnet"})
@@ -754,6 +760,9 @@ _ALSO_CALLED = {
 }
 # Words that everybody means and no model has in its name.
 _NO_HELP = _PACKING | {"model", "models", "ollama", "latest", "download"}
+# And the ones around it: "the best model for my laptop that can code".
+_AROUND = _NO_HELP | {"a", "an", "and", "any", "best", "can", "for", "good", "i", "in", "is"}
+_AROUND |= {"me", "my", "of", "on", "or", "some", "that", "the", "to", "which", "with"}
 # What a model can do has other words in its name, or none: "Qwen3-Coder", and most that read
 # images are only called "gemma-4".
 _CODES = frozenset({"code", "coder", "coding", "programming"})
@@ -1027,7 +1036,7 @@ class Listings:
         doubtful = [
             row
             for row in rows
-            if row["fit_guess"] in ("no", "unknown")
+            if row["fit_doubt"]
             and not row["unsupported"]
             and (row["fit"] == "unknown" or row["id"] in _smallest)
         ]
@@ -1062,13 +1071,25 @@ class Listings:
                 self._open = [other for other in self._open if other != repo]
 
 
+def _advice(repo: str, hw: hardware.Hardware, model: dict[str, Any]) -> dict:
+    """The file that the page of *repo* recommends, if its files have been listed lately."""
+    with _cache_lock:
+        listed = _cache.get(f"files\0{repo}")
+    if not listed:
+        return {}
+    info = fit_quants(listed[1], hw, **model)
+    return next((q for q in info["quants"] if q["model"] == info["recommended"]), {})
+
+
 def _judged(rows: list[dict], here: Here) -> list[dict]:
-    """*rows* with what speaks against each on this computer, as far as one can tell from a search.
+    """*rows* with how each does on this computer, as far as one can tell from a search.
 
     `fit` and `fit_note` (see `hardware.verdict`) say "no" when even the smallest file is too big,
-    and nothing else: more than that takes a look at the files (see `Listings`). `unsupported` is
-    why it can't run.
-    `fit_guess` is how a decent copy of it probably does, which is only good for an order.
+    and "none" when there is no file to download. "good" and "slow" are only said where every file
+    of that size comes to it, or where the files have been listed already (see `Listings`): then it
+    is what the page of the model will say. `unsupported` is why it can't run.
+    `fit_guess` is how a decent copy of it probably does, which is only good for an order, and
+    `fit_doubt` whether the files could still turn out to be too big.
     """
     keys = [_model_key(row) for row in rows]
     weights = [row["weight"]() for row in rows]
@@ -1091,9 +1112,28 @@ def _judged(rows: list[dict], here: Here) -> list[dict]:
         verdict = hardware.verdict(here.hw, _smallest.get(row["id"]) or least, **model)
         if verdict["fit"] == "no":
             fit, note = "no", re.sub(r"(?<=eeds )about", "at least", verdict["fit_note"])
-        guess = "no" if why else hardware.fit(here.hw, likely or known.get(key, 0), **model)
+        if _smallest.get(row["id"]) == 0:
+            fit, note = "none", "Nothing here can be downloaded: there is no complete GGUF file."
+        size = likely or known.get(key, 0)
+        guess = "no" if why else hardware.fit(here.hw, size, **model)
+        # The guess is parameters times bits. A real file holds more, up to half as much again:
+        # Muse Glimmer 1.5 30B "fitted" with 10 GB on a computer with 16, and begins at 14.6.
+        most = hardware.verdict(here.hw, size * 3 // 2, **model)
+        doubt = not likely or most["fit"] in ("no", "unknown")
+        if fit == "unknown" and not why:
+            # A size that was read from a part which only goes with the model is not the model's,
+            # and neither is that of another upload of the same name.
+            whole = likely and row["read_whole"] and row["context_length"]
+            sure = most if whole and most["fit"] == guess else {}
+            told = _advice(row["id"], here.hw, model) or sure
+            # What holds no model but parts of one, of a kind that Ollama doesn't know: "Runs well"
+            # stood beside a page that says it can't run.
+            part = told and kind and not row["context_length"]
+            odd = here.cannot_run(kind, row["id"]) if part else ""
+            if told.get("fit") in ("good", "slow") and not odd:
+                fit, note = told["fit"], told["fit_note"]
         marks = {"fit": fit, "fit_note": note, "unsupported": why, "fit_guess": guess}
-        judged.append({**row, **marks})
+        judged.append({**row, **marks, "fit_doubt": doubt})
     return judged
 
 
@@ -1116,7 +1156,10 @@ def _shown(
         else:
             chat.sort(key=lambda r: _place(r, fits[r["id"]], list(words)))
         chat.sort(key=lambda r: r["id"] != repo)
-    return {"results": group_repos(chat, repo)[:30], "left_out": len(rows) - len(chat)}
+    shown = group_repos(chat, repo)[:30]
+    for row in shown:
+        row["identity"] = which_model("hf.co/" + row["id"])
+    return {"results": shown, "left_out": len(rows) - len(chat)}
 
 
 def find(query: str = "", sort: str = "trending", here: Callable[[], Here] | None = None) -> dict:
@@ -1356,6 +1399,7 @@ def _is_helper_file(path: str) -> bool:
         or _HELPER_WORDS.intersection(_words(_stem(name)))
         # What a quantizer worked from. "X-Q4_K_M-imatrix.gguf" is a model made with it.
         or re.search(r"(^|[._])imatrix$", _stem(name))
+        or re.search(r"(^|[-._])(tokenizer|vocab)$", _stem(name))  # the words, without the model
         or _is_table_file(path)
     )
 
@@ -1478,7 +1522,9 @@ def _weight(name: str, gguf: dict, files: list[str]) -> tuple[int, int]:
 def _sizes_in(name: str) -> list[float]:
     """The numbers of parameters that a name gives: 0.6e9 for "Qwen3-0.6B" or "qwen3-0_6b"."""
     name = re.sub(r"(?<![a-z0-9.])0[_-](?=\d+b)", "0.", name.lower())
-    return [float(number) * _TIMES[unit] for number, unit in _SIZE_RX.findall(name)]
+    sizes = [float(number) * _TIMES[unit] for number, unit in _SIZE_RX.findall(name)]
+    # "Qwen2.5-7B-Instruct-1M" reads a million tokens at once. It isn't a model of that size.
+    return [size for size in sizes if size > 1e7 or max(sizes) < 1e9]
 
 
 def _is_that_model(repo: str, model: dict) -> bool:
@@ -1583,7 +1629,7 @@ def _file_head(repo: str, path: str) -> bytes:
     url = f"{HF_API.removesuffix('/api')}/{repo}/resolve/main/{quote(path)}"
     headers = {"User-Agent": f"cagentic/{__version__}", "Range": "bytes=0-65535"}
     try:
-        with requests.get(url, headers=headers, timeout=_HF_TIMEOUT, stream=True) as r:
+        with hang_up.get(url, headers=headers, timeout=_HF_TIMEOUT, stream=True) as r:
             return next(r.iter_content(65536), b"") if r.status_code == 206 else b""
     except requests.RequestException as exc:
         raise HubError("Couldn't reach Hugging Face. Check your internet connection.") from exc
@@ -1781,17 +1827,16 @@ def _in_folder(path: str, label: str) -> str:
     return f"{folders[-1]}/{label}"
 
 
-def _pick_projector(files: list[dict]) -> dict | None:
-    """The vision part to go with a model: F16 where there is a choice, as Ollama's own is."""
-    order = ["F16", "BF16", "F32"]
-    return min(
-        files,
-        key=lambda f: (
-            order.index(q) if (q := quant_of(f["path"])) in order else len(order),
-            f["path"],
-        ),
-        default=None,
-    )
+def _pick_projector(files: list[dict], quant: str) -> dict | None:
+    """The vision part to go with a model in *quant*, the one that Hugging Face sends with it: the
+    best that is no better than the model, or the smallest where all are."""
+
+    def rank(label: str) -> float:
+        return (_bits({"quant": label}) or 16) + ("BF16" in label) / 2
+
+    best_first = sorted(files, key=lambda f: (-rank(quant_of(f["path"])), f["path"]))
+    fitting = [f for f in best_first if rank(quant_of(f["path"])) <= rank(quant)]
+    return next(iter(fitting or best_first[-1:]), None)
 
 
 def split_files(model: str) -> dict | None:
@@ -1833,7 +1878,8 @@ def split_files(model: str) -> dict | None:
     if any(path not in files for path in group["files"]):
         raise HubError("The files of this model changed on Hugging Face. Open its page again.")
     parts = [files[path] for path in group["files"]]
-    projector = _pick_projector([f for path, f in files.items() if _is_projector(path)])
+    eyes = [f for path, f in files.items() if _is_projector(path)]
+    projector = _pick_projector(eyes, group["quant"])
     if projector:
         parts.append({**projector, "projector": True})
     return {"repo": repo, "parts": parts}
@@ -1899,9 +1945,9 @@ def hf_files(repo: str) -> dict:
             model["model"] = f"hf.co/{repo}:{model['model']}"
         # The part that reads images is fetched with each of them and loaded beside it. Without it
         # a file "of 15.7 GB" downloaded as 19.5 (Muse Glimmer 1.5).
-        projector = _pick_projector(projectors) or {"size": 0}
         for model in models:
-            model["size"] += projector["size"]
+            projector = _pick_projector(projectors, model["quant"])
+            model["size"] += projector["size"] if projector else 0
         quants = sorted(models, key=lambda m: (m["size"], m["label"]))
         if len(_smallest) > 2000:
             _smallest.clear()
@@ -1931,11 +1977,17 @@ def repository(repo: str) -> dict:
     if unknown:
         _log.info("could not read about %s: %s", repo, row)
         row = _repo_summary({"id": repo}) or {}
+    why, longest = row.get("cannot_chat", ""), row.get("context_length", 0)
+    # A whole model says how long a context it takes, and an adapter doesn't. Where the names of the
+    # files give nothing away either, their size does: no model comes in less than this without it.
+    small = max((q["size"] for q in info["quants"]), default=0) < 2e8
+    if not why and small and row.get("architecture") and not longest and info["quants"]:
+        why = _CANNOT_CHAT["part"]
     return {
         **info,
         "architecture": "" if unknown else architecture(repo),
-        "context_length": row.get("context_length", 0),
-        "cannot_chat": row.get("cannot_chat", ""),
+        "context_length": longest,
+        "cannot_chat": why,
     }
 
 
@@ -2303,6 +2355,10 @@ def _name_parts(name: str) -> tuple[list[str], str]:
     return [word for word in words if word], size
 
 
+# What the makers of a model call it on Hugging Face, and everybody else.
+_BETTER_KNOWN_AS = {"nemochonknano": "mistral5nano"}
+
+
 def identity(name: str) -> tuple[str, str]:
     """A model's family and size, whoever packed it and whichever engine has it.
 
@@ -2311,25 +2367,29 @@ def identity(name: str) -> tuple[str, str]:
     doesn't tell it. A changed model ("…-abliterated") is a family of its own.
     """
     words, size = _name_parts(name)
-    return "".join(words), size
+    family = "".join(words)
+    return _BETTER_KNOWN_AS.get(family, family), size
+
+
+def which_model(name: str, size: int = 0) -> str:
+    """`identity` in one word, for the rows of every list: rows with the same one are one model.
+
+    *size* in bytes tells which one "gemma4:latest" is, for the families of the library.
+    """
+    family, its_size = identity(name)
+    if size and not its_size:
+        for entry in OLLAMA_LIBRARY:
+            if identity(entry["name"])[0] == family:
+                nearest = min(entry["sizes"], key=lambda s: abs(_about(entry, s) - size))
+                its_size = identity(_library_name(entry, nearest))[1]
+    return f"{family} {its_size}".strip()
 
 
 def _installed(entry: dict, size: str, have: Iterable[dict]) -> str:
     """What a size of a library family is called on this computer; "" if it isn't here."""
-    family, wanted = identity(_library_name(entry, size))
-    for model in have:
-        name = str(model["name"])
-        found, its_size = identity(name)
-        if found != family:
-            continue
-        if not its_size:  # "gemma4:latest" is the one it is as large as
-            bytes_ = int(model.get("size") or 0)
-            same = size == min(entry["sizes"], key=lambda s: abs(_about(entry, s) - bytes_))
-        else:
-            same = its_size == wanted
-        if same:
-            return name
-    return ""
+    wanted = which_model(_library_name(entry, size))
+    here = (m for m in have if which_model(str(m["name"]), int(m.get("size") or 1)) == wanted)
+    return str(next(here, {"name": ""})["name"])
 
 
 # With nothing read from the machine, suggest what an 8 GB laptop without a graphics card
@@ -2443,8 +2503,28 @@ def _stems(text: str) -> list[str]:
     return [_ENDING_RX.sub("", word) for word in _words(text)]
 
 
-def _library_matches(query: str) -> list[dict]:
-    """The library families that somebody can mean by *query*, the likeliest first.
+def is_published(name: str) -> bool:
+    """Whether a model of that name is known to be on ollama.com or Hugging Face."""
+    return "/" in name or name.partition(":")[0] in {entry["name"] for entry in OLLAMA_LIBRARY}
+
+
+def _in_name(word: str, name: str) -> bool:
+    """Whether *word*, as somebody types it, is in the name of a library family."""
+    parts = re.findall(r"[a-z]+|\d+", name)
+    # "llama31", "31", "1": how the name goes on from the beginning of each word.
+    rest = ["".join(parts[i:]) for i in range(len(parts))]
+    inside = len(word) > 2 and any(word in part for part in parts)
+    stem = _ENDING_RX.sub("", word)
+    return (
+        inside
+        or any(r.startswith(word) for r in rest)
+        or any(w.startswith(stem) for w in _stems(name))
+    )
+
+
+def _library_matches(query: str) -> tuple[list[dict], bool, bool]:
+    """The library families that somebody can mean by *query*, the likeliest first, whether the
+    model that it names is one of them, if it names one, and whether it is a slip of the finger.
 
     People remember "gpt oss", "Deep Seek R1" or "llama 3.1 8b" and paste commands and addresses,
     and each of those found nothing while the text had to stand in a name as it was typed.
@@ -2452,46 +2532,58 @@ def _library_matches(query: str) -> list[dict]:
     at = read_pasted(query)
     text = f"hf.co/{at['hub']}" if "hub" in at else at.get("name") or at["words"]
     words, size = _name_parts(text)
+    words = [word for word in words if word not in _AROUND]
     if not words and not size:  # words like "chat" and "google" say nothing about which it is
         words = _words(text)
         if text and not words:  # in letters that no model's name has
-            return []
-    typed = "".join(words)
+            return [], False, False
 
-    def rank(entry: dict) -> int | None:
+    def rank(entry: dict, words: list[str]) -> int | None:
         """How well *entry* fits, 0 for the very name; None when it doesn't."""
-        parts = re.findall(r"[a-z]+|\d+", entry["name"])
-        # "llama31", "31", "1": how the name goes on from the beginning of each word.
-        rest = ["".join(parts[i:]) for i in range(len(parts))]
-        own, about = _stems(entry["name"]), _stems(" ".join([entry["desc"], *entry["caps"]]))
+        typed = "".join(words)
+        name = re.sub(r"[^a-z0-9]", "", entry["name"])
+        about = _stems(" ".join([entry["desc"], *entry["caps"]]))
 
-        def begins(word: str, among: list[str]) -> bool:
+        def described(word: str) -> bool:
             stem = _ENDING_RX.sub("", word)
-            return any(other.startswith(stem) for other in among)
+            return any(other.startswith(stem) for other in about)
 
-        def named(word: str) -> bool:
-            inside = len(word) > 2 and any(word in part for part in parts)
-            return inside or any(r.startswith(word) for r in rest) or begins(word, own)
-
-        if words and all(map(named, words)):
-            return 0 if rest[0] == typed else 1 if rest[0].startswith(typed) else 2
-        return 3 if all(named(word) or begins(word, about) for word in words) else None
+        if words and all(_in_name(word, entry["name"]) for word in words):
+            return 0 if name == typed else 1 if name.startswith(typed) else 2
+        fits = all(_in_name(word, entry["name"]) or described(word) for word in words)
+        return 3 if fits else None
 
     def other_size(entry: dict) -> bool:
         sizes = [identity(_library_name(entry, s))[1] for s in entry["sizes"]]
         return bool(size) and size not in sizes
 
-    ranks = [(rank(entry), other_size(entry), entry) for entry in OLLAMA_LIBRARY]
+    ranks = [(rank(entry, words), other_size(entry), entry) for entry in OLLAMA_LIBRARY]
     fitting = [r for r in ranks if r[0] is not None and (words or not r[1])]
     found = [entry for _, _, entry in sorted(fitting, key=lambda r: r[:2])]
+    # "qwen3 8b for coding" names Qwen3 8B, whose description says nothing about coding.
+    name = [w for w in _name_parts(text.lower().split(" for ")[0])[0] if w not in _AROUND]
+    if name and name != words:
+        own = [e for fits in range(3) for e in OLLAMA_LIBRARY if rank(e, name) == fits]
+        found += [entry for entry in own if entry not in found]
     if not found and words:  # a version that there isn't: "llama 4"
         family = re.match(r"[a-z]{3,}", words[0])
         found = [e for e in OLLAMA_LIBRARY if family and e["name"].startswith(family[0])]
-    if not found:  # a slip of the finger: "qwem3"
+    # "mistral small" was answered with two others, whose descriptions have both words, as if there
+    # were no Mistral Small at all.
+    says = [word for word in words if _names_a_model(word) or re.search(r"\d", word)]
+    named = [e for e in found if all(_in_name(w, e["name"]) for w in says) and not other_size(e)]
+    listed = bool(named) or not says and not size
+    found = named + [e for e in found if e not in named]
+    slip = False
+    if not found:  # "qwem3"
         names = {re.sub(r"[^a-z0-9]", "", e["name"]): e for e in OLLAMA_LIBRARY}
-        found = [names[n] for n in difflib.get_close_matches(typed, names, n=3, cutoff=0.75)]
+        near = difflib.get_close_matches("".join(name or words), names, n=3, cutoff=0.75)
+        found = [names[n] for n in near]
+        # Mixtral and SmolVLM2 are models of their own, however much they look like one of these.
+        known = any(re.sub(r"\d.*", "", word) in _FAMILIES for word in words)
+        listed = slip = bool(found) and not known
     # Nobody can chat with an embedding model: they are for who asks for nothing else.
-    return [entry for entry in found if "embedding" not in entry["caps"]] or found
+    return [entry for entry in found if "embedding" not in entry["caps"]] or found, listed, slip
 
 
 def search_library(
@@ -2502,10 +2594,15 @@ def search_library(
     """The library families that fit *query* by name, then by description, judged for *hw*.
 
     `about` (bytes), `fits` and `fit_notes` have an answer for every size, under "" for a family
-    without named ones, and `best` is the largest model that runs well.
+    without named ones, `best` is the largest model that runs well, and `asked` the size that
+    *query* names. `only_close` says that *query* names a model which isn't in the list, and that
+    these come closest; `slip`, that nothing is called what was typed, and that it looks like these.
     """
+    at = read_pasted(query)
+    size = _name_parts(at.get("name") or at.get("words") or "")[1]
     out = []
-    for entry in _library_matches(query):
+    found, listed, slip = _library_matches(query)
+    for entry in found:
         verdicts = {
             s: library_verdict(entry, s, hw or hardware.Hardware(), context) for s in entry["sizes"]
         }
@@ -2514,13 +2611,23 @@ def search_library(
             {
                 **{key: entry[key] for key in ("name", "desc", "caps")},
                 "sizes": [size for size in entry["sizes"] if size],
+                "identities": {s: which_model(_library_name(entry, s)) for s in entry["sizes"]},
                 "about": {size: _about(entry, size) for size in entry["sizes"]},
                 "fits": {size: verdict["fit"] for size, verdict in verdicts.items()},
                 "fit_notes": {size: verdict["fit_note"] for size, verdict in verdicts.items()},
                 "best": good[-1] if good else "",
+                "asked": next(
+                    (s for s in entry["sizes"] if size == identity(_library_name(entry, s))[1]), ""
+                )
+                if size
+                else "",
+                "only_close": not listed,
+                "slip": slip,
                 "url": f"https://ollama.com/library/{entry['name']}",
             }
         )
+    if not query.strip():  # to look around in: on a laptop it began with what can't run there
+        out.sort(key=lambda row: set(row["fits"].values()) == {"no"})
     return out
 
 
@@ -2647,6 +2754,9 @@ class _Run:
         self.cut_off = False  # nobody stopped it: Cagentic is closing
         self.resumed = False  # and this one sees it through after the next start
         self.shared = False  # another Cagentic was seen downloading it too
+        self.left_to = False  # and it went on with it when this one was cancelled
+        # So much was missing when it was cancelled that Ollama can't have had all of it.
+        self.far_off = False
         self.up_to_date = False  # it is installed, and nothing has to be fetched
         self.over = False
         self.thread: threading.Thread | None = None
@@ -2796,7 +2906,8 @@ class PullManager:
             current = self._pulls.get(run.key)
             if current and current["state"] == "running":
                 running = self._runs[run.key]
-                running.nudge.set()  # it may be waiting for its next try: now, then
+                running.next_try = 0.0  # it may be waiting for its next try: now, then
+                running.nudge.set()
                 if self._row(run.key)["stalled"] >= self.QUIET and not running.finishing:
                     running.call.hang_up()  # or sit on a line that is dead: a new one, then
                 return self._row(run.key)
@@ -2845,6 +2956,7 @@ class PullManager:
             entry = self._pulls.get(key)
             if not run or not entry or entry["state"] != "running":
                 return False
+            run.far_off = self._far_off(run)
             run.stop()
             if run.installed:  # it is all here and stays: only the check afterwards is skipped
                 entry.update(state="done", status="Ready to use", finished=time.time())
@@ -2854,6 +2966,17 @@ class PullManager:
                 )
         self._records.end(key)
         return True
+
+    def _far_off(self, run: _Run) -> bool:
+        """Whether more is missing than can have come in unseen, before the connection is closed.
+
+        Ollama says many times a second how far it is, so what two seconds bring is plenty.
+        """
+        row = self._row(run.key)
+        missing, rate = row["total"] - row["completed"], row["rate"]
+        if run.at == WAITING or not run.here:
+            rate = 0
+        return run.whole and rate is not None and missing > 2 * rate
 
     def over(self, model: str) -> bool:
         """Whether nothing is done for it any more; after a cancel, with its files removed, too."""
@@ -2884,7 +3007,7 @@ class PullManager:
             open_ends = any(
                 r["state"] == "done" and now - r["finished"] >= self.LOOK_EVERY or r["interrupted"]
                 for r in rows
-            )
+            ) or any(run.left_to for run in self._runs.values())
             look = open_ends and now - self._looked >= self.LOOK_EVERY
             if look:
                 self._looked = now
@@ -2898,16 +3021,31 @@ class PullManager:
 
         A model can be deleted after its download, here or in a terminal: not "ready" then. And
         one that Cagentic was closed on may have had every byte, so that Ollama installed it.
+        And one that was cancelled here comes to an end elsewhere, which its row went on denying.
         """
+        with self._lock:
+            left = [key for key, run in self._runs.items() if run.left_to]
+        # Before the list is asked for: the other one can be through with it in between.
+        given_up = {key for key in left if not self._records.elsewhere(key)}
         asked = time.time()
         try:
             here = {pull_key(str(m["name"])) for m in self._client_factory().list_models_detailed()}
         except Exception:
             return  # nobody to ask, so nothing is known
-        came = []
+        came, left_to = [], False
         with self._lock:
             for key, entry in list(self._pulls.items()):
                 if entry["finished"] >= asked:
+                    continue
+                run = self._runs[key]
+                if run.left_to and (key in here or key in given_up):
+                    run.left_to = False
+                    if key in here:
+                        left_to = True
+                        said = "Ready to use. Another Cagentic went on downloading it."
+                        entry.update(state="done", status=said, can_retry=False)
+                    else:
+                        entry.update(status="Cancelled")
                     continue
                 if entry["state"] == "done" and key not in here:
                     self._drop(key)
@@ -2922,6 +3060,8 @@ class PullManager:
                     )
         for key in came:
             self._records.end(key)
+        if left_to:
+            self._changed()
 
     def _row(self, key: str) -> dict:
         """The row as it is now: how fast, how long still, and what it is waiting for.
@@ -3257,10 +3397,13 @@ class PullManager:
                 error = f"{error} What had arrived was removed{again}."
             self._say(run, error=error)
         elif run.had is False and self._was_installed(run.client, run.model):
-            # The last byte and the Cancel crossed, and Ollama went on to install it.
+            # The last byte and the Cancel crossed, and Ollama went on to install it. Unless too
+            # much was missing for that: then `ollama pull` in a terminal fetched the rest, and
+            # the model that it had just called a "success" was deleted here.
             self._take_back(run)
         elif self._records.elsewhere(run.key):
             other = "Another Cagentic, such as one in a terminal, is still downloading it."
+            run.left_to = True
             self._say(run, f"Cancelled here. {other}")
         elif run.here and getattr(tracked, "out_of_reach", False):
             self._say(run, OUT_OF_REACH)
@@ -3285,11 +3428,14 @@ class PullManager:
             with self._files:  # held, so that a new download of it waits and starts clean
                 if not self._owns(run):
                     return  # wanted again
-                if run.had is not False or run.shared or self._records.elsewhere(run.key):
+                shared = run.shared or run.far_off or self._records.elsewhere(run.key)
+                if run.had is not False or shared:
                     # An update of a model that was here before: that one isn't half of anything.
-                    # And one that another Cagentic was asked for as well isn't ours to delete.
+                    # And one that somebody else was asked for as well isn't ours to delete.
                     self._forget(run)
                     said = "Ready to use. It had already finished when you cancelled."
+                    if run.had is False and run.far_off:
+                        said = "Ready to use. Another program went on downloading it."
                     self._say(run, said, state="done", can_retry=False)
                     break
                 try:
@@ -3950,7 +4096,7 @@ def pull_problem(message: str, model: str = "") -> PullProblem:
         )
     if _has(m, "not a valid quantization", "invalid quantization", "quantization scheme"):
         return said(
-            "That quantization isn't in this repository. Pick another size from the list.",
+            "That size isn't in this repository. Pick another one from the list.",
             can_retry=False,
         )
     if _has(m, "not gguf", "compatible with llama.cpp", "no gguf"):

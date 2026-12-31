@@ -36,7 +36,6 @@ import os
 import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 from typing import Callable
 
@@ -69,7 +68,8 @@ def grant_command(path: Path, sid: str) -> list[str]:
     (OI)(CI) makes the ACE inheritable, and Windows applies it to what is
     already there, so a workspace is granted once, not file by file.
     """
-    return ["icacls", str(path), "/grant", f"*{sid}:(OI)(CI)M", "/Q"]
+    icacls = processes.program("icacls") or "icacls"
+    return [icacls, str(path), "/grant", f"*{sid}:(OI)(CI)M", "/Q"]
 
 
 def child_environment(base: dict[str, str], scratch: Path) -> dict[str, str]:
@@ -392,10 +392,10 @@ if sys.platform == "win32":  # pragma: no cover - exercised on Windows CI
         for t in readers:
             t.start()
         try:
-            deadline = time.monotonic() + max(0.0, timeout)
+            patience = processes.Patience(max(0.0, timeout))
             while _kernel32.WaitForSingleObject(pi.hProcess, 100) == _WAIT_TIMEOUT:
                 stopped = stop is not None and stop()
-                if not stopped and time.monotonic() < deadline:
+                if not stopped and patience.left() > 0:
                     continue
                 _kernel32.TerminateJobObject(job, 1)
                 for t in readers:
@@ -465,6 +465,7 @@ def run(
     timeout: float,
     network: bool,
     stop: "Callable[[], bool] | None" = None,
+    base_env: "dict[str, str] | None" = None,
 ) -> subprocess.CompletedProcess:
     """processes.Command(argv).wait() inside the container.
 
@@ -476,5 +477,5 @@ def run(
     scratch = scratch_dir()
     grant(Path(cwd))
     grant(scratch)
-    env = child_environment(processes.child_environment(), scratch)
+    env = child_environment(base_env or processes.child_environment(), scratch)
     return _run_windows(argv, str(cwd), timeout, network, env, stop)

@@ -45,7 +45,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-from . import hang_up, storage
+from . import config, hang_up, storage
 from .reasoning import answer_of
 from .services.compact import is_turn_start, text_tokens
 
@@ -126,6 +126,17 @@ def enabled(config: dict | None) -> bool:
             return value.strip().lower() not in {"0", "false", "no", "off"}
         return bool(value)
     return True
+
+
+def _still_wanted() -> bool:
+    """What the settings say now. A pass comes long after the last message, and an open terminal
+    learned from a chat although it, or the whole memory, had been switched off in the app since."""
+    from .tools import active_groups
+
+    now = config.load()
+    groups = now.get("tool_groups")
+    named = [g for g in groups if isinstance(g, str)] if isinstance(groups, list) else None
+    return enabled(now) and "memory" in active_groups(named)
 
 
 _CODE_RX = re.compile(r"```.*?(?:```|\Z)", re.S)
@@ -357,10 +368,12 @@ def learn(
     window: int = 0,
     said_at: float = 0.0,
     keep: Callable[[Callable[[], dict]], dict] = lambda change: change(),
+    count: Callable[[dict], None] | None = None,
 ) -> dict | None:
     """One learning pass over `messages`, synchronously. Returns what changed, or None when the
     model isn't in memory. `keep` is handed the change to make, in case it is no longer wanted."""
     from .local_models import in_memory
+    from .providers import ask_briefly
 
     said = [text for m in messages if is_turn_start(m) and (text := typed(m))]
     if not said:
@@ -369,12 +382,7 @@ def learn(
         _log.info("learning pass: %s isn't loaded; skipped", model)
         return None
     prompt = build_request(messages, user_name, workspace, window=window, said_at=said_at)
-    if hasattr(client, "short_answer"):
-        reply = client.short_answer(model, prompt, limit=ANSWER_TOKENS)
-    else:
-        ask = [{"role": "user", "content": prompt}]
-        reply = (client.chat(model, ask, options={"temperature": 0.2}) or {}).get("content")
-    parsed = _parse(str(reply or ""))
+    parsed = _parse(ask_briefly(client, model, prompt, limit=ANSWER_TOKENS, count=count))
     if not parsed:
         _log.info("learning pass: no JSON in the reply; nothing learned")
         return {}
@@ -516,7 +524,9 @@ class _Passes:
         because the model is freed right after a reply: that has to wait for it."""
         with self._changed:
             client, model, _ = self._with
-            at_once = self._asked and _patience(client) <= 0
+            # Not while a reply is being written, though. It waits for quiet then, and that reply can
+            # be waiting for this very model to leave the memory: both waited for ever (Dec 2026).
+            at_once = self._asked and not self._replies and _patience(client) <= 0
             return (client, model) if self._call is not None or at_once else None
 
     def drop(self) -> None:
@@ -570,7 +580,7 @@ class _Passes:
     def _learn_next(self, call: hang_up.Call) -> bool:
         """One pass. Returns whether to look for another part of a chat afterwards."""
         engine, (client, model, spec) = self._engine, self._with
-        if not engine.learning_allowed():
+        if not engine.learning_allowed() or not _still_wanted():
             return False
         if self._talked_elsewhere(client):
             return True
@@ -598,6 +608,7 @@ class _Passes:
                     window=engine.context_window(ask=False),
                     said_at=row["at"],
                     keep=keep,
+                    count=lambda usage: engine.count_cost(usage, spec),
                 )
             done = not call.ended
         finally:

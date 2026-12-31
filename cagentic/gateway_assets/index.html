@@ -11,7 +11,7 @@
 <link rel="stylesheet" href="/app.css" />
 </head>
 <body>
-<a class="skip-link" href="#mainContent">Skip to conversation</a>
+<a class="skip-link" href="#log">Skip to conversation</a>
 <!-- Icon sprite. One consistent 24x24 / 1.5px-stroke set replacing the mix of
      HTML entities and emoji (►, ⋮, 🗑, ⚡, ⚙, ☽) that were doing icon duty —
      inconsistent weight and colour is the clearest hobby-project signal, and
@@ -43,7 +43,6 @@
   <symbol id="i-warning" viewBox="0 0 24 24"><path d="M12 4 2.5 20h19zM12 10v4M12 17.5v.01"/></symbol>
   <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19h14"/></symbol>
   <symbol id="i-heart" viewBox="0 0 24 24"><path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z"/></symbol>
-  <symbol id="i-chart" viewBox="0 0 24 24"><path d="M5 20v-8M12 20V4M19 20v-5"/></symbol>
   <symbol id="i-cube" viewBox="0 0 24 24"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9zM12 12l8-4.5M12 12v9M12 12 4 7.5"/></symbol>
   <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5H5V6h5"/></symbol>
   <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></symbol>
@@ -144,7 +143,7 @@
           </div>
           <div class="mm-foot">
             <button type="button" class="mm-link" id="mmBrowse">Get models</button>
-            <button type="button" class="mm-link" id="mmTuning">Model settings</button>
+            <button type="button" class="mm-link" id="mmTuning" title="Context length, thinking, temperature and memory">Tuning</button>
             <button type="button" class="mm-link" id="mmProviders">Use ChatGPT or Claude</button>
           </div>
         </div>
@@ -152,7 +151,7 @@
     </div>
     <div class="conversation-heading">
       <button id="conversationProject" class="hdr-project" type="button" hidden><span></span></button>
-      <h1 id="conversationTitle" title="Rename this chat">New chat</h1>
+      <h1 id="conversationTitle" dir="auto" title="Rename this chat">New chat</h1>
     </div>
     <div class="hdr-right">
       <div class="notice-wrap" id="noticeWrap" hidden>
@@ -186,17 +185,17 @@
   </header>
   <span id="jSession" hidden></span>
 
-  <main class="main-area" id="mainContent" tabindex="-1">
+  <main class="main-area" id="mainContent">
     <div class="chat-stage">
       <div class="center-stack" id="centerStack">
         <div id="findBar" class="find-bar hidden" role="search" aria-label="Find in this chat">
-          <input id="findInput" type="text" placeholder="Find in this chat" aria-label="Find in this chat" autocomplete="off" spellcheck="false">
+          <input id="findInput" dir="auto" type="text" placeholder="Find in this chat" aria-label="Find in this chat" autocomplete="off" spellcheck="false">
           <span id="findCount" class="find-count" role="status"></span>
           <button id="findPrev" class="icon-btn sm" type="button" title="Previous match" data-keys="Shift Enter" aria-label="Previous match" disabled><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-down"/></svg></button>
           <button id="findNext" class="icon-btn sm" type="button" title="Next match" data-keys="Enter" aria-label="Next match" disabled><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-down"/></svg></button>
           <button id="findClose" class="icon-btn sm" type="button" title="Close" data-keys="Esc" aria-label="Close"><svg class="ico sm" aria-hidden="true"><use href="#i-close"/></svg></button>
         </div>
-        <div id="log" class="chat-log" role="region" aria-label="Conversation"></div>
+        <div id="log" class="chat-log" role="region" aria-label="Conversation" tabindex="-1"></div>
         <span id="responseStatus" class="sr-only" role="status" aria-live="polite"></span>
         <button id="jumpBtn" class="jump-btn hidden" type="button" title="Jump to latest" aria-label="Jump to latest message">
           <svg class="ico sm" aria-hidden="true"><use href="#i-arrow-down"/></svg>
@@ -217,15 +216,16 @@
     </div>
     <div id="attachBar" class="attach-bar hidden"></div>
     <p id="attachNote" class="attach-note hidden" role="status"><span></span> <button type="button" class="j-link">Choose one that can</button></p>
+    <p id="cloudNote" class="attach-note hidden" role="status"><span></span> <button type="button" class="j-link"></button></p>
     <div class="cmd-box" id="cmdBox">
       <div id="slashMenu" class="slash-menu hidden" role="listbox" aria-label="Commands"></div>
-      <button id="attachBtn" class="icon-action" type="button" title="Attach files (or drag & drop / paste)" aria-label="Attach files">
+      <button id="attachBtn" class="icon-action" type="button" title="Attach files. You can drop or paste them too." aria-label="Attach files">
         <svg class="ico" aria-hidden="true"><use href="#i-attach"/></svg>
       </button>
       <input id="fileInput" type="file" multiple hidden />
       <label class="sr-only" for="input">Message Cagentic</label>
-      <textarea id="input" rows="1" placeholder="Ask Cagentic&#8230;" aria-controls="slashMenu" aria-autocomplete="list"></textarea>
-      <button id="micBtn" class="icon-action" type="button" title="Voice input" data-keys="Mod M" aria-label="Voice input">
+      <textarea id="input" dir="auto" rows="1" placeholder="Ask Cagentic&#8230;" aria-controls="slashMenu" aria-autocomplete="list"></textarea>
+      <button id="micBtn" class="icon-action" type="button" title="Voice input" data-keys="Ctrl M" aria-label="Voice input">
         <svg class="ico" aria-hidden="true"><use href="#i-mic"/></svg>
       </button>
       <!-- Before Send, which keeps its place when both are there: while you type during a reply. -->
@@ -271,29 +271,6 @@
   </div>
 </div>
 
-<!-- Rich outputs use a stable workspace that keeps the conversation readable.
-     On narrow screens this becomes a focused, keyboard-accessible sheet. -->
-<aside id="workspacePane" class="workspace-pane hidden" role="region" aria-labelledby="workspaceTitle" aria-hidden="true">
-  <div class="workspace-head">
-    <div class="workspace-heading">
-      <span class="workspace-kicker">Workspace</span>
-      <strong id="workspaceTitle">Outputs</strong>
-    </div>
-    <span id="workspaceCount" class="workspace-count" role="status" aria-live="polite"></span>
-    <button id="workspaceCloseBtn" class="icon-btn" type="button" title="Close outputs" aria-label="Close output workspace">
-      <svg class="ico" aria-hidden="true"><use href="#i-close"/></svg>
-    </button>
-  </div>
-  <div id="windowLayer" class="workspace-content"></div>
-</aside>
-
-<div id="restorePill" class="restore-pill" style="display:none">
-  <button id="restorePillBtn" class="restore-pill-trigger" type="button" aria-haspopup="menu" aria-controls="restoreDropdown" aria-expanded="false">
-    <svg class="ico sm restore-pill-icon" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="restore-pill-count">0</span> outputs
-  </button>
-  <div class="restore-dropdown" id="restoreDropdown" role="menu" aria-label="Closed outputs"></div>
-</div>
-
 <div id="backdrop" class="backdrop hidden"></div>
 
 <!-- Settings. Sections on the left, one pane on the right, and no Save button:
@@ -331,7 +308,7 @@
           <div class="st-group">
             <div class="st-row">
               <div class="st-label"><label for="setName">Your name</label><small>How Cagentic greets and addresses you.</small></div>
-              <input id="setName" class="st-input" type="text" placeholder="Your name" autocomplete="off" data-setting="user_name" />
+              <input id="setName" dir="auto" class="st-input" type="text" placeholder="Your name" autocomplete="off" spellcheck="false" data-setting="user_name" />
             </div>
             <div class="st-row">
               <div class="st-label"><span id="lblSendKey">Send messages with</span><small id="stSendHint"></small></div>
@@ -347,7 +324,7 @@
           </div>
           <div class="st-group">
             <div class="st-row">
-              <div class="st-label"><span id="stFolderTitle">Folder</span><small>Where Cagentic reads and changes files.</small><code class="st-path" id="stWorkspace"></code></div>
+              <div class="st-label"><span id="stFolderTitle">Folder</span><small>Where Cagentic reads and changes files.<span id="stFolderElsewhere" hidden> To choose another one, open Settings in the app’s own window.</span></small><code class="st-path" id="stWorkspace"></code></div>
               <span class="st-btns">
                 <button id="stWorkspaceCopy" class="st-btn" type="button" hidden><svg class="ico sm" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy path</span></button>
                 <button id="stWorkspaceOpen" class="st-btn" type="button" aria-describedby="stFolderTitle" hidden>Open</button>
@@ -438,7 +415,7 @@
           <div class="st-block">
             <label class="st-block-label" for="setSysPrompt">Custom instructions</label>
             <p class="st-block-hint">Anything Cagentic should know or do in every chat: what you work on, how you like answers, what to avoid.</p>
-            <textarea id="setSysPrompt" class="st-textarea" rows="4" maxlength="8000" placeholder="For example: I'm a student learning Python. Explain things step by step and show short examples." data-setting="system_prompt"></textarea>
+            <textarea id="setSysPrompt" dir="auto" class="st-textarea" rows="4" maxlength="8000" placeholder="For example: I'm a student learning Python. Explain things step by step and show short examples." data-setting="system_prompt"></textarea>
             <div class="st-block-foot"><span class="st-note">A project can add its own on top of these, from its menu in the sidebar.</span><span id="sysPromptCount" class="st-count"></span></div>
           </div>
 
@@ -449,7 +426,7 @@
               <label class="toggle"><input id="setMemory" type="checkbox" data-setting="memory_enabled" /><span></span></label>
             </div>
             <div class="st-row">
-              <div class="st-label"><label for="setMemoryLearn">Learn from chats</label><small>When you have been away for a while, Cagentic notes useful facts from your chats, and the steps of a job that went well so it can repeat them. Both are listed below.</small></div>
+              <div class="st-label"><label for="setMemoryLearn">Learn from chats</label><small>When you have been away for a while, Cagentic notes useful facts from your chats, and the steps of a job that went well so it can repeat them. Both are listed below. After a chat with a cloud model that is one more request, which costs a little.</small></div>
               <label class="toggle"><input id="setMemoryLearn" type="checkbox" data-setting="memory_learn" /><span></span></label>
             </div>
           </div>
@@ -504,6 +481,7 @@
                   <input id="setOllamaHost" class="st-input mono" type="text" spellcheck="false" autocomplete="off" placeholder="http://localhost:11434" />
                   <button class="st-btn" type="button" data-act="save-host">Save</button>
                 </div>
+                <small class="st-provider-note st-problem" role="status"></small>
                 <div class="st-provider-note hidden" data-ollama-off><button class="st-btn" type="button" data-ollama-start>Start Ollama</button></div>
                 <small class="st-provider-note">Runs local models, including the ones you download from Hugging Face.</small>
               </div>
@@ -527,7 +505,7 @@
                   <input id="setOpenaiBase" class="st-input mono" type="text" spellcheck="false" autocomplete="off" placeholder="https://api.openai.com/v1" />
                   <button class="st-btn" type="button" data-act="save-base">Save</button>
                 </div>
-                <small class="st-provider-note"><a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener noreferrer">Get a key from OpenAI</a>. It is paid by use, apart from a ChatGPT subscription. LM Studio and other programs of your own work here too, by their address alone (<code>http://localhost:1234/v1</code>), and services such as Hugging Face's router (<code>https://router.huggingface.co/v1</code>) with their own key.</small>
+                <small class="st-provider-note"><a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener noreferrer">Get a key from OpenAI</a>. It is paid by use. A ChatGPT subscription doesn’t include it. LM Studio and other programs of your own work here too, by their address alone (<code>http://localhost:1234/v1</code>), and OpenRouter, Groq and Hugging Face by their key alone. Other services need both.</small>
               </div>
             </div>
             <div class="st-provider" data-provider="anthropic">
@@ -544,11 +522,11 @@
                   <button class="st-btn quiet" type="button" data-act="remove-key">Remove</button>
                 </div>
                 <small class="st-provider-note st-problem" role="status"></small>
-                <small class="st-provider-note"><a href="https://platform.claude.com/settings/keys" target="_blank" rel="noopener noreferrer">Get a key from Anthropic</a>. It is paid by use, apart from a Claude subscription.</small>
+                <small class="st-provider-note"><a href="https://platform.claude.com/settings/keys" target="_blank" rel="noopener noreferrer">Get a key from Anthropic</a>. It is paid by use. A Claude subscription doesn’t include it.</small>
               </div>
             </div>
           </div>
-          <p class="st-note">Keys are stored in Cagentic's config file on this computer and are never shown again after saving.</p>
+          <p class="st-note">Keys are kept on this computer and never shown again once they are saved.</p>
         </section>
 
         <section class="st-pane" id="stPane-tuning" role="tabpanel" aria-labelledby="stTab-tuning" data-pane="tuning" hidden>
@@ -563,7 +541,7 @@
               <div class="st-range wide"><input id="tnCtxRange" type="range" min="0" max="12" step="1" aria-label="Context length" /><input id="tn-num_ctx" class="st-input narrow" type="number" inputmode="numeric" min="1024" max="10485760" step="1" autocomplete="off" aria-describedby="tnCtxHint" data-tune="num_ctx" /></div>
             </div>
             <div class="st-row">
-              <div class="st-label"><label for="tn-think">Think before answering</label><small>For models that can reason: they think first, and you can read it above the reply. Off answers sooner.</small></div>
+              <div class="st-label"><label for="tn-think">Thinking</label><small id="tnThinkHint">Some models think before they answer. You can read it above the reply. Off answers sooner.</small></div>
               <label class="toggle"><input id="tn-think" type="checkbox" data-tune="think" /><span></span></label>
             </div>
             <div class="st-row">
@@ -571,20 +549,20 @@
               <div class="st-range"><input id="setTemp" type="range" min="0" max="2" step="0.05" data-setting="temperature" /><output id="tempVal" for="setTemp">0.40</output></div>
             </div>
             <div class="st-row">
-              <div class="st-label"><label for="tn-keep_alive">Keep the model loaded</label><small>A loaded model answers right away but holds on to its memory.</small></div>
+              <div class="st-label"><label for="tn-keep_alive">Keep the model loaded</label><small><span data-runs="ollama">A loaded model answers right away but holds on to its memory.</span><span data-runs="other" hidden>Only for models that run with Ollama.</span></small></div>
               <select id="tn-keep_alive" class="st-select short" data-tune="keep_alive"><option value="0">Unload right away</option><option value="5m">5 minutes</option><option value="30m">30 minutes</option><option value="1h">1 hour</option><option value="4h">4 hours</option><option value="-1">Until Ollama quits</option></select>
             </div>
           </div>
-          <p class="st-note">These apply to every model that runs with Ollama. A new context length loads the model again with your next message, so that reply starts later.</p>
+          <p class="st-note" data-runs="ollama">Thinking and temperature also reach cloud models that take them. The other two are for models that run with Ollama: a new context length loads the model again with your next message, so that reply starts later.</p>
           <!-- What few people need, closed until asked for: 25 rows were too many to find four in. -->
           <details class="st-fold" id="tnMore">
             <summary><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg>Advanced<span class="st-fold-note" id="tnChanged"></span></summary>
             <div class="st-fold-in">
-              <p class="st-note">An empty box is automatic. A change under Memory and speed loads the model again with your next message.</p>
+              <p class="st-note">An empty box is automatic. <span data-runs="ollama">A change under Memory and speed loads the model again with your next message.</span><span data-runs="other" hidden>Memory and speed are only for models that run with Ollama.</span></p>
               <div class="st-section-head"><h4>Long chats</h4></div>
               <div class="st-group">
                 <div class="st-row">
-                  <div class="st-label"><label for="tn-compact_at">Shorten older messages at</label><small>How full the context gets before the model gets a summary of the oldest messages. You still see all of them. Also applies to cloud models.</small></div>
+                  <div class="st-label"><label for="tn-compact_at">Shorten older messages at</label><small>How full the context gets before the model gets a summary of the oldest messages. You still see all of them. Cloud models count as reading 250,000 tokens at most, because each message is paid for by its length.</small></div>
                   <div class="st-range"><input id="tn-compact_at" type="range" min="20" max="95" step="5" data-tune="compact_at" /><output id="tnCompactVal" for="tn-compact_at">60%</output></div>
                 </div>
                 <div class="st-row">
@@ -599,7 +577,7 @@
               <div class="st-section-head"><h4>Replies</h4></div>
               <div class="st-group">
                 <div class="st-row">
-                  <div class="st-label"><label for="tn-num_predict">Longest reply</label><small>In tokens. A reply that reaches the limit is cut off, so leave it empty unless a model rambles.</small></div>
+                  <div class="st-label"><label for="tn-num_predict">Longest reply</label><small>In tokens. A reply that reaches the limit is cut off, so leave it empty unless a model rambles. Empty, a reply can be as long as the context.</small></div>
                   <input id="tn-num_predict" class="st-input narrow" type="number" inputmode="numeric" min="1" max="1048576" step="1" placeholder="Auto" autocomplete="off" data-tune="num_predict" />
                 </div>
                 <div class="st-row">
@@ -698,7 +676,7 @@
               <label class="toggle"><input id="prefVoiceOut" type="checkbox" /><span></span></label>
             </div>
             <div class="st-row">
-              <div class="st-label"><label for="setVoice">Voice</label><small>Voices come from this device.</small></div>
+              <div class="st-label"><label for="setVoice">Voice</label><small>Auto uses a voice of this computer that speaks the language of the reply. <span id="stVoiceOnline" hidden>An online voice sends what it reads to the company that makes it.</span></small></div>
               <select id="setVoice" class="st-select"></select>
             </div>
             <div class="st-row">
@@ -714,7 +692,7 @@
               <button id="stVoiceTest" class="st-btn" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-volume"/></svg>Play sample</button>
             </div>
           </div>
-          <p class="st-note">Voice input uses the microphone button in the message box. What you say is always shown for review before it is sent.</p>
+          <p class="st-note">Voice input uses the microphone button in the message box. What you say is always shown for review before it is sent. Turning it into text is done by the browser or the system, which may use the internet for it.</p>
         </section>
 
         <section class="st-pane" id="stPane-notifications" role="tabpanel" aria-labelledby="stTab-notifications" data-pane="notifications" hidden>
@@ -724,7 +702,7 @@
               <label class="toggle"><input id="setProactive" type="checkbox" data-setting="proactive_enabled" /><span></span></label>
             </div>
             <div class="st-row">
-              <div class="st-label"><label for="setDesktopNotifications">Desktop notifications</label><small>Show them on the desktop while you are in another window, also when Cagentic’s window is closed. With this off, you only see them at the bell in this window.</small></div>
+              <div class="st-label"><label for="setDesktopNotifications">Desktop notifications</label><small>Show reminders on the desktop, and long replies that are done or need you, while you are in another window or this one is closed. With this off, you only see them in this window.</small></div>
               <label class="toggle"><input id="setDesktopNotifications" type="checkbox" data-setting="desktop_notifications" /><span></span></label>
             </div>
           </div>
@@ -788,7 +766,7 @@
               <button id="stExport" class="st-btn" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-download"/></svg>Export</button>
             </div>
             <div class="st-row">
-              <div class="st-label"><span>Export everything</span><small>Chats, memories, notes, goals, calendar, inbox and tasks in one JSON file, without passwords and keys. Cagentic can’t read it back in.</small></div>
+              <div class="st-label"><span>Export everything</span><small>Chats, projects, memories, skills, notes, calendar and all the rest in one JSON file, without passwords and keys. Cagentic can’t read it back in.</small></div>
               <button id="stExportAll" class="st-btn" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-download"/></svg>Export</button>
             </div>
             <div class="st-row desktop-only">
@@ -810,7 +788,7 @@
               <button id="stEraseAll" class="st-btn danger" type="button">Erase all</button>
             </div>
           </div>
-          <p class="st-note">Everything stays on this computer. A message leaves it only when you use a cloud model, and a search or a page Cagentic opens goes to that site.</p>
+          <p class="st-note">Everything is kept on this computer. What leaves it is what you send to a cloud model, the searches and pages Cagentic opens for you, and what it asks a service you connected.</p>
         </section>
 
         <section class="st-pane" id="stPane-about" role="tabpanel" aria-labelledby="stTab-about" data-pane="about" hidden>
@@ -886,7 +864,7 @@
     <div class="pal-search">
       <svg class="ico" aria-hidden="true"><use href="#i-search"/></svg>
       <label class="sr-only" for="paletteInput">Search chats, projects and settings</label>
-      <input id="paletteInput" type="text" role="combobox" aria-expanded="true" aria-controls="paletteList" aria-autocomplete="list" placeholder="Search chats, projects and settings" autocomplete="off" spellcheck="false" />
+      <input id="paletteInput" dir="auto" type="text" role="combobox" aria-expanded="true" aria-controls="paletteList" aria-autocomplete="list" placeholder="Search chats, projects and settings" autocomplete="off" spellcheck="false" />
       <kbd>Esc</kbd>
     </div>
     <div id="paletteList" class="pal-list" role="listbox" aria-label="Results"></div>
@@ -926,7 +904,7 @@
     </div>
     <div class="modal-body">
       <label class="sr-only" for="newProjectInput">Project name</label>
-      <input id="newProjectInput" type="text" placeholder="Project name" class="modal-input" autocomplete="off" aria-describedby="newProjectWhat newProjectWrong" />
+      <input id="newProjectInput" dir="auto" type="text" placeholder="Project name" class="modal-input" autocomplete="off" spellcheck="false" aria-describedby="newProjectWhat newProjectWrong" />
       <p id="newProjectWhat" class="field-hint">Keeps chats on one subject together. In its settings you can give all of them the same instructions and background.</p>
       <p id="newProjectWrong" class="field-hint bad" role="alert" hidden></p>
     </div>
@@ -957,7 +935,7 @@
 <div id="projConfigModal" class="modal hidden" role="dialog" aria-modal="true" aria-label="Project settings">
   <div class="modal-card lg">
     <div class="modal-head">
-      <input id="projConfigName" class="pc-name" type="text" maxlength="120" aria-label="Name of the project" title="Rename the project" autocomplete="off" spellcheck="false" />
+      <input id="projConfigName" dir="auto" class="pc-name" type="text" maxlength="120" aria-label="Name of the project" title="Rename the project" autocomplete="off" spellcheck="false" />
       <span id="projConfigStatus" class="settings-status" role="status" aria-live="polite"></span>
       <button id="projConfigClose" class="icon-btn" type="button" aria-label="Close project settings"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
     </div>
@@ -965,11 +943,11 @@
       <p class="field-hint">Every chat in this project gets these, on top of your own custom instructions.</p>
       <div class="field">
         <label class="field-label" for="projConfigPrompt">Instructions</label>
-        <textarea id="projConfigPrompt" rows="6" class="modal-textarea" placeholder="How Cagentic should work here. For example: Answer in German, and keep every plan under one page."></textarea>
+        <textarea id="projConfigPrompt" dir="auto" rows="6" class="modal-textarea" placeholder="How Cagentic should work here. For example: Answer in German, and keep every plan under one page."></textarea>
       </div>
       <div class="field">
         <label class="field-label" for="projConfigContext">Background</label>
-        <textarea id="projConfigContext" rows="6" class="modal-textarea" placeholder="What it should always know: who is involved, dates, links, how things are done."></textarea>
+        <textarea id="projConfigContext" dir="auto" rows="6" class="modal-textarea" placeholder="What it should always know: who is involved, dates, links, how things are done."></textarea>
       </div>
     </div>
   </div>

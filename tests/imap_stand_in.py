@@ -35,6 +35,7 @@ class MailServer(socketserver.ThreadingTCPServer):
         self.tls = tls
         self.starttls: ssl.SSLContext | None = None
         self.greeting = "* OK [CAPABILITY {can}] ready"
+        self.late = 0.0  # seconds before that
         self.people = {"me@example.test": "app-password"}
         self.refusal = "NO [AUTHENTICATIONFAILED] Invalid credentials (Failure)"
         self.folders: dict[str, list[Mail]] = {"INBOX": []}
@@ -93,6 +94,7 @@ class _Talk(socketserver.StreamRequestHandler):
     def _handle(self) -> None:
         server = self.server
         can = "IMAP4rev1 AUTH=PLAIN" + (" STARTTLS LOGINDISABLED" if server.starttls else "")
+        time.sleep(server.late)
         self.say(server.greeting.format(can=can))
         box: list[Mail] = []
         while (words := self._command()) is not None:

@@ -27,6 +27,14 @@ _EDITORS_OWN = re.compile(r"\$\{(?:(?:input|command|config):[^}]*|workspace(?:Fo
 
 URL_KEYS = ("url", "serverUrl", "httpUrl")
 
+# What starts a server without installing it first.
+_RUNNERS = {"npx", "bunx", "pnpx", "uvx", "uv", "pipx", "node", "bun", "deno", "python", "python3"}
+_RUNNERS |= {"docker", "podman"}
+_NOTHING = (
+    'There is no server in this. Its page shows a block that has a "command" or a "url" in it, '
+    'and often begins with "mcpServers".'
+)
+
 
 class Unusable(ValueError):
     """Why an entry can't be started, in words for the person who wrote it."""
@@ -87,11 +95,16 @@ def read(entry: Any) -> dict[str, Any]:
 
 def pasted(text: str) -> dict[str, dict]:
     """The servers in a block that somebody copied from a server's page. Raises `Unusable`."""
-    if address := re.fullmatch(r"\s*(https?://([^/\s:]+)\S*)\s*", text):
-        # All that the page of a hosted one shows. "mcp.notion.com" is called notion.
-        said = [one for one in address[2].split(".")[:-1] if one not in ("mcp", "www", "api")]
-        name = said[-1] if said and not said[-1].isdigit() else address[2]
-        return {name: {"url": address[1]}}
+    if address := re.fullmatch(r"\s*(https?://\S+)\s*", text):
+        return {
+            _called([address[1]]): {"url": address[1]}
+        }  # all that the page of a hosted one shows
+    if typed := _typed(text):
+        for entry in typed.values():
+            read(entry)
+        return typed
+    if text.strip() and not re.search(r'[{\[":]', text):
+        raise Unusable(_NOTHING)  # "copy all of it, from the first {", it said about a sentence
     block = _object(text)
     if isinstance(block.get("servers"), dict):  # the file that VS Code has only for servers
         block = {"mcpServers": block["servers"]}
@@ -100,10 +113,7 @@ def pasted(text: str) -> dict[str, dict]:
     named = {k: v for k, v in block.items() if isinstance(v, dict) and _starts_something(v)}
     found = servers_in(block) or named
     if not found:
-        raise Unusable(
-            'There is no server in this. Its page shows a block that has a "command" or a '
-            '"url" in it, and often begins with "mcpServers".'
-        )
+        raise Unusable(_NOTHING)
     for name, entry in found.items():
         try:
             read(entry)
@@ -112,14 +122,84 @@ def pasted(text: str) -> dict[str, dict]:
     return found
 
 
+def _typed(text: str) -> dict[str, dict] | None:
+    """The server in a line for a terminal, which is what many pages show first: "claude mcp add
+    notion …", or the command that starts it. None when *text* is something else."""
+    line = re.sub(r"[\\^`]\s*\n\s*", " ", text.strip()).removeprefix("$").strip()
+    if whole := re.fullmatch(r"\w+ mcp add-json\s+(?:-\S+\s+\w+\s+)*(\S+)\s+'?({.+})'?", line):
+        return {whole[1]: _object(whole[2])}
+    if "\n" in line or line[:1] in ("{", "[", '"', ""):
+        return None
+    words, env, headers, kind = split_command(line), {}, {}, ""
+    adds = words[1:3] == ["mcp", "add"]
+    found: list[str] = []
+    rest = iter(words[3:] if adds else words)
+    for word in rest:
+        option, _, value = word.partition("=")
+        if word == "--" or found and (not adds or found[1:] and "://" not in found[1]):
+            found += [
+                *([] if word == "--" else [word]),
+                *rest,
+            ]  # from here on it is the command's own
+        elif not found and re.match(r"[A-Z][A-Z0-9_]*=", word):
+            env[option] = value
+        elif option in ("-e", "--env"):
+            option, _, value = (value or next(rest, "")).partition("=")
+            env[option] = value
+        elif option in ("-H", "--header"):
+            option, _, value = (value or next(rest, "")).partition(":")
+            headers[option.strip()] = value.strip()
+        elif option in ("-t", "--transport", "-s", "--scope", "--url"):
+            value = value or next(rest, "")
+            kind = value if option in ("-t", "--transport") else kind
+            found += [value] if option == "--url" else []
+        elif word.startswith("-"):
+            return None
+        else:
+            found.append(word)
+    program = re.split(r"[\\/]", found[0])[-1].lower() if found else ""
+    if len(found) < 2 or not adds and re.sub(r"\.\w+$", "", program) not in _RUNNERS:
+        return None
+    name, start = (found[0], found[1:]) if adds else (_called(found[1:]), found)
+    if "://" in start[0]:
+        address = {"url": start[0], "type": kind or "http"}
+        return {name: address | ({"headers": headers} if headers else {})}
+    # No shell is there to know the ~ of a path.
+    start = [os.path.expanduser(word) if word.startswith("~") else word for word in start]
+    return {name: {"command": start[0], "args": start[1:]} | ({"env": env} if env else {})}
+
+
+def _called(words: list[str]) -> str:
+    """What to call a server that a page shows without a name: "https://mcp.notion.com/mcp" is
+    notion, "@modelcontextprotocol/server-github@latest" is github."""
+    if address := next((re.match(r"https?://([^/:]+)", w) for w in words if "://" in w), None):
+        said = [one for one in address[1].split(".")[:-1] if one not in ("mcp", "www", "api")]
+        return said[-1] if said and not said[-1].isdigit() else address[1]
+    plain = [word for word in words if not word.startswith("-")] or ["server"]
+    package = next((word for word in plain if re.search("mcp|server", word, re.I)), plain[0])
+    for part in reversed(re.split(r"[\\/]", package)):
+        name = re.sub(r"(?<=.)[@:].*$|\.(?:[cm]?js|ts|py)$", "", part).strip("@")
+        name = re.sub(r"^(?:mcp-)?server-|^mcp-|-server$", "", name)
+        if name := re.sub(r"[-_]?mcp$", "", name):
+            return name
+    return "server"
+
+
 def _object(text: str) -> dict:
     """The block as it was meant. Pages leave out the braces around it, or put comments into it, and
     copying takes along the marks of a code block."""
     text = re.sub(r"^\s*```\w*|```\s*$", "", text.strip().lstrip("\ufeff")).strip()
     if not text:
         raise Unusable("Paste the block from the server's page first.")
+    # A path on Windows as it is, where JSON wants every \\ twice: "C:\\new" had a line break in it.
+    text = re.sub(
+        r'"([A-Za-z]:\\(?!\\)[^"\n]*)"', lambda m: json.dumps(m[1], ensure_ascii=False), text
+    )
     plain = text.translate({0x201C: '"', 0x201D: '"', 0xA0: " "})
-    plain = re.sub(r"(?m)^\s*//.*$", "", plain)
+    # Comments, but not the // of an address, which stands between quotation marks.
+    plain = re.sub(
+        r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*.*?\*/', lambda m: m[1] or "", plain, flags=re.DOTALL
+    )
     plain = re.sub(r",(\s*[}\]])", r"\1", plain)
     for one in (text, plain, "{" + plain.strip().rstrip(",") + "}"):
         try:

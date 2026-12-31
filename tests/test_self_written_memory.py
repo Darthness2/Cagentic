@@ -147,6 +147,21 @@ def test_a_secret_is_recognised_however_it_is_said() -> None:
     assert kept == []
 
 
+def test_nothing_is_not_a_memory(tmp_path) -> None:
+    """Llama 3.2 answered "hi" by saving "Nothing yet": the words that stood in its instructions
+    where the memories will be."""
+    prompt = fetch_system_prompt_parts(_state(tmp_path, user_name="Mete"))
+    assert "You have no memories of Mete so far." in prompt and "Nothing yet" not in prompt
+    for text in ("Nothing yet", "None.", "N/A", "No new facts known so far"):
+        with pytest.raises(memory.MemoryRefused, match="nothing to remember"):
+            memory.remember(text)
+        said = dispatch("memory", {"op": "remember", "text": text}, _ctx(_state(tmp_path)))
+        assert "nothing was saved" in said and not said.startswith("ERROR")
+    for text in ("Vegetarian", "Has no pets", "Knows no Rust", "\u5bff\u53f8\u304c\u597d\u304d"):
+        memory.remember(text)
+    assert len(memory.list_memories()) == 4
+
+
 def test_an_ordinary_fact_is_not_taken_for_a_secret() -> None:
     """ "Never saved to memory" was the answer to a long project name and a phone number."""
     fine = """
@@ -641,6 +656,9 @@ def _talk(engine: QueryEngine, *said: str) -> dict:
 
 def _wait_until_quiet(engine: QueryEngine) -> None:
     """Nobody asks anything for a few minutes."""
+    # Before the wait is taken away: a thread that was only starting then went ahead with the chat
+    # and the model it had been started for, now and then on a busy computer.
+    engine.maybe_learn()
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(learn, "QUIET_SECONDS", 0.0)
         engine.maybe_learn()
@@ -1012,6 +1030,26 @@ def test_no_learning_when_turned_off_for_subagents_or_in_dry_run(tmp_path, passe
         assert passes.thread is None and client.asked == []
         # Nor later, when it is on again.
         assert storage.list_values(learn.NAMESPACE) == []
+
+
+@pytest.mark.parametrize("off", [("memory.learn", False), ("tool_groups", ["files"])])
+def test_learning_switched_off_in_another_window_counts_for_what_waits(
+    tmp_path, passes, off
+) -> None:
+    """A pass comes long after the last message, and an open terminal hears of the settings only
+    with the next one."""
+    from cagentic import config
+
+    client = _Client([json.dumps({"memories": [_fact("I study physics", "Mete studies physics")]})])
+    engine = QueryEngine(client, _state(tmp_path, tools_enabled=False), "m", stream=False)
+    _talk(engine, "hi", "I study physics")
+    app = config.load()
+    config.set_value(app, *off)
+    config.save(app)
+
+    _wait_until_quiet(engine)
+
+    assert client.asked == [] and memory.list_memories() == []
 
 
 @pytest.mark.parametrize("cloud", ["openai:gpt-4o", "gpt-oss:120b-cloud"])

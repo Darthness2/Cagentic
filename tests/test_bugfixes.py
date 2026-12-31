@@ -523,7 +523,7 @@ class TestWindowsShellSelection(unittest.TestCase):
             mock.patch.object(tools, "_git_bash_roots", lambda: []),
         ):
             tools.windows_posix_shell.cache_clear()
-            run_cmd, use_shell = tools._shell_run_invocation("echo hi")
+            run_cmd, use_shell, _ = tools._shell_run_invocation("echo hi")
             self.assertTrue(run_cmd.endswith('& cmd /d /s /c ^"echo hi^""'), run_cmd)
             self.assertFalse(use_shell)
 
@@ -534,7 +534,7 @@ class TestWindowsShellSelection(unittest.TestCase):
 
         from cagentic.tools import _shell_run_invocation
 
-        run_cmd, use_shell = _shell_run_invocation("echo alpha | tr 'a-z' 'A-Z'")
+        run_cmd, use_shell, variables = _shell_run_invocation("echo alpha | tr 'a-z' 'A-Z'")
         if not use_shell:
             self.assertNotIn("windowsapps", run_cmd[0].lower())
             self.assertNotIn("system32", run_cmd[0].lower())
@@ -547,6 +547,7 @@ class TestWindowsShellSelection(unittest.TestCase):
             text=True,
             errors="replace",
             timeout=60,
+            env={**os.environ, **variables},
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("ALPHA", proc.stdout)
@@ -561,6 +562,7 @@ class TestTagCoercion(unittest.TestCase):
 
     def test_list_tags(self) -> None:
         self.assertEqual(_as_tag_list(["work", " home "]), ["work", "home"])
+        self.assertEqual(_as_tag_list(["work, home"]), ["work", "home"])
 
     def test_empty(self) -> None:
         self.assertEqual(_as_tag_list(None), [])

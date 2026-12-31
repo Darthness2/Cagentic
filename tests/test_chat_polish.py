@@ -7,7 +7,11 @@ Markdown asterisks in sidebar titles.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+
+import pytest
+from test_using_a_model import needs_node, page
 
 from cagentic.agent import Agent
 from cagentic.gateway import GATEWAY_COMMANDS, Gateway, _as_title
@@ -30,8 +34,8 @@ def test_the_sidebar_groups_chats_by_when_they_were_used() -> None:
 
 def test_the_palette_opens_on_ctrl_k_and_new_chat_keeps_a_shortcut() -> None:
     assert 'id="paletteModal"' in _HTML and 'role="combobox"' in _HTML
-    assert "e.key.toLowerCase()==='k'){ e.preventDefault(); openPalette();" in _JS
-    assert "e.shiftKey&&e.key.toLowerCase()==='o'){ e.preventDefault(); newChat();" in _JS
+    assert "if(mod&&key==='k'){ e.preventDefault(); openPalette();" in _JS
+    assert "if(mod&&e.shiftKey&&key==='o'){ e.preventDefault(); newChat();" in _JS
     # Escape has to close it like every other dialog.
     assert "closePalette();" in _JS[_JS.index("if(e.key==='Escape'){") :]
 
@@ -56,7 +60,12 @@ def test_slash_commands_come_from_the_gateways_own_catalogue(tmp_path, monkeypat
 
     commands = gw.bootstrap()["commands"]
 
-    assert [c["name"] for c in commands] == [name for name, _args, _hint in GATEWAY_COMMANDS]
+    catalog = [name for name, _args, _hint in GATEWAY_COMMANDS]
+    gw.lan = True
+    assert [c["name"] for c in gw.list_commands()] == catalog
+    gw.lan = False  # pairing a phone is paused, so the menu doesn't offer it
+    catalog.remove("token")
+    assert [c["name"] for c in commands] == catalog
     assert all(set(c) == {"name", "args", "hint"} for c in commands)
     assert "state.commands=b.commands||[]" in _JS
 
@@ -90,6 +99,66 @@ def test_titles_lose_their_markdown() -> None:
     assert "function plainTitle(t)" in _JS
     assert _as_title('"**Binary search**"') == "Binary search"
     assert _as_title("\n# Trip to Rome.\nwhy I chose it") == "Trip to Rome"
+    assert _as_title('**"Best" laptop** under 500') == '"Best" laptop under 500'
+    assert _as_title("_Trip to Rome_") == "Trip to Rome"
+    assert _as_title("**C# vs. Java**") == "C# vs. Java"
+    # A name isn't markup because it has one of the signs in it.
+    for name in (
+        "C# basics",
+        "Fix parse_args in cli.py",
+        "What __init__ does",
+        "5 * 3 * 2 by hand",
+    ):
+        assert _as_title(name) == name
+    assert _as_title("`parse_args` explained") == "parse_args explained"
+
+
+# What is called what. "fix my_file_name.py" stood in the sidebar as "fix myfilename.py".
+_NAMES = {
+    "fix my_file_name.py": "fix my_file_name.py",
+    "`total()` in __init__.py": "total() in __init__.py",
+    "what does **kwargs do": "what does **kwargs do",
+    "2*3*4 or 5 * 3, C# or F#": "2*3*4 or 5 * 3, C# or F#",
+    "all *.txt and src/**/*.py": "all *.txt and src/**/*.py",
+    "**Plan:** the _whole_ *week*": "Plan: the whole week",
+    "## Trip to Rome": "Trip to Rome",
+    "ünlü_dosya.txt, **Şehir** planı": "ünlü_dosya.txt, Şehir planı",
+}
+
+
+def test_a_title_keeps_what_only_looks_like_markdown() -> None:
+    assert {text: _as_title(text) for text in _NAMES} == _NAMES
+
+
+@needs_node
+def test_the_page_keeps_it_too() -> None:
+    shown = page(f"{json.dumps(list(_NAMES))}.map(plainTitle)", "plainTitle")
+    assert shown == list(_NAMES.values())
+    # A piece out of a message, where the search has found something.
+    assert page("plainTitle('the answer**: it is')", "plainTitle") == "the answer: it is"
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        "Title: Binary search",
+        "**Title:** Binary search",
+        "**Title: Binary search**",
+        "# Title: Binary search",
+        'Title: "Binary search"',
+        "Title:\n\nBinary search",
+        "Here's a short title for this conversation: Binary search.",
+        "Titel: Binary search",
+    ],
+)
+def test_a_chat_is_not_called_title(said) -> None:
+    # Qwen3 0.6B: "Title: A Lighthouse of Time and Light", in the sidebar and above the chat.
+    assert _as_title(said) == "Binary search"
+
+
+@pytest.mark.parametrize("name", ["Title search in SQL", "Choosing a title: some tips"])
+def test_a_chat_about_titles_keeps_its_name(name) -> None:
+    assert _as_title(name) == name
 
 
 def test_a_model_thinking_out_loud_is_not_a_chat_title() -> None:

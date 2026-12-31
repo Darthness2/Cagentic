@@ -89,8 +89,8 @@ _TROUBLE = (
     ),
     (
         "not_installed",
-        "model_not_found",
-        '"{model}" isn\'t installed. Download it under Models, or pick another one.',
+        "model_not_found model_not_installed",
+        "{model} isn't installed. Download it under Models, or pick another one.",
     ),
     (
         "cant_run",
@@ -99,7 +99,7 @@ _TROUBLE = (
     ),
     (
         "cant_run",
-        "unsupported_model invalid_model_configuration",
+        "unsupported_model invalid_model_configuration model_context_too_small",
         "Magnitude can't run this kind of model yet. Pick another model.",
     ),
     (
@@ -114,7 +114,7 @@ _TROUBLE = (
     ),
     (
         "other",
-        "worker_spawn_failed model_load_failed",
+        "worker_spawn_failed model_load_failed model_transition_failed",
         "Magnitude couldn't load this model. Try again, or pick another model.",
     ),
     (
@@ -145,7 +145,8 @@ def explain(error: Any, model: str = "") -> tuple[str, str]:
             room = error.get("shortage") if isinstance(error.get("shortage"), dict) else {}
             need, free = (int(room.get(k) or 0) for k in ("requiredBytes", "availableBytes"))
             short = f": it needs {fmt_bytes(need)} and {fmt_bytes(free)} is free" if need else ""
-            return words.format(short=short, model=PREFIX + model if model else "This model"), code
+            named = f'"{PREFIX}{model}"' if model else "This model"
+            return words.format(short=short, model=named), code
     return "", "other"
 
 
@@ -341,6 +342,12 @@ class MagnitudeClient(OpenAIClient):
         return body
 
     def _post(self, body: dict, *, stream: bool) -> requests.Response:
+        from . import magnitude
+
+        with magnitude.engine.at_work():  # it may have to load the model first
+            return self._send(body, stream=stream)
+
+    def _send(self, body: dict, *, stream: bool) -> requests.Response:
         url = f"{self.base_url}/chat/completions"
         for attempt in (1, 2):
             if self._prepare is not None:
@@ -353,7 +360,8 @@ class MagnitudeClient(OpenAIClient):
                     continue
                 raise OllamaUnreachableError(_why_not()) from exc
             except requests.RequestException as exc:
-                raise OpenAIError(f"Magnitude didn't answer: {exc}") from exc
+                _log.warning("Magnitude didn't answer", exc_info=True)
+                raise OpenAIError("Magnitude didn't answer. Try again.") from exc
             if r.ok:
                 self._learn()  # each time, as its window can be another one than a message ago
                 return r
@@ -432,6 +440,19 @@ class MagnitudeClient(OpenAIClient):
             },
         }
 
+    def read_ahead(
+        self, model: str, messages: list[dict], tools: list[dict] | None, options: dict | None
+    ) -> None:
+        """As `OllamaClient`'s, for a model that is in memory. Nothing begins with this: not
+        Magnitude, if it was closed a moment ago, and no other load for a limit to the context."""
+        body = self._body(model, messages, tools, {**(options or {}), "num_predict": 1})
+        url = f"{self.base_url}/chat/completions"
+        with self._session.post(
+            url, json={**body, "stream": True}, stream=True, timeout=self._timeouts
+        ) as r:
+            for _ in r.iter_lines():
+                pass
+
     def chat_stream_assembled(
         self,
         model: str,
@@ -481,7 +502,9 @@ class MagnitudeClient(OpenAIClient):
                         acc["id"] = tc.get("id") or acc["id"]
                         fn = tc.get("function") or {}
                         acc["function"]["name"] += fn.get("name") or ""
-                        acc["function"]["arguments"] += fn.get("arguments") or ""
+                        part = fn.get("arguments") or ""
+                        acc["function"]["arguments"] += part
+                        yield ("call", (tc.get("index", 0), acc["function"]["name"], part))
                     finished = finished or bool(choice.get("finish_reason"))
             except requests.RequestException as exc:
                 raise _lost("Magnitude stopped in the middle of the reply. Try again.") from exc

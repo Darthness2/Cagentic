@@ -13,12 +13,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
-from . import ui
+from . import cards, ui
 from .engine import STOPPED, Message, QueryEngine
 from .ollama_client import OllamaClient
 from .state import AppState
-from .steps import HELPER_DID
-from .tools import ToolContext, ask_at_the_terminal, last_truncated, was_cut
+from .steps import HELPER_DID, RAISED, in_a_persons_words, reported
+from .tools import (
+    ToolContext,
+    ask_at_the_terminal,
+    canonical_name,
+    last_truncated,
+    was_cut,
+    widget_call,
+)
 
 
 class Agent:
@@ -27,6 +34,8 @@ class Agent:
     # at each step, when every tool call has its result.
     on_step: Optional[Callable[["Agent"], None]] = None
     answering = False  # until the turn is over and stored
+    # Told True when the model is asked for the next piece of a reply, and False when that begins.
+    on_request: Optional[Callable[[bool], None]] = None
     prompt_follows = True  # where Ctrl-O shows the rest of a result; not after `cagentic -p`
 
     def __init__(
@@ -67,6 +76,9 @@ class Agent:
             compact_schemas=compact_schemas,
         )
         self.engine.executor.ask_user = ask_at_the_terminal
+        self.engine.executor.widget_action = self._draws
+        # --allowed-tools and --disallowed-tools: rules that are never saved.
+        self.rules_for_this_run: dict[str, list[str]] = {}
         self.client = client
         self.on_turn_complete = on_turn_complete
         self.on_tools_disabled = on_tools_disabled
@@ -136,8 +148,8 @@ class Agent:
 
     _refresh_system_prompt = refresh_system_prompt
 
-    def turn(self, user_input: str, typeahead=None) -> str:
-        """Run one turn. Returns the final text.
+    def turn(self, user_input: str, typeahead=None, *, piped: str = "") -> str:
+        """Run one turn. Returns the final text. `piped` is what came through a pipe with it.
 
         `typeahead` (optional) lets the user compose while the model streams:
         plain Enter queues a message for the next turn, Ctrl-C interrupts this
@@ -163,7 +175,7 @@ class Agent:
         if active_ta:
             active_ta.start_after_bar(bar)
         rs = _RenderState(answer_apart=self.answer_apart, prompt_follows=self.prompt_follows)
-        gen = self.engine.submit_message(user_input)
+        gen = self.engine.submit_message(user_input, piped=piped)
         interrupt_check = active_ta.make_interrupt_check() if active_ta else None
         # Asked between events below, and by the engine while the model is silent: Ctrl-C did
         # nothing until the first word, minutes away for a large model that is still loading.
@@ -171,6 +183,8 @@ class Agent:
         self.answering = True
         try:
             for msg in gen:
+                if self.on_request:
+                    self.on_request(msg.kind == "context")
                 if msg.kind == "delta" or msg.data.get("delta"):
                     bar.on_delta(msg.data.get("text", ""))
                 elif msg.kind in ("context", "done"):
@@ -203,6 +217,8 @@ class Agent:
             _say_stopped(rs)
         finally:
             self.engine.stop_asked = None
+            if self.on_request:
+                self.on_request(False)
             if active_ta:
                 active_ta.stop()
                 # Whatever is left is a half-typed line: no Enter, no Ctrl-C,
@@ -228,6 +244,11 @@ class Agent:
                     pass
             self.answering = False
         return rs.final_text
+
+    def _draws(self, kind: str, title: str, data: object) -> str | None:
+        """Whether the person sees this card: with its step, see `_render_result`. In an answer that
+        goes into a file they don't, and the model is told to put the figures in there."""
+        return "emitted" if not self.answer_apart and cards.as_markdown(kind, title, data) else None
 
     def _say_unconfined(self, tool: str, rs: _RenderState) -> None:
         """Before the first command of a session, say so if nothing confines it to the folder."""
@@ -377,6 +398,7 @@ def _outcome(result: str) -> str:
     first = re.sub(
         r"^(?:ERROR:(?: the helper ended without an answer:)?|OK:)\s*", "", first
     ).strip()
+    first = RAISED.sub("", first) if failed else first
     if size := re.fullmatch(r"(?:.+ {2})?\(([^()]+)\)(?: {2}(.+))?", first):
         return ui.single_line(size[1] + (f", {size[2]}" if size[2] else ""))
     if change := re.match(r"\S+ .* (\+\d+) (-\d+)(?: |$)", first):
@@ -457,7 +479,18 @@ def _render_result(call: dict, result: str, first_line: str, ok: bool, rs: _Rend
         return
 
     heading = _tool_heading(name, labels, 1)
+    if ok and canonical_name(name) == "show_widget" and not rs.answer_apart:
+        kind, title, data = widget_call(call.get("args") or {})
+        if card := cards.as_markdown(kind, title, data):
+            _print_tool_line("✓", heading, "", "", ui.OK)
+            ui.card(card)
+            return
+    in_short = str(call.get("outcome") or "")
     whole = _whole(result)
+    if (
+        ok and in_a_persons_words(canonical_name(name)) and not was_cut(result)
+    ):  # not "created t9f3e2c1  Buy milk"
+        whole = str((call.get("body") or {}).get("text") or in_short)
     printed = _printed(whole)
     asked = str((call.get("args") or {}).get("command") or about)
     step_results.append(
@@ -476,7 +509,8 @@ def _render_result(call: dict, result: str, first_line: str, ok: bool, rs: _Rend
         _show_printed(printed, rs.prompt_follows)
         return
     if not ok:
-        _print_tool_line("×", heading, about, _outcome(result), ui.ERR)
+        why = in_short if call.get("apart") else _outcome(result)
+        _print_tool_line("×", heading, about, why, ui.ERR)
         return
 
     if run is not None and run.name == name and about and ui.supports_cursor_control():
@@ -492,14 +526,31 @@ def _render_result(call: dict, result: str, first_line: str, ok: bool, rs: _Rend
         _print_tool_line("✓", many, ", ".join(named), "", ui.OK)
         return
     rs.run = _ToolRun(name, [about])
-    # What starts something in the background answers the model alone, with a number to ask by.
-    beside = name.endswith("_async")
-    outcome = str(call.get("outcome") or "") if beside else _outcome(result)
-    if name in ("agent_call", "helper_report") and call.get("outcome"):  # "1 step not done"
-        outcome = f"{call['outcome']} · {outcome}"
+    # What starts something in the background answers the model alone, with a number to ask by. And
+    # what stands apart follows as a whole.
+    told = name.endswith("_async") or call.get("apart") or in_a_persons_words(canonical_name(name))
+    outcome = in_short if told else _outcome(result)
+    if name in ("agent_call", "helper_report") and in_short != outcome:  # "1 step not done"
+        outcome = " · ".join(filter(None, (in_short, outcome)))
     if was_cut(result) and rs.prompt_follows:
         outcome = "Ctrl-O shows all of it" + (f" · {outcome}" if outcome else "")
     _print_tool_line("✓", heading, about, outcome, ui.OK)
+
+
+def show_ended(message: dict, rs: _RenderState | None = None) -> None:
+    """How a job in the background has ended, as its chat has it (`background.message`). Where no
+    reply passes on what a helper has found, all of that follows, or all of why it didn't finish."""
+    rs, step = rs or _RenderState(), reported(message)
+    found = str((step["body"] or {}).get("text") or "") if step["name"] == "helper_report" else ""
+    if not message["_job"].get("apart"):
+        found = ""
+    if found and not step["ok"]:
+        step["outcome"] = ""  # the beginning of what follows
+    for kind in ("tool_call", "tool_result"):
+        render_event(Message(kind, {**step, "apart": bool(found)}), rs)
+    if found:
+        rs.run = None
+        (ui.assistant if step["ok"] else ui.warn)(found)
 
 
 def _say_stopped(rs: _RenderState) -> None:
@@ -527,7 +578,7 @@ def render_event(event: Message, rs: _RenderState) -> None:
 
     # Any event that prints something else closes the in-place tool run —
     # the next same-name tool can no longer reach the line above with \r↑.
-    if k not in ("tool_call", "tool_result", "user", "context"):  # these print nothing
+    if k not in ("writing", "tool_call", "tool_result", "user", "context"):  # these print nothing
         rs.run = None
 
     if streams:
@@ -560,6 +611,8 @@ def render_event(event: Message, rs: _RenderState) -> None:
             rs.streamed_visible = False
             if d["text"].strip():
                 ui.assistant(d["text"])
+    elif k == "writing":
+        pass  # the engine's own line says it, for as long as it takes
     elif k == "tool_call":
         # Nothing is printed yet: how it went decides what the line looks like.
         rs.pending_tool_calls[d.get("id", "")] = d

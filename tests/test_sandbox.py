@@ -18,7 +18,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from cagentic import sandbox
+import pytest
+
+from cagentic import sandbox, tools
 from cagentic.tools import ToolContext, shell_sandbox_settings, t_run_bash
 
 
@@ -118,6 +120,64 @@ class TestSettings(unittest.TestCase):
         enabled, network = shell_sandbox_settings(self._ctx({"shell": "nonsense"}), {})
         self.assertTrue(enabled)
         self.assertFalse(network)
+
+
+@pytest.mark.parametrize(
+    ("platform", "confined", "network", "printed", "says", "not_said"),
+    [
+        # A folder outside the workspace was "the shell sandbox denies network access" on a Mac.
+        (
+            "darwin",
+            True,
+            False,
+            "mkdir: /Users/a/b: Operation not permitted",
+            "change files",
+            "NET",
+        ),
+        (
+            "darwin",
+            True,
+            False,
+            "ls: Documents: Operation not permitted",
+            "Files and Folders",
+            "NET",
+        ),
+        (
+            "darwin",
+            True,
+            True,
+            "rm: x: Operation not permitted",
+            "inside the workspace.",
+            "network",
+        ),
+        ("darwin", False, True, "rm: x: Operation not permitted", "Files and Folders", "workspace"),
+        ("linux", True, False, "touch: /x: Read-only file system", "change files", "macOS"),
+        ("linux", False, True, "chown: /x: Operation not permitted", "", "NOTE"),
+        (
+            "linux",
+            True,
+            False,
+            "curl: (6) Could not resolve host: a.org",
+            "denies network",
+            "macOS",
+        ),
+    ],
+)
+def test_a_command_that_was_refused_hears_why(
+    monkeypatch, platform, confined, network, printed, says, not_said
+) -> None:
+    monkeypatch.setattr(sys, "platform", platform)
+    said = tools.command_result(1, [("stderr", printed)], network=network, confined=confined)
+    assert says in said and not_said not in said.replace("denies network access", "NET"), said
+
+
+@pytest.mark.parametrize("session", [True, False])
+def test_no_sandbox_is_not_blamed_for_a_server_that_is_not_up_yet(tmp_path, monkeypatch, session):
+    """On Windows, where nothing confines a command, the model was told to ask for the network."""
+    monkeypatch.setattr(sandbox, "backend", lambda config=None: "none")
+    ctx = ToolContext(root=tmp_path, engine=_Engine({}))
+    said = t_run_bash({"command": "echo Connection refused && exit 7", "session": session}, ctx)
+    assert said.startswith("FAIL (exit code 7)") and "network" not in said.lower(), said
 
 
 class TestDenialHeuristic(unittest.TestCase):
@@ -359,7 +419,7 @@ class TestAppContainerHelpers(unittest.TestCase):
         from cagentic import appcontainer
 
         cmd = appcontainer.grant_command(Path("C:/work"), "S-1-15-2-1")
-        self.assertEqual(cmd[0], "icacls")
+        self.assertEqual(Path(cmd[0]).stem.lower(), "icacls")
         self.assertIn("*S-1-15-2-1:(OI)(CI)M", cmd)
 
     def test_temp_points_somewhere_the_container_may_write(self) -> None:

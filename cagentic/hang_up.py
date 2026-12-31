@@ -23,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import socket
 import ssl
+import sys
 import threading
 import time
 import weakref
@@ -35,6 +36,8 @@ from requests.adapters import HTTPAdapter
 from urllib3.connection import HTTPConnection, HTTPSConnection
 from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 from urllib3.util.ssl_ import create_urllib3_context
+
+from . import loopback
 
 
 class Call:
@@ -178,6 +181,13 @@ def post(url: str, **kwargs: Any) -> requests.Response:
     return requests.post(url, **kwargs) if call is None else call.post(url, **kwargs)
 
 
+def get(url: str, **kwargs: Any) -> requests.Response:
+    """`requests.get` for an address on the internet, whose certificate is checked: `trusted()`."""
+    with requests.Session() as session:
+        listen(session)
+        return session.get(url, **kwargs)
+
+
 def stopped() -> bool:
     """Whether a request failed here because somebody hung up, not because something broke."""
     call = current()
@@ -194,6 +204,30 @@ def listen(session: requests.Session) -> None:
 
 # The longest a hang-up goes unnoticed where shutting the socket down doesn't end the read.
 _GLANCE = 0.1
+# Between two of those glances it takes this long only when the computer has been asleep.
+SLEPT = 30.0
+
+
+class _Patience:
+    """How long to wait for the next piece of an answer: *limit* seconds without a word.
+
+    On Windows the clock goes on while the computer sleeps. A reply that was being written when the
+    lid was closed ended as soon as it was opened, because the model had said nothing for hours. A
+    model on this computer slept as well, and goes on. A server elsewhere has given up long ago.
+    """
+
+    def __init__(self, limit: float, sock: socket.socket) -> None:
+        self._left, self._looked = limit, time.monotonic()
+        try:
+            self._slept_too = loopback.is_this_computer(str(sock.getpeername()[0]))
+        except (OSError, IndexError):
+            self._slept_too = False
+
+    def left(self) -> float:
+        since, self._looked = self._looked, time.monotonic()
+        if self._looked - since < SLEPT or not self._slept_too:
+            self._left -= self._looked - since
+        return self._left
 
 
 def _watched(kind: type, call: Call) -> type:
@@ -206,15 +240,15 @@ def _watched(kind: type, call: Call) -> type:
             limit = self.gettimeout()
             if limit == 0:
                 return super().recv_into(*args, **kwargs)
-            until = None if limit is None else time.monotonic() + limit
+            patience = None if limit is None else _Patience(limit, self)
             try:
                 while call.holds(self):
-                    left = _GLANCE if until is None else until - time.monotonic()
+                    left = _GLANCE if patience is None else patience.left()
                     self.settimeout(min(_GLANCE, max(left, 0.001)))
                     try:
                         return super().recv_into(*args, **kwargs)
                     except TimeoutError:
-                        if until is not None and time.monotonic() >= until:
+                        if patience is not None and patience.left() <= 0:
                             raise
                 raise ConnectionAbortedError("hung up")
             finally:
@@ -259,12 +293,34 @@ def trusted() -> Any:
     return context
 
 
+# Have the system say something on a connection that has been quiet for this many seconds. A router
+# forgets one after a few minutes, a model can think for longer, and nobody would notice: the reply
+# never came. (macOS has another name for the first.)
+_QUIET = 45
+_KEEP_ALIVE = [
+    *HTTPConnection.default_socket_options,
+    (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
+    *(
+        (socket.IPPROTO_TCP, getattr(socket, name), _QUIET)
+        for name in (
+            "TCP_KEEPALIVE" if sys.platform == "darwin" else "TCP_KEEPIDLE",
+            "TCP_KEEPINTVL",
+        )
+        if hasattr(socket, name)
+    ),
+]
+
+
 class _Trusts(HTTPAdapter):
+    """For the services on the internet."""
+
     def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:
-        super().init_poolmanager(*args, ssl_context=trusted(), **kwargs)
+        kwargs |= {"ssl_context": trusted(), "socket_options": _KEEP_ALIVE}
+        super().init_poolmanager(*args, **kwargs)
 
     def proxy_manager_for(self, proxy: str, **kwargs: Any) -> Any:
-        return super().proxy_manager_for(proxy, ssl_context=trusted(), **kwargs)
+        kwargs |= {"ssl_context": trusted(), "socket_options": _KEEP_ALIVE}
+        return super().proxy_manager_for(proxy, **kwargs)
 
 
 class Trusting(_Trusts, _Adapter):

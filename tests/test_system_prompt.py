@@ -14,11 +14,15 @@ for a tool whose main job is editing files.
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
+import sys
 from pathlib import Path
 
 import pytest
 
+from cagentic import inbox, integrations
 from cagentic.engine import QueryEngine, fetch_system_prompt_parts
 from cagentic.project_scope import instruction_files
 from cagentic.state import AppState
@@ -142,6 +146,11 @@ def test_the_model_knows_the_date_and_not_the_time(tmp_path, monkeypatch):
     now[0] += 86400
     list(engine.submit_message("and now?"))
     assert "- Today is Saturday, December 26, 2026 (2026-12-26)." in engine.messages[0]["content"]
+    assert "What time it is, the tool clock says." in first
+    assert (
+        "the tool clock"
+        not in engine_for(tmp_path, monkeypatch, groups={"files"}).messages[0]["content"]
+    )
 
 
 def _gmtime(stamp):
@@ -173,9 +182,30 @@ def test_what_is_switched_off_is_said_instead_of_promised():
     assert "Settings > Tools" in text and "Never say you did it" in text
     without = prompt_for(set(DEFAULT_GROUPS) - {"reminders"})
     assert "Switched off right now: keeping notes, setting reminders" in without
-    everything = prompt_for(set(DEFAULT_GROUPS) | set(ASSISTANT_GROUPS))
+    # "What are my open pull requests?" with GitHub off, as it is at first, got made up ones.
+    without = prompt_for(set(DEFAULT_GROUPS) | set(ASSISTANT_GROUPS))
+    assert "Switched off right now: reading and opening issues" in without
+    everything = prompt_for(set(DEFAULT_GROUPS) | set(ASSISTANT_GROUPS) | {"github"})
     assert "Switched off right now" not in everything
     assert "setting reminders" in everything
+
+
+def test_a_calendar_that_is_connected_is_not_asked_for_again(tmp_path, monkeypatch):
+    """A small model said "connect your calendar first" to somebody who had: it was only told
+    where that is done."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    text = prompt_for({"life"})
+    assert "connects their own calendar or mailbox in the app" in text
+    assert "is connected:" not in text
+    integrations.create_connection("Home", "ical", "https://calendar.example/private-1.ics")
+    text = prompt_for({"life"})
+    assert "Their calendar is connected: calendar_event_list has its events." in text
+    assert "mailbox is connected" not in text and "private-1" not in text
+    inbox.create_email_connection("Mail", "imap.example.com", "ada@example.com", "pass word")
+    text = prompt_for({"life"})
+    assert "Their mailbox is connected: inbox_list has the unread mail." in text
+    assert "connects others in the app" in text and "instead of asking" in text
+    assert "ada@example.com" not in text
 
 
 # -- a model that reads little at once ---------------------------------------
@@ -183,11 +213,43 @@ def test_what_is_switched_off_is_said_instead_of_promised():
 
 @pytest.mark.parametrize("limits", [0, 131072])
 def test_a_roomy_window_gets_every_chosen_tool(tmp_path, monkeypatch, limits):
+    (tmp_path / ".git").mkdir()
     engine = engine_for(tmp_path, monkeypatch, num_ctx=16384, limits=limits)
     list(engine.submit_message("hello"))
     names = {t["function"]["name"] for t in engine.client.request["tools"]}
     assert {"git_status", "run_bash", "task_create"} <= names
     assert not engine.context_usage()["fewer_tools"]
+
+
+def test_a_model_is_not_told_of_tools_with_nothing_to_work_on(tmp_path, monkeypatch):
+    """Git outside a repository, MCP without a server, PowerShell where there is none: 13 of 59
+    tools in every new chat, which a model on a slow computer read before its first word."""
+    monkeypatch.setattr(shutil, "which", lambda *_a, **_k: None)
+    engine = engine_for(tmp_path, monkeypatch, num_ctx=32768)
+
+    def told(text: str) -> tuple[set[str], str]:
+        list(engine.submit_message(text))
+        request = engine.client.request
+        return {t["function"]["name"] for t in request["tools"]}, request["messages"][0]["content"]
+
+    names, prompt = told("hello")
+    assert "run_bash" in names
+    assert not [n for n in names if n.startswith(("git_", "mcp_"))]
+    assert "**Git**" not in prompt and "working with Git" not in prompt
+    if sys.platform != "win32":  # every Windows has a PowerShell
+        assert "powershell" not in names and "**Shell** (run_bash):" in prompt
+    # What to say to "connect my Notion" is still in there.
+    assert "None is set up" in prompt and "Settings >\n  Tools > MCP servers" in prompt
+    assert not engine.context_usage()["fewer_tools"]  # that is said of a window that is too small
+
+    # Each is back as soon as there is something for it, also in a chat that is open.
+    (tmp_path / ".git").mkdir()
+    engine.config["mcpServers"] = {"tickets": {"command": "x"}}
+    monkeypatch.setattr(shutil, "which", lambda name, *_a, **_k: f"/usr/bin/{name}")
+    names, prompt = told("and now?")
+    assert {"git_status", "mcp_call", "powershell"} <= names
+    assert "**Git**" in prompt and "working with Git" in prompt
+    assert "Set up: tickets." in prompt and "(run_bash, powershell)" in prompt
 
 
 def test_an_8k_model_keeps_the_main_tools_and_half_of_its_window(tmp_path, monkeypatch):
@@ -214,7 +276,7 @@ def test_a_4k_model_can_still_hold_a_conversation(tmp_path, monkeypatch):
     list(engine.submit_message("hello"))
     assert engine.client.request["tools"] == []
     prompt = engine.client.request["messages"][0]["content"]
-    assert "Tools you have:" not in prompt and "TEXT TOOL PROTOCOL" not in prompt
+    assert "Tools you have:" not in prompt and "HOW YOU USE A TOOL" not in prompt
     usage = engine.context_usage()
     assert usage["used"] < 4096 * 0.4
     for i in range(12):
@@ -316,7 +378,7 @@ def test_a_helper_without_tool_calls_hears_what_its_tools_take(helped):
     assert asked["tools"] == []
     system = asked["messages"][0]["content"]
     assert "- read_file(path, start_line?, end_line?): Read a file" in system
-    assert '<tool>{"name":"TOOL_NAME","arguments":{...}}</tool>' in system
+    assert '<tool>{"name": "read_file", "arguments": {"path": "notes.txt"}}</tool>' in system
 
 
 def test_a_helper_that_is_lost_comes_to_an_end_with_what_it_has(helped, monkeypatch):
@@ -386,7 +448,8 @@ def test_no_tool_is_described_with_half_a_sentence():
         assert said and whole[name].startswith(said), name
         rest = whole[name][len(said) :]
         assert not rest or (said[-1] in ".!?)" and rest[0] == " "), f"{name}: {said[-40:]}"
-    assert "network=true" in short["run_bash"] and "network=true" in short["bash_async"]
+    for name in ("run_bash", "bash_async"):  # on Windows a command always has the network
+        assert ("network=true" in short[name]) == (os.name != "nt" or "network=" in whole[name])
     for kind in _WIDGET_TYPES:
         assert kind in short["show_widget"], kind
     # An abbreviation is not the end of a sentence, and one long sentence stays whole.
@@ -401,7 +464,33 @@ def test_what_an_argument_means_is_said_when_it_is_short():
 
     spec = {s["function"]["name"]: s["function"]["parameters"] for s in all_tool_schemas()}
     assert "part" in spec["web_fetch"]["properties"]["part"]["description"]
-    assert "description" not in spec["run_bash"]["properties"]["session"], "long ones cost too much"
+    assert "clean shell" in spec["run_bash"]["properties"]["session"]["description"]
+    assert "description" not in spec["run_bash"]["properties"]["network"], "long ones cost too much"
+
+
+@pytest.mark.parametrize("windows", [True, False])
+def test_the_shell_tools_say_what_a_command_can_do_on_this_computer(tmp_path, monkeypatch, windows):
+    """On Windows the prompt said that commands aren't confined, and run_bash that it "writes only
+    inside the workspace". Asked for a folder on the desktop, a small model said it can't."""
+    from cagentic import sandbox, shell_session
+
+    monkeypatch.setattr(sandbox, "unconfined", lambda _cfg=None: "Not confined." * windows)
+    monkeypatch.setattr(shell_session.POOL, "supported", lambda: not windows)
+    engine = QueryEngine(
+        client=object(),
+        state=AppState(workspace=tmp_path, home=tmp_path),
+        model="m",
+        temperature=0,
+        config={},
+    )
+    said = {s["function"]["name"]: s["function"] for s in engine._tool_schemas()}
+    assert ("not sandboxed" in fetch_system_prompt_parts(engine.state, {})) == windows
+    for name in ("run_bash", "bash_async"):
+        assert ("network" in said[name]["parameters"]["properties"]) != windows
+        assert ("network" in said[name]["description"]) != windows
+    assert ("inside the workspace" in said["run_bash"]["description"]) != windows
+    assert ("session" in said["run_bash"]["parameters"]["properties"]) != windows
+    assert "approves each call" in said["run_bash"]["description"]
 
 
 def test_the_instructions_of_a_project_are_found_wherever_it_keeps_them(tmp_path):

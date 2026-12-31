@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -83,11 +84,8 @@ def test_every_section_has_a_tab_and_a_pane() -> None:
 
 def test_settings_apply_as_they_change_with_no_save_button() -> None:
     assert 'id="saveSettings"' not in _HTML
-    assert "async function saveSetting(patch)" in _JS
     # A failed save puts the control back to what the gateway last confirmed.
-    failure = _JS[
-        _JS.index("async function saveSetting(patch)") : _JS.index("function stAfterSave")
-    ]
+    failure = _JS[_JS.index("async function saveSetting(") : _JS.index("function stAfterSave")]
     assert "Couldn’t save your settings" in failure
     assert "stFill()" in failure
 
@@ -129,6 +127,38 @@ def test_one_field_can_change_without_touching_the_others(gw) -> None:
     assert after["user_name"] == "Mete"
     for key in ("model", "temperature", "stream", "yolo", "panels", "effort", "response_style"):
         assert after[key] == before[key]
+
+
+def test_what_a_terminal_sets_counts_in_the_app_too(gw) -> None:
+    # The app reads the file when it starts, and it stays in the tray for weeks. "Learning from
+    # chats is off", said a terminal, and the app went on learning.
+    gw.config = _config.load()
+    assert gw.get_settings()["memory_learn"]
+    terminal = _config.load()
+    _config.set_value(terminal, "user_name", "Nora")
+    _config.set_value(terminal, "tool_groups", ["files", "web"])
+    _config.set_value(terminal, "memory.learn", False)
+    _config.set_value(terminal, "mcpServers", {"notes": {"command": "notes"}})
+    _config.set_value(terminal, "permissions.deny", ["run_bash(git push *)"])
+    _config.set_value(terminal, "github.token", "ghp_from_the_terminal")
+    _config.save(terminal)
+
+    seen = gw.get_settings()
+
+    assert seen["user_name"] == "Nora" and not seen["memory_learn"]
+    assert [e["key"] for e in seen["approvals"]] == ["run_bash(git push *)"]
+    assert gw.engine.state.permission_rules["deny"] == ["run_bash(git push *)"]
+    assert gw.engine.state.github_token == "ghp_from_the_terminal"
+    assert {g["name"] for g in seen["tool_groups"] if g["enabled"]} == {"files", "web"}
+    assert gw.agent.state.user_name == "Nora"
+    # Whoever looks at the servers in the file next must not find it "looked at already".
+    _config.reread(gw.config, "mcp", "mcpServers")
+    assert "notes" in gw.config["mcpServers"]
+    # What is changed here goes on top, and takes nothing back.
+    gw.update_settings({"user_name": "Mia"})
+    saved = _config.load()
+    assert saved["user_name"] == "Mia" and saved["tool_groups"] == ["files", "web"]
+    assert saved["memory"]["learn"] is False
 
 
 def test_the_model_in_the_settings_is_switched_like_in_the_menu(gw, monkeypatch) -> None:
@@ -350,7 +380,6 @@ def cloud(monkeypatch):
     monkeypatch.setattr(
         requests.Session, "get", lambda session, url, **_kw: service.get(url, session.headers)
     )
-    monkeypatch.setattr(requests, "get", lambda url, **_kw: service.get(url, {}))
     return service
 
 
@@ -376,7 +405,10 @@ def test_a_provider_says_only_what_is_known_about_its_key(gw, cloud, provider, u
 
     assert saved("no-internet") == ("unreachable", "", 0)
     cloud[url] = {
-        key + "good": _list("next-big-one", "text-embedding-3-small", "whisper-1", "gpt-9-pro"),
+        key + "good": _list(
+            *("next-big-one", "text-embedding-3-small", "whisper-1", "gpt-9-pro", "gpt-live-1.2"),
+            *("gpt-realtime-2.1", "gpt-image-2", "gpt-audio-1.5", "gpt-live-transcribe"),
+        ),
         key + "may-not-look": _Answer(403, "Missing scopes: api.model.read"),
         key + "elsewhere": _Answer(403, "Country, region, or territory not supported"),
         key + "unpaid": _Answer(429, "You exceeded your current quota, check your billing details"),
@@ -398,6 +430,26 @@ def test_a_provider_says_only_what_is_known_about_its_key(gw, cloud, provider, u
     assert name in gw.get_settings()["providers"][provider]["problem"]
 
 
+def test_how_much_a_model_reads_is_what_its_service_says(gw, cloud) -> None:
+    # A model that Cagentic doesn't know by heart counted as 128,000 tokens: OpenRouter's with a
+    # million had long documents cut, and a vLLM with 32,000 refused what was sent.
+    def reads(address: str, **said: object) -> int:
+        cloud[f"{address}/models"] = {"": _Answer(200, {"data": [{"id": "maker/new", **said}]})}
+        gw.update_settings({"openai_base_url": address, "openai_api_key": "key"})
+        return providers.context_window_for("openai:maker/new", gw.config)
+
+    assert reads("https://openrouter.ai/api/v1", context_length=1_000_000) == 1_000_000
+    assert reads("https://api.groq.com/openai/v1", context_window=262_144) == 262_144
+    assert reads("https://api.mistral.ai/v1", max_context_length=256_000) == 256_000
+    assert reads("http://localhost:8000/v1", max_model_len=32_768) == 32_768
+    assert reads("https://says.nothing/v1", context_length=None) == 128_000
+    # Without an answer, what it said last still counts.
+    assert reads("https://openrouter.ai/api/v1", context_length=1_000_000) == 1_000_000
+    del cloud["https://openrouter.ai/api/v1/models"]
+    gw.check_provider("openai")
+    assert providers.context_window_for("openai:maker/new", gw.config) == 1_000_000
+
+
 def test_a_key_is_checked_again_and_keeps_its_models_meanwhile(gw, cloud) -> None:
     gw.update_settings({"openai_api_key": "sk-good"})  # at a start without a network
     assert gw.get_settings()["providers"]["openai"]["status"] == "unreachable"
@@ -411,6 +463,29 @@ def test_a_key_is_checked_again_and_keeps_its_models_meanwhile(gw, cloud) -> Non
     assert "error" in gw.check_provider("magnitude")
     # Another key is another matter.
     assert gw.update_settings({"openai_api_key": "sk-other"})["providers"]["openai"]["models"] == 0
+
+
+def test_a_key_saved_while_the_old_one_is_asked_has_its_models_in_the_menu(
+    gw, cloud, monkeypatch
+) -> None:
+    # The look at start was still asking with the old key, and what came of it replaced the new
+    # one's models: "Connected, 2 models" in Settings, and none of them in the menu until a restart.
+    monkeypatch.setattr(providers, "_MODEL_CACHE", {})
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: [])
+    cloud[OPENAI] = {"sk-good": _list("gpt-5.6", "gpt-5.6-mini")}
+    gw.update_settings({"openai_api_key": "sk-old"})
+    check = providers.check_cloud
+
+    def meanwhile(cfg, provider):
+        found = check(cfg, provider)
+        gw.update_settings({"openai_api_key": "sk-good"})
+        return found
+
+    monkeypatch.setattr(providers, "check_cloud", meanwhile)
+    providers.list_all_models(gw.config, max_age=0)
+    offered = providers.list_all_models(gw.config, cached_only=True)
+    assert gw.get_settings()["providers"]["openai"]["models"] == 2
+    assert offered["openai"] == ["openai:gpt-5.6", "openai:gpt-5.6-mini"]
 
 
 def test_a_key_that_was_just_checked_is_not_asked_about_again(gw, monkeypatch) -> None:
@@ -478,6 +553,41 @@ def test_a_service_of_its_own_gets_its_own_key_and_no_other(gw, cloud) -> None:
     assert row["providers"]["openai"]["base_url"] == router
     assert "sk-ant-" in gw.update_settings({"anthropic_api_key": "sk-0123456789"})["error"]
     assert cloud.asked == []
+
+
+def test_a_key_brings_the_address_of_its_service_along(gw, cloud) -> None:
+    # There is one box for it, under OpenAI. OpenRouter's key went to OpenAI, which refused it,
+    # and the page said to copy it again.
+    router = "https://openrouter.ai/api/v1"
+    cloud[f"{router}/models"] = {"sk-or-v1-abc": _list("anthropic/claude-opus-5-6")}
+    cloud[OPENAI] = {"sk-proj-abc": _list("gpt-6.2-sol")}
+
+    row = gw.update_settings({"openai_api_key": "sk-or-v1-abc"})["providers"]["openai"]
+    assert (row["status"], row["name"], row["base_url"]) == ("works", "openrouter.ai", router)
+    assert {url for url, _ in cloud.asked} == {f"{router}/models"}
+    # And back.
+    cloud.asked.clear()
+    row = gw.update_settings({"openai_api_key": "sk-proj-abc"})["providers"]["openai"]
+    assert (row["status"], row["name"]) == ("works", "OpenAI")
+    assert cloud.asked == [(OPENAI, "sk-proj-abc")]
+    # Under Anthropic it is told whose it is, and nobody gets to see it.
+    cloud.asked.clear()
+    said = gw.update_settings({"anthropic_api_key": "gsk_abc"})["error"]
+    assert said == "This is a key from Groq. Paste it under OpenAI, above." and cloud.asked == []
+    # What can't be told by its key: OpenAI refuses it, and that is not where it ends.
+    row = gw.update_settings({"openai_api_key": "xai-abc"})["providers"]["openai"]
+    assert "from another service" in row["problem"]
+
+
+def test_a_command_in_the_chat_sets_a_key_and_an_address_as_the_page_does(gw, cloud) -> None:
+    cloud["http://localhost:1234/v1/models"] = {"": _list("qwen/qwen3-8b")}
+    said = gw._handle_cmd("set", "providers.openai.base_url", "localhost:1234/v1")
+    assert said == {"ok": True, "text": "localhost:1234: saved"}
+    assert gw.get_settings()["providers"]["openai"]["models"] == 1
+    said = gw._handle_cmd("set", "providers.openai.base_url", "ftp://nowhere")
+    assert said["ok"] is False and "address can't be used" in said["text"]
+    said = gw._handle_cmd("set", "providers.anthropic.api_key", "sk-or-v1-abc")
+    assert said["ok"] is False and "from OpenRouter" in said["text"]
 
 
 def test_a_key_goes_to_nobody_but_the_service_it_was_given_for(gw, cloud, monkeypatch) -> None:
@@ -592,6 +702,45 @@ def test_the_address_of_a_service_is_found_from_what_was_typed(gw, cloud, typed,
     else:
         assert (row["status"], row["models"], row["problem"]) == ("works", 1, "")
         assert build_client(gw.config, "openai").base_url == kept
+
+
+def test_a_program_without_a_model_is_not_at_a_wrong_address(gw, cloud, monkeypatch) -> None:
+    # LM Studio before its first model: "Wrong address", in red around the right one.
+    there = "http://localhost:1234/v1"
+    cloud["http://localhost:1234/models"] = {"": _Answer(200, {"error": "Unexpected endpoint"})}
+    cloud[f"{there}/models"] = {"": _list()}
+    row = gw.update_settings({"openai_base_url": "localhost:1234"})["providers"]["openai"]
+    assert (row["status"], row["problem_field"], row["base_url"]) == ("empty", "", there)
+    assert row["problem"].endswith("Load or download one there, then check again.")
+    # Once it has one, the menu finds it by itself.
+    cloud[f"{there}/models"] = {"": _list("qwen/qwen3-8b")}
+    monkeypatch.setattr(providers, "_LOOKED_AT", {})
+    providers.look_again(gw.config)
+    for _ in range(100):
+        if providers.cloud_status(gw.config, "openai").status == "works":
+            break
+        time.sleep(0.02)
+    assert providers.cloud_status(gw.config, "openai").models == ("openai:qwen/qwen3-8b",)
+
+
+def test_an_address_corrected_while_it_was_asked_stays_corrected(gw, cloud, monkeypatch) -> None:
+    # The finding that the first one has to end in /v1 was saved over the second one.
+    cloud["http://localhost:1234/models"] = {"": _Answer(404, "404 page not found")}
+    cloud["http://localhost:1234/v1/models"] = {"": _list("old")}
+    cloud["http://localhost:8000/v1/models"] = {"": _list("new")}
+    check, corrected = gateway_module.check_cloud, []
+
+    def take_a_while(cfg, provider):
+        found = check(cfg, provider)
+        if not corrected:
+            corrected.append(True)
+            gw.update_settings({"openai_base_url": "localhost:8000/v1"})
+        return found
+
+    monkeypatch.setattr(gateway_module, "check_cloud", take_a_while)
+    row = gw.update_settings({"openai_base_url": "localhost:1234"})["providers"]["openai"]
+    assert row["base_url"] == "http://localhost:8000/v1"
+    assert _config.load()["providers"]["openai"]["base_url"] == "http://localhost:8000/v1"
 
 
 def test_an_address_that_gives_the_key_away_says_so(gw, cloud) -> None:
@@ -729,7 +878,7 @@ def test_charts_have_one_switch_and_it_does_both_halves(gw, monkeypatch) -> None
     def drawing() -> tuple[bool, bool, bool]:
         row = next(g for g in gw.get_settings()["tool_groups"] if g["name"] == "widgets")
         offered = {s["function"]["name"] for s in gw.engine._tool_schemas()}
-        told = "Visual workspace" in gw.engine.messages[0]["content"]
+        told = "Cards in your reply" in gw.engine.messages[0]["content"]
         return row["enabled"], "show_widget" in offered, told
 
     assert drawing() == (True, True, True)

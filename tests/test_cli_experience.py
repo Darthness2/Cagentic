@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import click
 import pytest
 
-from cagentic import cli, command_utils, github, notes
+from cagentic import cli, command_utils, config, github, notes, providers
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.browser import BrowserBridge
@@ -164,7 +164,7 @@ def test_terminal_model_command_resolves_short_words(tmp_path, monkeypatch, caps
     assert cli.repl(agent, {}) == 0
     assert activated == ["qwen3.8:27b"]
     output = capsys.readouterr().out
-    assert "switched to qwen3.8:27b" in output
+    assert "switched to Qwen3.8 27B" in output
 
 
 def test_the_terminal_can_correct_a_memory(tmp_path, monkeypatch, capsys):
@@ -545,6 +545,7 @@ def test_setup_dry_run_does_not_save(monkeypatch, capsys):
         lambda _cfg: pytest.fail("dry-run setup must not save"),
     )
 
+    monkeypatch.setattr(cli.model_choice, "for_later", lambda name, _cfg: (name, ""))
     assert cli.main(["setup", "--model", "test-model", "--dry-run", "--format", "json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["dry_run"] is True
@@ -724,6 +725,7 @@ def test_setup_save_failure_returns_a_clean_exit(monkeypatch):
         "save",
         lambda _cfg: (_ for _ in ()).throw(OSError("disk full")),
     )
+    monkeypatch.setattr(cli.model_choice, "for_later", lambda name, _cfg: (name, ""))
     assert cli.main(["setup", "--model", "test-model"]) == 1
 
 
@@ -811,16 +813,20 @@ def test_session_prefixes_must_be_unambiguous():
     assert "matches 2 sessions" in cli._session_miss("abc", listed)
 
 
-def test_created_file_undo_removes_the_file(tmp_path, monkeypatch):
+def test_created_file_undo_removes_the_file(tmp_path, monkeypatch, capsys):
     agent = _agent(tmp_path, monkeypatch)
     target = tmp_path / "new.txt"
     assert t_write_file({"path": "new.txt", "content": "hello\n"}, agent.ctx).startswith("OK:")
-    assert agent.state.edit_history[-1]["op"] == "create"
+    assert t_write_file({"path": "new.txt", "content": "bye\n"}, agent.ctx).startswith("OK:")
+    assert [e["op"] for e in agent.state.edit_history] == ["create", "write"]
 
-    prompt = _ScriptedPrompt("/undo", "/quit")
+    prompt = _ScriptedPrompt("/undo", "/undo", "/quit")
     monkeypatch.setattr(cli, "Prompt", lambda: prompt)
     assert cli.repl(agent, {}) == 0
     assert not target.exists()
+    # It said "reverted create on /home/me/work/new.txt".
+    said = capsys.readouterr().out
+    assert "new.txt is as it was" in said and "new.txt was new, and is gone again" in said
 
 
 def test_undo_refuses_to_destroy_newer_user_changes(tmp_path, monkeypatch):
@@ -870,6 +876,7 @@ def test_login_uses_hidden_prompt_and_rejects_inline_secrets(tmp_path, monkeypat
     monkeypatch.setattr(cli.config, "save", lambda data: saved.append(dict(data)))
     monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt("/login openai", "/quit"))
     monkeypatch.setattr("getpass.getpass", lambda _prompt: "sk-hidden")
+    monkeypatch.setattr(providers, "_ask_cloud", lambda *_a: providers.Cloud("works"))
     assert cli.repl(agent, cfg) == 0
     assert cfg["providers"]["openai"]["api_key"] == "sk-hidden"
     assert saved
@@ -882,6 +889,98 @@ def test_login_uses_hidden_prompt_and_rejects_inline_secrets(tmp_path, monkeypat
     )
     assert cli.repl(agent, cfg) == 0
     assert not saved
+
+
+@pytest.fixture
+def keys(tmp_path, monkeypatch):
+    """What `/login` and `/set` do with something pasted: (what was said, who was asked with which
+    key, what is saved). The services take any key that ends in "good"."""
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    agent, cfg = _agent(tmp_path, monkeypatch), {}
+    asked, said = [], []
+
+    def answer(client, provider, base):
+        asked.append((base, client.api_key))
+        if client.api_key.endswith("good") or "localhost" in base:
+            return providers.Cloud("works", models=(f"{provider}:one", f"{provider}:two"))
+        return providers._refused(providers._service(client, provider), provider, client.api_key)
+
+    monkeypatch.setattr(providers, "_ask_cloud", answer)
+    for tone in ("info", "warn", "meta"):
+        monkeypatch.setattr(cli.ui, tone, lambda text, **_kw: said.append(str(text)))
+
+    def type_(command: str, pasted: str = "") -> str:
+        asked.clear(), said.clear()
+        monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt(command, "/quit"))
+        monkeypatch.setattr("getpass.getpass", lambda _prompt: pasted)
+        assert cli.repl(agent, cfg) == 0
+        return "\n".join(said)
+
+    return type_, asked, cfg, agent
+
+
+def test_the_terminal_reads_a_pasted_key_as_the_app_does(keys):
+    # It saved the whole line, said "saved", and the first message failed.
+    type_, asked, cfg, _agent = keys
+    assert "OpenAI is connected, with 2 models" in type_(
+        "/login openai", 'export OPENAI_API_KEY="sk-good"'
+    )
+    assert config.get_value(cfg, "providers.openai.api_key") == "sk-good"
+    assert asked == [("https://api.openai.com/v1", "sk-good")]
+    assert "paste only the key" in type_("/login openai", "my key is sk-good")
+    assert config.get_value(cfg, "providers.openai.api_key") == "sk-good"
+    assert "refused this key" in type_("/login anthropic", "sk-ant-mistyped")
+    assert "paste only the token" in type_("/login github", "two words")
+
+
+def test_a_key_is_not_handed_to_another_company(keys):
+    # OpenRouter's went to OpenAI, which said to copy it again.
+    type_, asked, cfg, _agent = keys
+    for key, address in (
+        ("sk-or-v1-good", "https://openrouter.ai/api/v1"),
+        ("gsk_good", "https://api.groq.com/openai/v1"),
+        ("sk-proj-good", "https://api.openai.com/v1"),
+        ("hf_good", "https://router.huggingface.co/v1"),
+    ):
+        assert "is connected" in type_("/login openai", key)
+        assert asked == [(address, key)]
+        assert config.get_value(cfg, "providers.openai.base_url") == address
+    said = type_("/login openai", "sk-ant-good")
+    assert "from Anthropic" in said and "/login anthropic" in said and asked == []
+    said = type_("/login anthropic", "gsk_good")
+    assert "from Groq" in said and "/login openai" in said and asked == []
+    # A service in between is told apart from those, and can take anybody's.
+    type_("/set providers.openai.base_url https://gateway.example/v1")
+    type_("/login openai", "sk-proj-good")
+    assert asked == [("https://gateway.example/v1", "sk-proj-good")]
+
+
+def test_an_address_typed_in_the_terminal_is_one_that_can_be_asked(keys):
+    # "localhost:1234" was saved as it is, which is no address, and OpenAI was asked instead.
+    type_, asked, cfg, agent = keys
+    said = type_("/set providers.openai.base_url localhost:1234/v1/models")
+    assert "localhost:1234 is connected, with 2 models" in said
+    assert asked == [("http://localhost:1234/v1", "")]
+    assert config.get_value(cfg, "providers.openai.base_url") == "http://localhost:1234/v1"
+    assert "address can't be used" in type_("/set providers.openai.base_url http://my server/")
+    assert config.get_value(cfg, "providers.openai.base_url") == "http://localhost:1234/v1"
+    # The model in use goes on at the new one.
+    cli._activate_model(agent, cfg, "openai:one")
+    type_("/set providers.openai.base_url localhost:8080/v1")
+    assert agent.client.base_url == "http://localhost:8080/v1"
+
+
+def test_a_key_from_a_pipe_is_looked_at_too(monkeypatch, capsys):
+    saved: list[dict] = []
+    monkeypatch.setattr(cli.config, "load", dict)
+    monkeypatch.setattr(cli.config, "save", saved.append)
+    monkeypatch.setattr("getpass.getpass", lambda _prompt: "OPENAI_API_KEY=sk-or-v1-good\n")
+    assert cli.main(["--login", "openai"]) == 0
+    ours = saved.pop()["providers"]["openai"]
+    assert (ours["api_key"], ours["base_url"]) == ("sk-or-v1-good", "https://openrouter.ai/api/v1")
+    assert cli.main(["--login", "anthropic"]) == 1
+    assert saved == [] and "cagentic --login openai" in capsys.readouterr().err
 
 
 def test_logout_clears_the_active_cloud_clients_credential(tmp_path, monkeypatch):
@@ -942,6 +1041,45 @@ def test_live_prompt_toolbar_prioritizes_state_and_fits(columns):
     assert "\x1b" not in toolbar
 
 
+def test_the_toolbars_hints_give_way_to_where_you_are():
+    """At 110 columns the folder's place read "· …", with half the line full of hints."""
+    context = {
+        "model": "llama3.2:latest",
+        "workspace": "/home/me/work/notes",
+        "mode": "act",
+        "approval": "ask changes",
+        "tools": "tools on",
+    }
+    for columns in (72, 80, 104, 110, 140):
+        toolbar = _toolbar_text(context, columns)
+        assert "/home/me/work/notes  |  " in toolbar and "…" not in toolbar
+        assert len(toolbar) <= columns
+    assert "Esc+Enter newline" in _toolbar_text(context, 140)
+    assert "@ files" in _toolbar_text(context, 110)
+
+
+def test_the_toolbar_cuts_no_name_that_has_room():
+    """ "Qwen3 0.6B (Q4_K_M, uns… · …Documents/projects/cagentic" stood in 120 columns, and in 80
+    the folder ended before its own name."""
+    model = "Qwen3 0.6B (Q4_K_M, unsloth)"
+    context = {
+        "model": model,
+        "workspace": "/home/me/Documents/projects/cagentic",
+        "mode": "act",
+        "approval": "ask changes",
+        "tools": "tools off",
+    }
+    for columns in (76, 80, 100, 120, 160):
+        toolbar = _toolbar_text(context, columns)
+        assert f"· {model} ·" in toolbar and "/cagentic  |  " in toolbar, columns
+        assert len(toolbar) <= columns
+    assert "/home/me/Documents/projects/cagentic" in _toolbar_text(context, 120)
+    # Too narrow for both: the folder stays, as a whole.
+    assert _toolbar_text(context, 60) == " act · ask changes · …/cagentic  |  / commands · @ files "
+    # A short model still has its place there.
+    assert "· SmolLM2 135M ·" in _toolbar_text({**context, "model": "SmolLM2 135M"}, 60)
+
+
 def test_repl_toolbar_context_tracks_live_workspace_and_mode(tmp_path, monkeypatch):
     agent = _agent(tmp_path, monkeypatch)
     workspace = tmp_path / "next workspace"
@@ -985,7 +1123,7 @@ def test_agent_marks_error_only_turn_as_failed(capsys):
     agent = Agent.__new__(Agent)
     agent.engine = SimpleNamespace(
         messages=[],
-        submit_message=lambda _prompt: iter([Message("error", {"text": "provider failed"})]),
+        submit_message=lambda _prompt, **_kw: iter([Message("error", {"text": "provider failed"})]),
         # The status bar asks the engine for the live context budget so it can
         # show pressure rather than a bare token count.
         context_window=lambda: 200_000,
@@ -1692,6 +1830,7 @@ def test_every_terminal_catalog_command_has_a_safe_smoke_path(tmp_path, monkeypa
         "/delete": "/delete",
         "/clear": "/clear",
         "/retry": "/retry",
+        "/background": "/background",
         "/context": "/context",
         "/cost": "/cost",
         "/compact": "/compact",
@@ -1743,8 +1882,13 @@ def test_every_terminal_catalog_command_has_a_safe_smoke_path(tmp_path, monkeypa
     (tmp_path / "AGENTS.md").write_text("# already here\n", encoding="utf-8")
 
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    # /whoami sends the token of whoever runs the tests to GitHub.
-    monkeypatch.setattr(github, "_request", lambda *_a, **_k: (200, {"login": "somebody"}))
+    # /whoami sends the token of whoever runs the tests to GitHub. It did so again when the
+    # request moved to another function than the one replaced here, so what was asked is looked at.
+    asked: list[str] = []
+    monkeypatch.setenv("GITHUB_TOKEN", "made-up")
+    monkeypatch.setattr(
+        github, "_json", lambda path, *_a, **_k: asked.append(path) or {"login": "somebody"}
+    )
     monkeypatch.setattr(cli, "_settle_in", lambda _agent: None)
     monkeypatch.setattr(cli.config, "save", lambda _cfg: None)
     monkeypatch.setattr(cli.sessions, "save", lambda _session, **_: None)
@@ -1759,6 +1903,7 @@ def test_every_terminal_catalog_command_has_a_safe_smoke_path(tmp_path, monkeypa
         lines = (probe, "/quit")
         monkeypatch.setattr(cli, "Prompt", lambda lines=lines: _ScriptedPrompt(*lines))
         assert cli.repl(agent, {}) == 0, name
+    assert asked == ["/user"]
 
 
 def test_terminal_command_aliases_have_safe_smoke_paths(tmp_path, monkeypatch, capsys):
@@ -1800,6 +1945,7 @@ def test_commands_reject_ignored_extra_arguments(tmp_path, monkeypatch, capsys):
 
 def test_gateway_catalog_help_and_handlers_stay_in_sync(tmp_path, monkeypatch):
     gateway = _gateway(tmp_path, monkeypatch, client=_CommandClient())
+    gateway.lan = True  # where /token is offered: pairing is paused for everybody else
     gateway.agent.state.update(mcp=_MCPStub())
     monkeypatch.setattr(gateway_module._config, "save", lambda _cfg: None)
     monkeypatch.setattr(gateway_module.sessions, "save", lambda _session, **_: None)

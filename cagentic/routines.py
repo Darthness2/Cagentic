@@ -148,12 +148,22 @@ def create_routine(
         "created_at": now,
         "updated_at": now,
     }
-    same = ("name", "schedule_time", "days", "prompt", "web")
     for known in list_routines():
-        # A model that repeats its call would have it run twice every morning.
-        if all(known.get(key, False) == routine[key] for key in same):
-            on = known.get("enabled", True)
-            return known if on else update_routine(known["id"], enabled=True) or known
+        # A model that repeats its call would have it run twice every morning, also when it only
+        # adds the second time that the web is needed.
+        if known["name"].casefold() != clean_name[:160].casefold():
+            continue
+        if any(known.get(key) != routine[key] for key in ("schedule_time", "days")):
+            continue
+        if known.get("prompt") != routine["prompt"]:
+            raise ValueError(
+                f"there is a routine '{known['name']}' at that time already. To change what it "
+                f"does, call routine_update with id={known['id']}. A second one needs another name"
+            )
+        on, uses_web = known.get("enabled", True), bool(known.get("web"))
+        if on and uses_web == routine["web"]:
+            return known
+        return update_routine(known["id"], enabled=True, web=routine["web"]) or known
     storage.put(_NS, str(routine["id"]), routine, now)
     changed.set()
     return _public(routine)
@@ -170,7 +180,14 @@ def list_routines(*, include_disabled: bool = True, now: float | None = None) ->
     if not include_disabled:
         items = [item for item in items if item.get("enabled", True)]
     items.sort(key=lambda item: (str(item.get("schedule_time") or ""), str(item.get("name") or "")))
-    return [_public(item, now=now) for item in items]
+    shown = []
+    for item in items:
+        try:
+            if item["id"] and item["name"]:
+                shown.append(_public(item, now=now))
+        except (KeyError, TypeError, ValueError):
+            continue  # one of another version ended this list, and with it the start of the app
+    return shown
 
 
 def get_routine(routine_id: str, *, now: float | None = None) -> dict | None:
@@ -223,6 +240,11 @@ def run_now(routine_id: str) -> dict | None:
         _asked.add(routine["id"])
         changed.set()
     return routine
+
+
+def not_now(routine_id: str) -> None:
+    """Take a "Run now" back that hasn't begun."""
+    _asked.discard(routine_id)
 
 
 def is_asked(routine_id: str) -> bool:

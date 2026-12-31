@@ -36,7 +36,7 @@ from collections.abc import Callable, Iterable
 from typing import Any
 
 from . import hardware, magnitude, model_hub, ollama_support, pull_progress, pull_records
-from .magnitude_client import PREFIX, MagnitudeClient
+from .magnitude_client import PREFIX, MagnitudeClient, explain
 from .model_memory import ERROR_TTL, blank_row, seconds_left, turns
 from .ollama_client import OllamaClient, OllamaError, OllamaUnreachableError, model_key
 
@@ -48,6 +48,17 @@ _GB = hardware.GB
 def is_big(spec: str) -> bool:
     """Whether *spec* is one of Magnitude's models."""
     return (spec or "").strip().startswith(PREFIX)
+
+
+def whereabouts(models: Iterable[str], ollama_host: str) -> str:
+    """The heading over models that aren't in the cloud. Ollama's can be on another computer,
+    Magnitude's are always on this one."""
+    from .desktop import _is_local_host
+
+    big = {is_big(name) for name in models}
+    if big == {True} or _is_local_host(ollama_host):
+        return "On this computer"
+    return "On your computers" if True in big else "On another computer"
 
 
 def bare(spec: str) -> str:
@@ -124,16 +135,17 @@ _BIG: tuple[dict[str, Any], ...] = (
         "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
         "name": "Mistral 5 Nano 95B",
         "size": 53_382_844_864,
-        "desc": "This is Mistral 5 Nano, as its makers call it on Hugging Face. It uses 7 of its "
-        "95 billion parameters for each word, which keeps it quick.",
+        # Its heading is what the file is called, like everywhere else.
+        "desc": "Also called Mistral 5 Nano. It uses 7 of its 95 billion parameters for each word, "
+        "which keeps it quick.",
     },
     {
         "id": "hf:nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF/"
         "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf",
         "name": "Nemotron 3.5 Bolt 74B",
         "size": 22_018_326_528,
-        "desc": "NVIDIA trained it to be packed this small. It uses 9 of its 74 billion parameters "
-        "for each word, which keeps it quick.",
+        "desc": "NVIDIA trained it to stay good at this small size. It uses 9 of its 74 billion "
+        "parameters for each word, which keeps it quick.",
     },
     {
         "id": "hf:unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
@@ -188,6 +200,22 @@ def big_picks(
     return picks[:limit]
 
 
+def runs_better(model: str, hw: hardware.Hardware, context: int) -> dict | None:
+    """A file of a model that runs well here, for one that is slow as Ollama's library has it.
+
+    *model* is what `model_hub.which_model` calls it. Mistral 5 Nano was "Runs well, about 53.4 GB"
+    on the first tab and "Runs slowly, about 58 GB" in the library: two files of one model, which
+    nobody could know.
+    """
+    for m in _BIG:
+        if model_hub.which_model(PREFIX + m["id"]) == model:
+            about: dict[str, Any] = {"name": m["name"], "architecture": "moe", "context": context}
+            verdict = hardware.verdict(hw, m["size"], **about)
+            if verdict["fit"] == "good":
+                return {"model": PREFIX + m["id"], "size": m["size"], **verdict}
+    return None
+
+
 # --------------------------------------------------------------- the list ----
 
 
@@ -217,12 +245,13 @@ def facts(row: dict) -> dict:
     }
 
 
-def installed(ollama_names: set[str], patience: float = 60.0) -> list[dict]:
+def installed(ollama_names: set[str] | None, patience: float = 60.0) -> list[dict]:
     """Magnitude's models. Never starts it: what it had when it last ran stands in, and what it
     said last when it takes longer than *patience* seconds to answer.
 
     Magnitude also lists the models in Ollama's folder, which it can run in place. Those are
-    left out while Ollama lists them itself, or each would be there twice.
+    left out while Ollama lists them itself, or each would be there twice, and until it has said
+    what it has (None): offered as Magnitude's own, they were gone again once it answered.
     """
     listed = magnitude.engine.look(patience).value or []
     rows = [m for m in listed if m["state"] in magnitude.HAVE] or magnitude.engine.known_models()
@@ -235,7 +264,9 @@ def installed(ollama_names: set[str], patience: float = 60.0) -> list[dict]:
             "unsupported": _cannot_run(m),
         }
         for m in rows
-        if m.get("found_in") != "Ollama" or m["name"] not in ollama_names
+        if m.get("found_in") != "Ollama"
+        or ollama_names is not None
+        and m["name"] not in ollama_names
     ]
 
 
@@ -377,6 +408,9 @@ class Downloads(model_hub.PullManager):
                 )
             seen = time.monotonic()
             if row["state"] != "downloading":
+                if row["short_of"]:
+                    (need, free), whole = row["short_of"], run.layers.get(model, (0, 0))[1]
+                    raise magnitude.MagnitudeError(*magnitude.no_room(need, free, whole))
                 if row["problem"] is not None:
                     raise magnitude.MagnitudeError(*row["problem"])
                 self._update(run, **run.all_here())
@@ -399,7 +433,7 @@ class Downloads(model_hub.PullManager):
         engine = magnitude.engine
         if magnitude.missing():
             self._busy(run, "Setting up Magnitude, once. This takes a few minutes…")
-            engine.install()
+            engine.install(lambda: not run.cancel.is_set())
         elif not magnitude.alive(magnitude.base_url()):
             self._busy(run, "Starting Magnitude…")
             if not engine.ensure():
@@ -425,7 +459,10 @@ class Downloads(model_hub.PullManager):
         noted = magnitude.engine.unfinished()
         with self._lock:
             for entry in self._pulls.values():
-                if entry["interrupted"] and bare(entry["model"]) in noted:
+                # It stays noted until Magnitude runs again, and the row may say already what
+                # became of its files: that sentence came once more with every start.
+                told = "What had arrived" in entry["error"]
+                if entry["interrupted"] and not told and bare(entry["model"]) in noted:
                     entry["error"] += " What had arrived is being removed."
 
     def clear_interrupted(self) -> int:
@@ -507,6 +544,9 @@ class Memory:
 
     # A list asked for just before the load began still says "installed", or why the last one failed.
     SETTLE = 3.0
+    # What isn't listed by then, or only as a model to download, has lost its files. Not sooner,
+    # because the first lists after Magnitude's start are short.
+    LOST = 10.0
     GONE_WITHIN = 20.0  # seconds a model may take to leave the memory
 
     def __init__(
@@ -552,24 +592,19 @@ class Memory:
             if op.get("state") != "loading":
                 self._cancelled.discard(model)
                 self._begin(model, "loading", self._load)
-                # Nothing listed: it isn't running. A message says at once what it waits for, and
-                # said "Loading" for a second before "Starting Magnitude".
-                self._ops[model].setdefault("waits_for", "" if listed else "engine")
 
     def _load(self, model: str, op: dict) -> None:
         engine, error, code = magnitude.engine, "", "other"
-        running = magnitude.alive(magnitude.base_url())
 
         def hold(reason: str) -> bool:
-            op["waits_for"] = reason or ("" if running else "engine")
+            op["waits_for"] = reason
             return op["state"] == "loading"
 
         try:
             if hold("") and self._make_room is not None:
                 self._make_room(hold, op["turn"])
-            if hold(""):
-                running = engine.ensure()
-                if not running:
+            if hold("" if magnitude.alive(magnitude.base_url()) else "engine"):
+                if not engine.ensure():
                     raise OllamaUnreachableError(engine.trouble)
                 # Magnitude has one model in memory. Once it has heard of the next one it throws
                 # the last one out after its answer, also when nobody wants the next any more, and
@@ -581,6 +616,9 @@ class Memory:
                     engine.act("load", model, lambda: op["state"] == "loading")
         except OllamaError as exc:
             error, code = str(exc), exc.code
+            if op.get("asked") and code == "not_running":
+                # As `rows` says it of one that goes a moment later.
+                error, code = _CLOSED, "crashed"
         except Exception:
             _log.exception("loading a model failed")
             error = "Something went wrong. Try again."
@@ -693,7 +731,8 @@ class Memory:
     def rows(self, patience: float = 60.0) -> list[dict]:
         """Every model in memory or on its way in or out. Never raises, and waits no longer than
         *patience* seconds: what Magnitude said last stands in for an answer that takes longer."""
-        listed = magnitude.engine.look(patience).value or []
+        answer = magnitude.engine.look(patience)
+        listed, states = answer.value or [], _states(answer)
         # Outside the lock, because it looks through the chats.
         writing = any(
             m["state"] in ("loaded", "unloading") and self._answering(PREFIX + m["id"])
@@ -711,15 +750,30 @@ class Memory:
                     if op.get("state") == "watched" and m["state"] == "loaded":
                         del self._ops[model]
                     rows[model] = _held(m)
-                elif op.get("state") == "watched" and now - op["since"] > self.SETTLE:
+                elif (
+                    op.get("state") == "watched"
+                    and now - op["since"] > self.SETTLE
+                    and not answer.late  # or this is what it said before the load
+                    and m["state"] != "available"
+                ):
                     if m["error"]:
                         op.update(state="error", error=m["error"], code=m["code"], since=now)
                         _log.warning("Magnitude couldn't load %s: %s", model, m["said"])
                     else:
                         del self._ops[model]
             for model, op in list(self._ops.items()):
-                if gone and op["state"] == "watched" and now - op["since"] > self.SETTLE:
+                here = not answer.late and states.get(model, "available") != "available"
+                if here and op.get("code") == "not_installed" and now - op["since"] > self.SETTLE:
+                    del self._ops[model]  # downloaded since, as its row advised
+                    continue
+                watched_for = now - op["since"] if op["state"] == "watched" else 0
+                if gone and watched_for > self.SETTLE:
                     op.update(state="error", error=_CLOSED, code="crashed", since=now)
+                elif watched_for > self.LOST and listed and not here and not answer.late:
+                    # It takes the order to load a model whose files were deleted by hand, too, and
+                    # that was "Loading" for ever.
+                    lost, code = explain({"code": "model_not_installed"})
+                    op.update(state="error", error=lost, code=code, since=now)
                 state, inside = op["state"], model in rows
                 if state in ("error", "kept") and now - op["since"] > ERROR_TTL:
                     del self._ops[model]
@@ -779,6 +833,8 @@ def _held(m: dict) -> dict:
         "size": size,
         "vram": round(size * (1 - share)),
         "cpu_percent": round(share * 100),
+        # As in the list of models: what it only found, of another program, can be of any kind.
+        "mixture": hardware.is_mixture(m["id"], "" if m.get("external") else "moe"),
         "context": m["context"],
         "file_size": m["size"] if m["state"] == "loading" else 0,
         "idle_minutes": magnitude.idle_minutes(),

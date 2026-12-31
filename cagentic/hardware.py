@@ -32,6 +32,7 @@ import subprocess
 import sys
 import threading
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -210,8 +211,9 @@ def _windows_adapters() -> list[tuple[str, int]]:
             try:
                 sub = winreg.OpenKey(root, f"{index:04d}")  # type: ignore[attr-defined]
             except OSError:
-                # Adapter keys are numbered without gaps; "Properties" and the like follow.
-                break
+                # The number of a card that was taken out stays free until the next one comes. The
+                # search ended there, and a card with a higher number was no card at all.
+                continue
             with sub:
                 try:
                     name = str(winreg.QueryValueEx(sub, "DriverDesc")[0])  # type: ignore[attr-defined]
@@ -270,7 +272,9 @@ def _read_gpu(patience: float = 4) -> tuple[Hardware, bool]:
         return Hardware(), True
     smi = shutil.which("nvidia-smi")
     told: str | None = ""
-    if smi:
+    # Not one in the folder we stand in, where Windows looks first: at the terminal that is the
+    # project.
+    if smi and os.path.isabs(smi):
         command = [smi, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"]
         told = _run(command, patience)
         cards = parse_nvidia_smi(told or "")
@@ -325,15 +329,20 @@ def _wait_for_the_card() -> None:
 # -------------------------------------------------------------------- fit --
 
 # Kinds of model (GGUF architectures, without punctuation) that use a part of themselves at a time.
-# Those whose name ends in "moe" say so.
+# Those whose name ends in "moe" say so, with a number or without. A file of the others says it as
+# `<kind>.expert_count` in its first 64 KB: read from the 200 kinds people download in Dec 2026.
 _MIXTURES = frozenset(
     {
         *("qwen3next", "qwen4exp", "gptoss", "llama4", "dbrx", "grok", "arctic", "jamba", "olmoe"),
         *("deepseek2", "deepseek32", "deepseek4", "deepseek41", "glmdsa", "glm5next", "ergo"),
         *("inkling2", "inkling2loop", "nemochonk", "mistral4", "mistral5", "mimo2"),
         *("minimaxm2", "minimaxm3"),
-        *("hyv3", "hyv4", "hyv4flash", "hunyuanmoe", "laguna", "flint", "step35", "bailingmoe3"),
-        *("kimik2", "kimik3", "kimilinear", "dots1", "cogvlmmoe"),
+        *("hyv3", "hyv4", "hyv4flash", "hunyuanmoe", "laguna", "flint", "step35"),
+        *("kimik2", "kimik3", "kimik31", "kimilinear", "dots1", "dots3note", "cogvlmmoe"),
+        *("bailinghybrid", "bienenelfe1", "clef2", "clefomni", "ernie55", "gigachat4", "glmloop"),
+        *("inkling", "k2horizon", "kolibri1", "longcatflash", "longcatflashngram", "maple"),
+        *("longcatflashsparse", "mellum", "musespark", "olala", "raon1", "solaropen2", "step5"),
+        *("xing40", "zaya", "zaya1"),
     }
 )
 # Kinds that keep only a part of the conversation in full, and so need little memory for it: 5 to
@@ -371,7 +380,7 @@ def _kind(architecture: str) -> str:
 def is_mixture(name: str, architecture: str) -> bool:
     """Whether this is a mixture of experts, which uses a small part of itself at a time."""
     kind = _kind(architecture)
-    return kind in _MIXTURES or kind.endswith("moe") or bool(_EXPERTS.search(name))
+    return kind in _MIXTURES or bool(re.search(r"moe\d*$", kind) or _EXPERTS.search(name))
 
 
 def at_work(size: float, *, name: str = "", architecture: str = "", **_: Any) -> float:
@@ -420,6 +429,29 @@ def in_graphics_memory(hw: Hardware, size: int, *, longest: int = 0, **model: An
     context = model.pop("context", DEFAULT_CONTEXT)
     need = needed(size, context=min(context, longest or context), **model)
     return size > 0 and need <= _rooms(hw)[0]
+
+
+def has_room_beside(
+    hw: Hardware, size: int, loaded: Iterable[tuple[int, int]], **model: Any
+) -> bool:
+    """Whether Ollama will hold a model beside the *loaded* ones: (bytes, those on the card) each.
+
+    It does when all of it fits where they are, and has one of them make room otherwise. No, when
+    the computer or the size couldn't be read.
+    """
+    card, together = _rooms(hw)
+    taken = sum(on_card if card else total for total, on_card in loaded)
+    room = 0.0 if hw.unread else (card or together) - taken
+    return 0 < size and needed(size, **model) <= room
+
+
+def no_room_beside(hw: Hardware, size: int, loaded: Iterable[tuple[int, int]]) -> bool:
+    """Whether one of the *loaded* ones has to go for a model, beyond doubt: its file alone is more
+    than they leave of the whole card, or of all the memory where there is none."""
+    card = hw.ram if hw.unified else hw.vram if hw.vram >= _MIN_DEDICATED else 0
+    taken = sum(on_card if card else total for total, on_card in loaded)
+    room = card or hw.ram  # 0 where neither could be read
+    return room > 0 and not hw.unread and size > max(0, room - taken)
 
 
 def verdict(
@@ -581,14 +613,15 @@ def _limits(hw: Hardware, any_kind: int, lean: int, mixture: int) -> str:
     def gb(size: int) -> str:
         return f"{size / 1e9:.0f}" if size >= 9.5e9 else f"{size / 1e9:.1f}".removesuffix(".0")
 
-    # "Models up to about 9.4 to 13 GB run well here, and mixtures of experts up to about 55 GB": two
-    # numbers are enough, and what kind a model is stands at the model.
+    # Two numbers are enough ("up to about 9.4 to 13 GB"), and the second one says which models it is
+    # about: "some kinds up to 55 GB" was read twice, above five cards that were all of that kind.
     upto, most = gb(any_kind or lean), gb(max(lean, mixture))
+    kind = "mixture-of-experts models" if mixture > lean else "some"
     if hw.unread:
         why = "even without the graphics card, whose memory couldn't be read"
         return f"Models up to about {upto} GB run well here {why}"
     models = "Models" if _rooms(hw)[0] else "Without a graphics card, models"
-    more = f", some kinds up to {most} GB" if most != upto else ""
+    more = f", {kind} up to {most} GB" if most != upto else ""
     return f"{models} up to about {upto} GB run well here{more}"
 
 

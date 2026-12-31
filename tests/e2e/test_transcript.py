@@ -10,11 +10,15 @@ Skipped unless Playwright is installed, like test_browser_smoke.py.
 
 from __future__ import annotations
 
+import io
+import json
 import os
 import re
+import threading
 import time
 
 import pytest
+from pypdf import PdfReader
 
 sync_api = pytest.importorskip("playwright.sync_api")
 
@@ -46,6 +50,10 @@ def call(name: str, /, **args) -> dict:
 
 
 READ = call("read_file", path="notes.txt")
+WEIGHT = {
+    "labels": ["2026-10-01", "2026-11-01", "2026-12-01"],
+    "datasets": [{"label": "kg", "values": [84.2, 82.4, 80.8]}],
+}
 # case -> the steps of the reply: (thinking, text, tool calls). An exception ends the stream.
 CASES: dict[str, list[tuple]] = {
     "plain": [("", "A plain answer.\n\n1. one\n2. two", [])],
@@ -63,6 +71,18 @@ CASES: dict[str, list[tuple]] = {
             "Take B.",
             [],
         )
+    ],
+    # Twenty times the same passage; then it is asked for its answer, without thoughts.
+    "circles": [
+        (
+            "Three offers.\n\n"
+            + "I can't tell which is the best offer without knowing more about the office.\n\n"
+            "Actually, I should just give a general answer. Let me look at the prices again: 2130 "
+            "euros is the most, 1890 euros is the least, and 1990 euros has the delivery.\n\n" * 20,
+            "",
+            [],
+        ),
+        ("", "Take C.", []),
     ],
     "bold": [("", "Two days.\n\n- one [1]\n\n**Day 2: Belem, the river and back at night**", [])],
     "advice": [("", "**B** is best:\n\n- *240 euros* less\n- in stock, by its o", [])],
@@ -88,7 +108,7 @@ CASES: dict[str, list[tuple]] = {
     # A name the model knows from elsewhere: the card says run_bash, the call says bash.
     "alias": [("", "Running it.", [call("bash", command="touch new.txt")]), ("", "Ran.", [])],
     "prints": [("", "", [call("run_bash", command="echo hi")]), ("", "It said hi.", [])],
-    "misused": [("", "", [call("list_files", path=".")]), ("", "I couldn't look.", [])],
+    "misused": [("", "", [call("read_file")]), ("", "I couldn't look.", [])],
     "ask": [
         (
             "",
@@ -103,6 +123,10 @@ CASES: dict[str, list[tuple]] = {
     ],
     "written-call": [
         ("", 'Listing.\n<tool>{"name": "list_dir", "arguments": {"path": "."}}</tool>', []),
+        ("", "There are notes.", []),
+    ],
+    "own-way": [
+        ("", "Listing.\n<function=list_dir>\n<parameter=path>\n.\n</parameter>\n</function>", []),
         ("", "There are notes.", []),
     ],
     "json-call": [
@@ -143,6 +167,34 @@ CASES: dict[str, list[tuple]] = {
         ),
         ("", "Noted.", []),
     ],
+    # A chart in the middle of the text, and one that is asked for with the tool.
+    "cards": [
+        (
+            "",
+            "First the money.\n\n"
+            '```hud\n{"panel":"bar","title":"Spent","unit":"\u20ac","labels":["Rent","Food"],"values":[900,420]}\n```\n\n'
+            "Rent takes the most.",
+            [call("show_widget", type="line", title="Weight", data=WEIGHT)],
+        ),
+        ("", "It goes down.", []),
+    ],
+    "card-among": [
+        (
+            "",
+            "",
+            [
+                call(
+                    "show_widget",
+                    type="stats",
+                    title="Sold",
+                    data={"items": [{"label": "a", "value": 1}]},
+                ),
+                call("list_dir", path="."),
+                READ,
+            ],
+        ),
+        ("", "There it is.", []),
+    ],
     "remember": [
         ("", "", [READ, call("memory", op="remember", text="Sam prefers tabs", kind="work")]),
         ("", "Noted.", []),
@@ -163,6 +215,7 @@ CASES: dict[str, list[tuple]] = {
         ),
         ("", "Saved.", []),
     ],
+    "halted": [("", "", [READ, call("run_bash", command="echo tick; sleep 30"), READ])],
     "fails": [("", "", [READ]), ("Now the answer.", "Half an ans", OllamaError("it stopped"))],
     "long": [
         (
@@ -171,6 +224,14 @@ CASES: dict[str, list[tuple]] = {
             [call("run_bash", command="git status")],
         ),
         ("", "Done.", []),
+    ],
+    "long-ask": [
+        (
+            "",
+            "\n\n".join(f"Line {i}." for i in range(40)),
+            [call("ask_user_question", question="Which?", options=["Red", "Blue"])],
+        ),
+        ("", "\n\n".join(f"More {i}." for i in range(40)), []),
     ],
     "retried": [("", "", [READ]), ("Now the answer.", "The full ans", ConnectionResetError())],
     "markdown": [
@@ -185,17 +246,21 @@ CASES: dict[str, list[tuple]] = {
     ],
 }
 
+ENDING = [case for case in CASES if case != "halted"]
+
 
 class CaseClient:
     """Plays the case named in the last message, one step per request."""
 
     def __init__(self) -> None:
         self.pace = 0.0
+        self.whole = threading.Event()  # a call comes when it is whole, and that can take a while
+        self.whole.set()
 
     def list_models(self):
         return [{"name": "test-model"}]
 
-    def _step(self, messages):
+    def _step(self, messages, options=None):
         asked = max(
             i
             for i, m in enumerate(messages)
@@ -203,6 +268,7 @@ class CaseClient:
         )
         steps = CASES[str(messages[asked]["content"]).split()[1]]
         done = sum(1 for m in messages[asked:] if m["role"] == "assistant")
+        done += (options or {}).get("think") is False  # thoughts in circles aren't sent
         return steps[min(done, len(steps) - 1)]
 
     def chat(self, model=None, messages=(), **_k):
@@ -213,12 +279,13 @@ class CaseClient:
             raise ends
         return {"role": "assistant", "content": text + "wer.", "thinking": thinking}
 
-    def chat_stream_assembled(self, model=None, messages=(), **_k):
-        thinking, text, calls = self._step(messages)
+    def chat_stream_assembled(self, model=None, messages=(), options=None, **_k):
+        thinking, text, calls = self._step(messages, options)
         for kind, whole in (("thinking", thinking), ("delta", text)):
             for i in range(0, len(whole), 5):
                 time.sleep(self.pace)
                 yield (kind, whole[i : i + 5])
+        self.whole.wait(30)
         if isinstance(calls, Exception):
             raise OllamaError("connection lost") from calls
         message = {"role": "assistant", "content": text, "thinking": thinking}
@@ -253,7 +320,7 @@ def page(app):
         errors: list[str] = []
         pg.on("pageerror", lambda exc: errors.append(str(exc)))
         pg.goto(f"http://127.0.0.1:{app[0].port}/")
-        pg.wait_for_selector("#input")
+        pg.wait_for_selector("#input:enabled")
         yield pg
         assert errors == []
         browser.close()
@@ -295,18 +362,18 @@ def reloaded(pg) -> str:
     return pg.evaluate(DUMP)
 
 
-@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize("case", ENDING)
 def test_a_chat_opened_again_looks_as_it_did(page, case) -> None:
     say(page, case)
     finish(page)
     live = page.evaluate(DUMP)
     assert live.count("div.assistant.msg-row") == 1  # one reply, whatever it took
-    assert "<plan>" not in live and "<tool>" not in live and '"name"' not in live
+    assert not any(mark in live for mark in ("<plan>", "<tool>", "<function", '"name"'))
     assert "  img" not in live  # what a model writes is text, in a plan's steps too
     assert reloaded(page) == live
 
 
-@pytest.mark.parametrize("case", CASES)
+@pytest.mark.parametrize("case", ENDING)
 def test_a_reply_looks_the_same_to_a_window_that_came_halfway(app, page, case) -> None:
     app[1].pace = 0.03
     say(page, case)
@@ -383,6 +450,98 @@ def test_what_was_written_before_stop_is_kept_even_after_a_tool(app, page) -> No
     ).startswith("msg-actions")
 
 
+def test_a_model_that_thinks_in_circles_comes_to_its_answer(page) -> None:
+    """All there was to see was "Thinking", for as long as somebody waited."""
+    say(page, "circles")
+    finish(page)
+    parts = [part for part in page.inner_text(".assistant-content").splitlines() if part]
+    assert parts[0].startswith("Thought for")
+    assert parts[1] == (
+        "The model was thinking the same thing over and over, so Cagentic asked it for its answer."
+    )
+    assert parts[2] == "Take C."
+
+
+LINE = """() => ['label','about','at','hint'].map(part =>
+  document.querySelector('.thinking-row .thinking-'+part)?.textContent || '')"""
+
+
+def test_the_page_says_what_a_model_is_writing(app, page, monkeypatch) -> None:
+    """Nobody can read a file before it is complete, and for a minute there was one sentence with a
+    dot behind it. Magnitude and the services say what is coming."""
+    more, enough = threading.Event(), threading.Event()
+
+    def reply(model=None, messages=(), **_k):
+        message = {"role": "assistant", "content": "Written."}
+        if messages[-1]["role"] != "tool":
+            message = {"role": "assistant", "content": "I will write it."}
+            message["tool_calls"] = [call("write_file", path="new.txt", content="line\n" * 13)]
+        yield ("delta", message["content"])
+        if "tool_calls" in message:
+            yield ("call", (0, "write_file", '{"path": "new.txt", "content": "'))
+            yield ("call", (0, "write_file", "line\\n" * 12))
+            more.wait(20)
+            yield ("call", (0, "write_file", "line\\n"))
+            enough.wait(20)
+        yield ("done", {"message": message, "eval_count": 5, "prompt_eval_count": 5})
+
+    monkeypatch.setattr(app[1], "chat_stream_assembled", reply)
+    say(page, "of a file")
+    until(lambda: page.evaluate(LINE)[:2] == ["Writing a file", "new.txt"])
+    assert page.query_selector(".msg-body.cursor") is None
+    assert page.inner_text(".assistant-content .msg-body") == "I will write it."
+    time.sleep(1.1)
+    more.set()
+    until(lambda: page.evaluate(LINE)[2] == "\u00b7 13 lines")
+    enough.set()
+    page.wait_for_selector(".perm-box:not(.decided)")
+    assert page.evaluate(LINE) == [""] * 4
+    finish(page)
+    assert "new.txt" in page.text_content(".tool-row")
+
+
+def test_a_silence_is_a_call_that_is_being_written(app, page, monkeypatch) -> None:
+    """Ollama says nothing before it is complete. "Thinking 12s" stood still meanwhile, and in the
+    end the model had "Thought for 1m 20s"."""
+    steps = [threading.Event() for _ in range(4)]
+
+    def reply(model=None, messages=(), **_k):
+        for (kind, text), event in zip(pieces, steps):
+            yield (kind, text)
+            event.wait(20)
+        said = {k: "".join(t for kind, t in pieces if kind == k) for k in ("delta", "thinking")}
+        message = {"role": "assistant", "content": said["delta"], "thinking": said["thinking"]}
+        yield ("done", {"message": message, "eval_count": 5, "prompt_eval_count": 5})
+
+    pieces = [
+        ("thinking", "First the "),
+        ("thinking", "folder."),
+        ("delta", "I will "),
+        ("delta", "write."),
+    ]
+    monkeypatch.setattr(app[1], "silent_calls", True, raising=False)
+    monkeypatch.setattr(app[1], "chat_stream_assembled", reply)
+    say(page, "of silence")
+    thoughts = lambda: page.inner_text(".think-label")  # noqa: E731
+    until(lambda: thoughts().startswith("Thinking"))
+    until(lambda: page.evaluate(LINE)[0] == "Writing")
+    assert thoughts() == "Thought for 1s"
+    steps[0].set()  # it was only a pause: the same thought goes on, in the same line
+    until(lambda: thoughts().startswith("Thinking") and page.evaluate(LINE)[0] == "")
+    steps[1].set()
+    page.wait_for_selector(".msg-body.cursor")
+    assert page.evaluate("document.querySelector('.think-box')._said") == "First the folder."
+    until(lambda: page.evaluate(LINE)[0] == "Writing")
+    assert page.query_selector(".msg-body.cursor") is None
+    steps[2].set()
+    until(lambda: page.inner_text(".assistant-content .msg-body") == "I will write.")
+    assert page.evaluate(LINE)[0] == "" and page.query_selector(".msg-body.cursor")
+    steps[3].set()
+    finish(page)
+    # A pause within the thoughts is theirs, what came after the last of them isn't.
+    assert re.fullmatch("Thought for [3-5]s", thoughts())
+
+
 def test_a_reply_stopped_in_a_bold_word_keeps_its_look(app, page) -> None:
     """The bold line turned into "**Day 2: Bel" the moment it was stopped."""
     app[1].pace = 0.15
@@ -425,6 +584,30 @@ def test_a_pause_of_a_cloud_service_counts_down_and_leaves_nothing(app, page) ->
     assert reloaded(page) == live
 
 
+def test_a_second_try_is_said_only_while_it_lasts(app, page) -> None:
+    """ "No answer came back; trying once more" stood above a good answer for as long as the chat."""
+    model, answer = app[1], threading.Event()
+
+    def nothing(**_k):
+        raise OllamaError("bad gateway")
+        yield
+
+    def second(messages=(), **_k):
+        if "short title" not in str(messages[-1]["content"]):
+            answer.wait(20)
+        return {"role": "assistant", "content": "Here it is."}
+
+    model.chat_stream_assembled, model.chat = nothing, second
+    say(page, "steps")
+    until(lambda: "Trying again" in page.inner_text(".thinking-label"))
+    assert page.inner_text(".thinking-hint") == "No answer came back."
+    answer.set()
+    finish(page)
+    live = page.evaluate(DUMP)
+    assert "came back" not in live and "Here it is." in live
+    assert reloaded(page) == live
+
+
 @pytest.mark.parametrize("case", ["approve", "alias"])
 def test_stop_closes_an_open_approval(app, page, case) -> None:
     say(page, case)
@@ -435,6 +618,45 @@ def test_stop_closes_an_open_approval(app, page, case) -> None:
     what = "Write a file new.txt" if case == "approve" else "Run a command touch new.txt"
     assert page.text_content(".tool-summary") == f"{what} Stopped"
     assert page.text_content(".tool-row .tres") == "Stopped"
+    # Nothing is inside it, so a click does nothing. A search in the page opens what is closed all
+    # the same, and that was a script error.
+    page.evaluate("document.querySelector('.tool-activity').open = true")
+    page.wait_for_timeout(100)
+    assert page.locator(".tool-view").count() == 0
+
+
+def test_a_reply_that_says_nothing_for_a_while_says_that_it_goes_on(app, page) -> None:
+    """A model that writes a file into a call sends nothing until it is whole. The last sentence
+    stood there with its dot for a minute, and the reply looked stuck."""
+    app[1].whole.clear()
+    say(page, "long")
+    page.wait_for_selector(".thinking-row.in-reply .thinking-label:has-text('Writing')")
+    assert page.locator(".cursor").count() == 0  # the line says it, so no dot does
+    assert page.text_content(".thinking-timer") >= "3"
+    app[1].whole.set()
+    page.wait_for_selector(".perm-box:not(.fresh)")
+    assert page.locator(".thinking-row").count() == 0
+    page.click(".perm-box .no")
+    finish(page)
+
+
+def test_a_command_that_was_stopped_says_what_it_had_printed(app, page) -> None:
+    # The row was a dead end until the page was loaded again, when it said "Couldn't run", and a
+    # step stood below it that had never begun.
+    say(page, "halted")
+    page.click(".perm-box:not(.fresh) .yes")
+    page.wait_for_selector(".thinking-label:has-text('Running a command')")
+    time.sleep(0.7)
+    page.click("#stopBtn")
+    page.wait_for_selector(".tool-row:last-child button.tool-line", state="attached")
+    live = page.evaluate(DUMP)
+    assert page.text_content(".tool-activity > summary") == "Read a file, 1 stopped"
+    page.click(".tool-activity > summary")
+    page.click(".tool-row:last-child button.tool-line")
+    assert page.inner_text(".tool-view pre") == "$ echo tick; sleep 30\ntick"
+    assert page.locator(".tool-row").count() == 2
+    until(lambda: not app[0].is_busy())
+    assert reloaded(page) == live
 
 
 def workspace_has(gw, name: str) -> bool:
@@ -613,7 +835,9 @@ def test_reading_back_is_left_alone_while_the_reply_goes_on(app, page) -> None:
     assert view(page)["below"] < 100  # it glides, so it is a line or two behind
     page.mouse.move(640, 300)
     page.mouse.wheel(0, -3)
-    until(lambda: view(page)["below"] > 60)
+    # The wheel arrives a moment later. Until then the view follows, some way behind the end, so
+    # only a longer way than that says that it has stopped.
+    until(lambda: page.evaluate("!_stick") and view(page)["below"] > 130)
     top = view(page)["top"]
     app[1].pace = 0.0
     page.wait_for_selector(".perm-box", state="attached")
@@ -664,6 +888,101 @@ def test_the_question_goes_to_the_top_and_nothing_moves_after_that(app, page) ->
     ]
 
 
+@pytest.mark.parametrize("sent", ["a file", "several lines"])
+def test_the_question_is_gone_to_when_the_box_gives_up_its_room(page, sent) -> None:
+    """The message box gets smaller when the file or the lines in it go out. The browser then moved
+    the end of the chat down with it, which was taken for a person who scrolls up: the question
+    stayed half under the box, and the whole answer passed below the edge."""
+    before = [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "\n\n".join(f"line {i}" for i in range(40))},
+    ]
+    page.evaluate("many => { clearLog(); drawSaved(many); scrollDown(true); }", before)
+    text = "case plain"
+    if sent == "a file":
+        file = {"name": "notes.txt", "mimeType": "text/plain", "buffer": b"one"}
+        page.set_input_files("#fileInput", files=[file])
+        page.wait_for_selector("text=notes.txt")
+    else:
+        text += "\nand\nthen\nsome\nmore"
+    page.fill("#input", text)
+    until(lambda: page.evaluate("gapBelow() <= 1 && _glide.to === null && _stick"))
+    # The browser tells of its own move before or after the first step to the question, as it comes.
+    page.evaluate(
+        "() => new MutationObserver(() => log.dispatchEvent(new Event('scroll')))"
+        ".observe(log.querySelector('.j-thread'), {childList: true})"
+    )
+    page.press("#input", "Enter")
+    page.wait_for_selector(".msg-row.user >> nth=1")
+    finish(page)
+    until(lambda: page.evaluate("_glide.to === null"))
+    asked = page.locator(".msg-row.user").nth(1).bounding_box()
+    log = page.locator("#log").bounding_box()
+    assert 0 <= asked["y"] - log["y"] <= 30, "the question is at the top of what is in view"
+
+
+# Whether the button that leads back to the reply was there at any moment.
+WATCH_PILL = """() => { window.lost = 0; const p = document.querySelector('#jumpBtn');
+  (function look() { if (!p.classList.contains('hidden')) lost++; requestAnimationFrame(look); })(); }"""
+
+
+def test_the_view_stays_with_the_reply_whatever_is_typed(app, page) -> None:
+    """The message box grows and gives its lines back, and the browser moves the view for it. That
+    counted as the person scrolling up: the answer to a question of three lines was written out of
+    sight, and so was the rest of a reply once the next message had a second line."""
+    say(page, "plain")
+    finish(page)
+    page.evaluate(WATCH_PILL)
+    more = "and here is what I am after, so that you know before I ask. " * 5
+    page.fill("#input", "case long " + more)
+    page.press("#input", "Enter")
+    app[1].pace = 0.02
+    asked = page.locator(".msg-row.user").nth(1)
+    until(lambda: asked.count() and asked.evaluate("row => row.offsetTop - log.scrollTop") < 150)
+    until(lambda: "Line 25." in page.inner_text(".j-thread"))
+    page.keyboard.type("case plain " + more, delay=1)
+    assert page.evaluate("input.offsetHeight") > 60
+    page.keyboard.press("Enter")
+    page.wait_for_selector("#queueBox .queue-row, #queueBox :text('case plain')")
+    until(lambda: "Line 60." in page.inner_text(".j-thread"))
+    assert page.evaluate("lost") == 0
+    # A key is the person's.
+    page.keyboard.press("PageUp")
+    until(lambda: view(page)["pill"] == "Jump to latest message")
+
+
+@pytest.mark.parametrize(("key", "ctrl"), [("PageUp", False), ("Home", True)])
+def test_text_that_arrives_does_not_take_a_step_up_back(app, page, key, ctrl) -> None:
+    """Page Up in the message box did nothing now and then while a reply was written: the browser
+    tells of the step a moment later, and the text that came in between took it back."""
+    app[1].pace = 0.0
+    say(page, "long")
+    finish(page)
+    until(lambda: view(page)["below"] <= 1 and not view(page)["pill"])
+    page.evaluate(
+        """([key, ctrlKey]) => {
+          const press = {key, ctrlKey, bubbles: true, cancelable: true};
+          input.dispatchEvent(new KeyboardEvent('keydown', press)); scrollDown(); }""",
+        [key, ctrl],
+    )
+    until(lambda: view(page)["pill"] == "Jump to latest message")
+    assert view(page)["below"] > 100
+
+
+def test_an_answer_does_not_send_the_view_away_from_the_reply(app, page) -> None:
+    """The card got smaller, the status line came below it, and the reply went on out of sight."""
+    say(page, "long-ask")
+    page.wait_for_selector(".ask-box:not(.fresh)")
+    page.evaluate(WATCH_PILL)
+    app[1].pace = 0.01
+    page.click(".ask-options button")
+    finish(page)
+    until(lambda: view(page)["below"] <= 1)
+    assert "More 39." in page.inner_text(".j-thread") and page.evaluate("lost") == 0
+    # The card has the question and the answer: no line above it says the question once more.
+    assert page.inner_text(".j-thread").count("Which?") == 1
+
+
 def test_nothing_moves_under_a_selection_or_a_reader(app, page) -> None:
     app[1].pace = 0.02
     say(page, "long")
@@ -693,7 +1012,7 @@ def test_nothing_moves_under_a_selection_or_a_reader(app, page) -> None:
     assert view(page)["pill"] == ""
 
 
-def test_a_command_answers_in_lines_below_the_reply(page) -> None:
+def test_a_command_answers_in_lines_below_the_reply(app, page) -> None:
     say(page, "plain")
     finish(page)
     page.fill("#input", "/help")
@@ -701,7 +1020,9 @@ def test_a_command_answers_in_lines_below_the_reply(page) -> None:
     page.press("#input", "Enter")
     page.wait_for_selector(".j-thread > .note-row")  # its own row, not part of the last reply
     lines = page.inner_text(".j-thread > .note-row").splitlines()
-    assert any(line.startswith("Commands") for line in lines) and len(lines) > 20
+    assert lines[0] == "Commands:"
+    names = [line.split()[0] for line in lines[1:]]
+    assert names == [f"/{command['name']}" for command in app[0].list_commands()]
 
 
 def test_a_step_opens_to_what_came_of_it_live_and_after_a_reload(page) -> None:
@@ -799,6 +1120,37 @@ def test_a_file_a_reply_wrote_stands_at_its_end(app, page, monkeypatch) -> None:
     page.wait_for_selector("#appToast.show:has-text('new.txt isn’t there any more.')")
 
 
+def test_a_change_to_a_file_is_undone_where_it_is_shown(app, page) -> None:
+    """The terminal had an /undo, and the app nothing."""
+    say(page, "twice")
+    finish(page)
+    work = app[0].agent.state.workspace
+
+    def shown() -> list[list[str]]:
+        parts = page.locator(".tool-activity > summary, .tool-line"), page.locator(".made-name")
+        return [part.all_text_contents() for part in parts]
+
+    page.click(".tool-activity > summary")
+    for line in page.locator("button.tool-line").all():
+        line.click()
+    undo = page.get_by_role("button", name="Undo", exact=True)
+    show = page.get_by_role("button", name="Show in folder", exact=True)
+    assert undo.count() == show.count() == 2
+    undo.nth(0).click()
+    page.wait_for_selector("#appToast.show:has-text('a.txt was deleted again')")
+    assert undo.count() == 1 and not (work / "a.txt").exists() and (work / "b.txt").exists()
+    assert show.count() == 1  # there is nothing left to show, and it had moved to where Undo was
+    (work / "b.txt").write_text("mine")
+    undo.click()
+    page.wait_for_selector("#appToast.show:has-text('b.txt changed after Cagentic')")
+    assert (work / "b.txt").read_text() == "mine"
+    live = shown()
+    assert live[0][1:] == ["Wrotea.txt1 line added, undone", "Wroteb.txt1 line added"]
+    assert live[1] == ["b.txt"]
+    reloaded(page)
+    assert shown() == live
+
+
 def test_the_dot_stays_at_the_end_of_the_text_in_a_chat_that_has_scrolled(app, page) -> None:
     """It was laid out against the window and not the message, so it hung in the empty space below
     the reply, as far down as the chat had scrolled."""
@@ -876,6 +1228,97 @@ def test_finding_in_a_long_chat_looks_through_all_of_it(page) -> None:
     until(lambda: page.inner_text("#findCount").endswith("of 11"))
 
 
+def test_a_language_from_right_to_left_reads_that_way(page) -> None:
+    """A Latin word in an Arabic sentence put its two halves in the wrong order, and the question
+    mark of a Hebrew one stood at its beginning."""
+    page.evaluate(
+        "said => { clearLog(); drawSaved(said); }",
+        [
+            {"role": "user", "content": "\u05de\u05d4 \u05e9\u05dc\u05d5\u05de\u05da?"},
+            {
+                "role": "assistant",
+                "content": "\u0645\u0631\u062d\u0628\u0627.\n\n"
+                "- \u0627\u0644\u063a\u062f\u0627\u0621 Roma \u0627\u0644\u0646\u0647\u0631\n\n"
+                "```\nprint(1)\n```\n\nIn English.",
+            },
+        ],
+    )
+    # Where a piece of the text stands, from the left.
+    left = """([css, text]) => {
+        const words = document.createTreeWalker(document.querySelector(css), NodeFilter.SHOW_TEXT);
+        for (let node; (node = words.nextNode()); ) {
+            const at = node.data.indexOf(text);
+            if (at < 0) continue;
+            const part = document.createRange();
+            part.setStart(node, at);
+            part.setEnd(node, at + text.length);
+            return part.getBoundingClientRect().left;
+        }
+    }"""
+
+    def stands(css, text):
+        return page.evaluate(left, [css, text])
+
+    assert stands(".user-message-text", "?") < stands(".user-message-text", "\u05de\u05d4")
+    first, latin, last = (
+        stands(".msg-body li", w)
+        for w in ("\u0627\u0644\u063a\u062f\u0627\u0621", "Roma", "\u0627\u0644\u0646\u0647\u0631")
+    )
+    assert last < latin < first
+    body = page.locator(".msg-body").bounding_box()
+    assert first > body["x"] + body["width"] / 2  # at the right edge, beside its marker
+    assert stands(".codeblock pre", "print") < body["x"] + 40
+    assert stands(".msg-body > p:last-child", "In English") < body["x"] + 4
+
+
+def test_the_keys_move_the_chat_after_a_click_into_it(page) -> None:
+    """The box around it had the focus. That has nothing to scroll, so the arrows did nothing."""
+    many = [{"role": r, "content": f"{r} {i}"} for i in range(60) for r in ("user", "assistant")]
+    page.evaluate("many => { clearLog(); drawSaved(many); }", many)
+    area = page.locator("#log").bounding_box()
+    page.mouse.click(area["x"] + 6, area["y"] + 200)
+
+    def moves(key):
+        page.evaluate("log.scrollTop = 1000")
+        page.keyboard.press(key)
+        time.sleep(0.4)
+        return page.evaluate("Math.round(log.scrollTop)") - 1000
+
+    assert moves("ArrowDown") > 0 > moves("ArrowUp")
+    assert moves("Space") > 200 and moves("Shift+Space") < -200
+    assert moves("Home") == -1000
+    assert moves("End") > 1000 and view(page)["below"] <= 1
+    # On the way up the view lets go of the end at once, or the next words take it back there.
+    page.evaluate("log.dispatchEvent(new KeyboardEvent('keydown', {key: 'Home', bubbles: true}))")
+    assert page.evaluate("_stick") is False
+    page.keyboard.type("x")
+    assert page.input_value("#input") == "x"
+
+
+def test_a_chat_is_printed_whole_and_black_on_white(page) -> None:
+    """Ctrl+P gave one page: the window as it stood, pale grey, with the message box on it."""
+    said = [{"role": "user", "content": "My opening question"}]
+    for n in range(30):
+        said.append({"role": "assistant", "content": f"Answer {n}. " + "Some more words. " * 60})
+    wide = "|" + "|".join(f"c{n}" for n in range(12)) + "|\n|" + "---|" * 12
+    said.append({"role": "assistant", "content": f"{wide}\n|" + "value|" * 11 + "lastcell|"})
+    page.evaluate("said => { clearLog(); drawSaved(said); applyTheme('dark'); }", said)
+    page.evaluate(
+        "() => addEventListener('beforeprint', () => { window._ink = getComputedStyle("
+        "document.querySelector('.msg-row.assistant')).color; })"
+    )
+    page.fill("#input", "not sent yet")
+
+    pages = [p.extract_text() for p in PdfReader(io.BytesIO(page.pdf(format="A4"))).pages]
+
+    text = "\n".join(pages)
+    assert len(pages) > 5
+    assert "My opening question" in pages[0] and "Answer 29." in text and "lastcell" in text
+    assert "not sent yet" not in text and "New chat" not in text
+    assert page.evaluate("window._ink") == "rgb(10, 10, 10)"
+    assert page.get_attribute("html", "data-theme") == "dark"  # as it was before
+
+
 def test_a_long_chat_opens_whole(page) -> None:
     """Past 320 messages the top was cut off as it opened, under a note to open the chat again."""
     many = [{"role": r, "content": f"{r} {i}"} for i in range(200) for r in ("user", "assistant")]
@@ -885,14 +1328,17 @@ def test_a_long_chat_opens_whole(page) -> None:
     assert view(page)["below"] <= 1
 
 
-def test_a_panel_shows_what_the_model_put_in_it(page) -> None:
+CARD = '.pn-card:not([data-kind="sent"])'
+
+
+def test_a_card_shows_what_the_model_put_in_it(page) -> None:
     # A year as the head of a column ended the reply with "Cagentic isn't responding", and the
     # chat, and with it the whole page, could not be opened again.
     say(page, "panels")
     finish(page)
     for _ in ("live", "opened again"):
         table, chart, mended = page.eval_on_selector_all(
-            ".hud-win-body", "all => all.map(e => e.innerText)"
+            f"{CARD} > .pn-body", "all => all.map(e => e.innerText)"
         )
         assert table.split() == ["Shop", "2026", "Izmir", "14"]
         # The words of the model, and not our reading of them.
@@ -902,19 +1348,178 @@ def test_a_panel_shows_what_the_model_put_in_it(page) -> None:
             "2025",
             "2026",
         ]
-        # What can't be drawn is there as it was written.
+        # What can't be drawn says so, and is there as it was written.
+        assert page.inner_text('[data-kind="sent"] .pn-note').startswith("This card couldn\u2019t")
         assert page.inner_text(".msg-row.assistant pre") == '{"panel":"list","title":"Lost"}'
         assert page.query_selector(".note-row") is None
         reloaded(page)
 
 
+def block(panel: object) -> str:
+    return f"```hud\n{panel if isinstance(panel, str) else json.dumps(panel)}\n```"
+
+
 def show(pg, *panels: dict) -> list[str]:
-    """Each panel drawn in an empty pane: what its card says."""
-    pg.evaluate("clearViewport()")
-    for panel in panels:
-        pg.evaluate("p => renderPanels('```hud\\n' + JSON.stringify(p) + '\\n```')", panel)
+    """All of them in one reply: what each card says, without its title."""
+    pg.evaluate(
+        "text => { clearLog(); drawSaved([{role: 'assistant', content: text}]); }",
+        "\n\n".join(map(block, panels)),
+    )
     seen = "all => all.map(e => e.innerText.replace(/\\s+/g, ' ').trim())"
-    return pg.eval_on_selector_all(".hud-win-body", seen)
+    return pg.eval_on_selector_all(f"{CARD} > .pn-body", seen)
+
+
+# What stands in a reply, from top to bottom.
+ORDER = """() => [...document.querySelectorAll('.msg-row.assistant .msg-body > *')].map(e =>
+  e.matches('.card-slot') ? [...e.children].map(c => c.dataset.kind || c.className).join() : e.innerText)"""
+
+
+def test_a_card_stands_where_it_was_written(page) -> None:
+    """It opened a panel beside the chat, and every line of the text broke anew for it."""
+    column = "(r => [r.x, r.width])(document.querySelector('.msg-row.assistant p').getBoundingClientRect())"
+    say(page, "plain")
+    finish(page)
+    before = page.evaluate(column)
+    say(page, "cards")
+    finish(page)
+    for _ in ("live", "opened again"):
+        assert page.evaluate(ORDER) == [
+            "First the money.",
+            "bar",
+            "Rent takes the most.",
+            "line",
+            "It goes down.",
+        ]
+        card = page.locator(".pn-card").first.bounding_box()
+        assert page.evaluate(column) == before == [card["x"], card["width"]]
+        # The card says what the step did, so there is no line for it.
+        assert page.locator(".tool-activity").count() == 0
+        reloaded(page)
+    # The unit once, in the title, and an axis that fits the numbers.
+    assert page.locator(".pn-head").all_inner_texts() == ["Spent", "Weight, kg"]
+    ticks = page.locator('.pn-svg text[text-anchor="end"]').all_text_contents()
+    assert ticks == ["80", "81", "82", "83", "84", "85"]
+    under = page.locator('.pn-svg text[text-anchor="middle"]').all_text_contents()
+    assert under == ["Oct 1", "Nov 1", "Dec 1"]
+
+
+def test_a_card_is_made_once_while_the_reply_goes_on(app, page) -> None:
+    CASES["form"] = [
+        (
+            "",
+            "One moment.\n\n"
+            + block({"panel": "form", "fields": [{"name": "city", "label": "City"}]})
+            + "\n\n"
+            + block({"panel": "bar", "labels": ["A", "B"], "values": [1, 2]})
+            + "\n\n"
+            + "And more words after it. " * 8,
+            [],
+        )
+    ]
+    app[1].pace = 0.03
+    say(page, "form")
+    # While the numbers of the chart arrive, a line says what is going on, and the caret is gone.
+    until(lambda: page.locator(".thinking-label").all_inner_texts() == ["Drawing a chart"])
+    assert page.locator(".cursor").count() == 0
+    page.fill(".ix-form input", "Izm")
+    page.type(".ix-form input", "ir", delay=60)
+    page.evaluate("window.card = document.querySelector('.ix-panel')")
+    finish(page)
+    # What is typed into a card, and the cursor in it, outlast the rest of the reply.
+    assert page.input_value(".ix-form input") == "Izmir"
+    assert page.evaluate("card === document.querySelector('.ix-panel')")
+    assert page.evaluate("document.activeElement === card.querySelector('input')")
+    assert page.locator(".thinking-row").count() == 0
+
+
+def test_a_chart_is_black_and_white_and_as_large_as_its_text(page) -> None:
+    two = [{"label": "Income", "values": [2400, 2650]}, {"label": "Spent", "values": [1950, 1870]}]
+    show(
+        page,
+        {"panel": "bar", "unit": "EUR", "labels": ["Nov", "Dec"], "datasets": two},
+        {"panel": "pie", "labels": ["Rent", "Food", "Fun"], "values": [40, 35, 25]},
+        {"panel": "bar", "color": "#e5484d", "labels": ["A"], "values": [1]},
+    )
+    drawn = "all => all.map(e => getComputedStyle(e)[e.closest('.pn-ring') ? 'stroke' : 'fill'])"
+    shades = page.eval_on_selector_all(".pn-svg path, .pn-ring circle", drawn)
+    assert len(shades) == 7
+    for shade in shades:
+        red, green, blue = re.findall(r"\d+", shade)[:3]
+        assert red == green == blue, shades
+    # Another colour only when the person asked for one.
+    assert page.evaluate(
+        "getComputedStyle(document.querySelector('.pn-rows .lane i')).backgroundColor"
+    ) == ("rgb(229, 72, 77)")
+    ticks = page.locator('.pn-svg text[text-anchor="end"]').all_text_contents()
+    assert ticks == ["0 \u20ac", "1,000 \u20ac", "2,000 \u20ac", "3,000 \u20ac"]
+    # Drawn for the room there is: at half the width it is not half as large.
+    fits = """(() => { const [svg, area] = ['.pn-svg', '.pn-area'].map(q => document.querySelector(q));
+      return !document.getAnimations().length && svg.clientWidth === area.clientWidth && svg.clientWidth; })()"""
+    sizes, before = [], 0
+    for width in (1280, 420):
+        page.set_viewport_size({"width": width, "height": 800})
+        until(lambda: page.evaluate(fits) not in (False, before))
+        before = page.evaluate(fits)
+        sizes.append(
+            page.evaluate("getComputedStyle(document.querySelector('.pn-svg text')).fontSize")
+        )
+        assert page.evaluate("log.scrollWidth <= log.clientWidth")
+    assert sizes == ["12px", "12px"]
+
+
+def test_a_table_scrolls_in_its_card_and_no_amount_breaks(page) -> None:
+    rows = [
+        [f"Shop {n}", f"{20 + n},400 \u20ac", "a few words that go on for a while"]
+        for n in range(60)
+    ]
+    page.set_viewport_size({"width": 420, "height": 800})
+    show(
+        page,
+        {
+            "panel": "table",
+            "columns": ["Shop", "Price", "Notes", "More", "Else"],
+            "rows": [r + r[1:] for r in rows],
+        },
+    )
+    box = page.locator(".pn-scroll")
+    high, tall, wide, across = box.evaluate(
+        "e => [e.clientHeight, e.scrollHeight, e.clientWidth, e.scrollWidth]"
+    )
+    assert high <= 480 < tall and wide < across
+    top = page.locator(".pn-table th").first.bounding_box()["y"]
+    box.evaluate("e => { e.scrollTop = 900; }")
+    assert page.locator(".pn-table th").first.bounding_box()["y"] == top  # the names stay
+    assert page.evaluate("log.scrollWidth <= log.clientWidth")
+    lines = (
+        "all => Math.max(...all.map(e => e.getClientRects().length && Math.round(e.offsetHeight)))"
+    )
+    one = page.eval_on_selector_all(".pn-table th", lines)
+    # In an ordinary table of a reply as well.
+    page.evaluate(
+        "text => { clearLog(); drawSaved([{role: 'assistant', content: text}]); }",
+        "| What | Per year |\n|--|--|\n"
+        "| A long name that takes all the room there is in this narrow window | 21,400 \u20ac |\n"
+        "| `sleep 5 ms` | \u20ac 1 200 |",
+    )
+    cells = page.locator(".md-table td").all_text_contents()
+    assert cells[1] == "21,400\u00a0\u20ac" and cells[3] == "\u20ac\u00a01\u00a0200"
+    assert cells[2] == "sleep 5 ms"  # what is copied from code is what was written
+    assert one < 40
+
+
+def test_a_reply_is_copied_with_the_numbers_of_its_cards(page) -> None:
+    say(page, "cards")
+    finish(page)
+    said = (
+        "First the money.\n\nSpent\nRent\t900 \u20ac\nFood\t420 \u20ac\n\nRent takes the most.\n\n"
+        "Weight, kg\n2026-10-01\t84.2\n2026-11-01\t82.4\n2026-12-01\t80.8\n\nIt goes down."
+    )
+    assert page.evaluate("replyText(document.querySelector('.msg-row.assistant'))") == said
+    # For a document: a table for each.
+    html = page.evaluate("replyHTML(document.querySelector('.msg-row.assistant'))")
+    assert html.count("<table") == 2 and "<th" in html and "svg" not in html
+    reloaded(page)
+    assert page.evaluate("replyText(document.querySelector('.msg-row.assistant'))") == said
 
 
 def test_a_chart_never_makes_up_a_number(page) -> None:
@@ -923,13 +1528,15 @@ def test_a_chart_never_makes_up_a_number(page) -> None:
     values = [5, "n/a", 7]
     drawn = show(
         page,
-        {"panel": "bar", "values": values},
+        {"panel": "bar", "labels": ["Jan", "Feb", "Mar"], "values": values},
         {"panel": "pie", "values": values},
         {"panel": "line", "datasets": [{"values": values}]},
     )
     assert len(drawn) == 3 and all("n/a" in text for text in drawn)
-    marks = "[...document.querySelectorAll('.hud-win-body')].map((b,i) => b.querySelectorAll(%s[i]).length)"
-    assert page.evaluate(marks % "['path','circle','circle']") == [2, 2, 2]
+    marks = (
+        f"[...document.querySelectorAll('{CARD}')].map((b,i) => b.querySelectorAll(%s[i]).length)"
+    )
+    assert page.evaluate(marks % "['.pn-svg path','circle','circle']") == [2, 2, 2]
     # Nothing at all to draw: the way it was written.
     assert show(page, {"panel": "bar", "labels": ["A"], "values": ["soon"]}) == []
     assert '"soon"' in page.inner_text(".j-thread pre")
@@ -990,35 +1597,51 @@ def test_a_chart_is_read_in_every_shape_it_is_written_in(page) -> None:
 def test_odd_units_names_and_kinds_are_read_too(page) -> None:
     one = {"panel": "bar", "labels": ["Rent"], "values": [900]}
     drawn = show(page, *({**one, "unit": unit} for unit in ("\u20ac", "$", "%")))
-    assert [text.split(" Rent")[0] for text in drawn] == ["900 \u20ac", "$900", "900%"]
+    assert drawn == [
+        "Rent 900 \u20ac Rent 900 \u20ac",
+        "Rent $900 Rent $900",
+        "Rent 900% Rent 900%",
+    ]
     # Product names with a number in them were taken for dates: every second one was missing.
     phones = ["Pixel 9 Pro", "Pixel 9", "iPhone 16", "iPhone 16 Pro", "Galaxy S25", "Xiaomi 15"]
     show(page, {"panel": "bar", "labels": phones, "values": [1099, 899, 949, 1199, 899, 999]})
-    assert page.locator(".pn-bars .name").all_inner_texts() == phones
-    # Two names in another alphabet were the same name, and the one line had no legend.
-    [text] = show(
+    assert page.locator(".pn-rows > div > span").all_inner_texts() == phones
+    # Two names in another alphabet were the same name, and the lines had none.
+    cities = ["\u041c\u043e\u0441\u043a\u0432\u0430", "\u041a\u0430\u0437\u0430\u043d\u044c"]
+    show(
         page,
-        {"panel": "line", "title": "\u0426\u0435\u043d\u0430"}
-        | {"datasets": [{"label": "\u041c\u043e\u0441\u043a\u0432\u0430", "data": [1, 2]}]},
+        {"panel": "line", "datasets": [{"label": c, "data": [n, 5]} for n, c in enumerate(cities)]},
     )
-    assert text.startswith("\u041c\u043e\u0441\u043a\u0432\u0430")
+    assert page.locator(".pn-legend span").all_inner_texts() == cities
     # A word that is no colour was black on black. How high a chart is, isn't the model's to say.
     show(page, {**one, "color": "primary"}, {"panel": "line", "values": [1, 2], "high": 5000})
-    assert page.get_attribute(".pn-svg path", "fill") == "var(--series-1)"
+    bar = "getComputedStyle(document.querySelector('.pn-rows .lane i')).backgroundColor"
+    assert page.evaluate(bar) in ("rgb(237, 237, 237)", "rgb(10, 10, 10)")
     assert page.locator(".pn-svg").last.bounding_box()["height"] < 300
     # The shape of the tool, written into the answer, with a record where a word belongs.
     weather = {
         "location": {"name": "Berlin"},
         "current": {"temp_c": 3, "condition": {"text": "Snow"}},
     }
-    assert show(page, {"type": "weather", "data": weather}) == ["Berlin 3\u00b0C Snow"]
+    assert show(page, {"type": "weather", "data": weather}) == ["3\u00b0C Snow"]
+    assert page.inner_text(".pn-head") == "Berlin"
     table = {"panel": "table", "columns": ["Offline"], "rows": [[True], [False]]}
     assert show(page, {"panels": [table, {"type": "list", "items": ["a"]}]}) == [
         "Offline \u2713 \u2717",
         "a",
     ]
+    # The title beside the data, with an empty one where it belongs.
+    warning = {"level": "warn", "title": "Low battery", "text": "Plug it in."}
+    assert show(page, {"panel": "alert", "title": "", "data": warning}) == [
+        "Low battery Plug it in."
+    ]
+    # Without a kind, what is there says what it is.
+    kinds = "[...document.querySelectorAll('.pn-card, .ix-panel')].map(e => e.dataset.kind || e.className)"
+    show(page, {"labels": ["A"], "values": [1]}, {"rows": [["a", "b"]]}, {"options": ["Yes", "No"]})
+    assert page.evaluate(kinds) == ["bar", "table", "ix-panel ix-choices"]
     # Nothing to draw, and a kind that every object has: as they were written, without an error.
     assert show(page, {"panel": "progress", "title": "Run"}, {"panel": "constructor"}) == []
+    assert page.evaluate(kinds) == ["sent", "sent"]
 
 
 def test_a_bar_below_zero_is_there(page) -> None:
@@ -1034,7 +1657,7 @@ def test_a_bar_below_zero_is_there(page) -> None:
 def test_nothing_is_on_a_card_that_the_model_did_not_give(page) -> None:
     # "NYSE" for every short name, "● OPEN" by this computer's clock, tabs that did nothing.
     [shares] = show(page, {"panel": "stocks", "symbol": "AAPL", "price": 231.4, "change": 2.1})
-    assert shares == "AAPL 231.40 \u25b2 +2.10"
+    assert shares == "231.40 \u25b2 +2.10" and page.inner_text(".pn-head") == "AAPL"
     # A low that nobody gave was 0 degrees, and a wind without a unit blew in miles.
     [weather] = show(
         page,
@@ -1053,56 +1676,30 @@ def test_nothing_is_on_a_card_that_the_model_did_not_give(page) -> None:
             "games": [{"home": "A", "away": "B", "status": "scheduled", "time": "18:30"}],
         },
     )
-    assert game == "18:30 A B"
+    assert game == "A B 18:30"
     # A share of 75% was a bar of 0%.
     [done] = show(page, {"panel": "progress", "items": [{"label": "Run", "pct": "75%"}]})
     assert done == "Run 75%"
 
 
-def test_the_same_panel_again_comes_back(page) -> None:
-    """ "Show me that chart again": the answer said here it is, and nothing came."""
-    chart = {"panel": "bar", "title": "Votes", "labels": ["Yes", "No"], "values": [12, 3]}
-    show(page, chart)
-    page.click(".hud-win-close")
-    assert page.is_hidden("#workspacePane")
-    page.evaluate("p => renderPanels('```hud\\n' + JSON.stringify(p) + '\\n```')", chart)
-    assert page.is_visible(".hud-window") and page.locator(".hud-window").count() == 1
-    assert page.is_hidden("#restorePill")
+def test_one_card_asked_for_twice_in_a_reply_is_there_once(page) -> None:
+    """With the tool, and once more in the text that follows it."""
+    chart = {"title": "Votes", "labels": ["Yes", "No"], "values": [12, 3]}
+    widget = {"type": "bar", "title": "Votes", "data": chart}
+    did = {"name": "show_widget", "ok": True, "first_line": "OK: displayed bar widget 'Votes'"}
+    reply = {"role": "assistant", "content": "", "tool_details": [{**did, "widget": widget}]}
+    again = {"role": "assistant", "content": "Here.\n\n" + block({"panel": "bar", **chart})}
+    asked = {"role": "user", "content": "Once more"}
+    page.evaluate("many => { clearLog(); drawSaved(many); }", [reply, again])
+    assert page.locator(".pn-card").count() == 1
+    # In the next reply it was asked for again, and comes again.
+    page.evaluate("many => { clearLog(); drawSaved(many); }", [reply, asked, again])
+    assert page.locator(".pn-card").count() == 2
 
 
-def test_a_few_panels_keep_their_height(page) -> None:
-    """They shared the height of the window: with four, the lower half of each chart was cut off."""
-    charts = [{"panel": "bar", "title": f"No. {n}", "values": [1, 2, n]} for n in range(5)]
-    show(page, *charts)
-    cut = "all => all.filter(e => e.scrollHeight > e.clientHeight + 1).length"
-    assert page.eval_on_selector_all(".hud-win-body", cut) == 0
-    # The newest is the one in view.
-    last = page.locator(".hud-window").last.bounding_box()
-    assert last["y"] + last["height"] <= page.viewport_size["height"]
-
-
-@pytest.mark.parametrize("width", (768, 960, 1100, 1300))
-def test_panels_stand_beside_the_chat_and_not_on_it(page, width) -> None:
-    """In a window of half a screen they lay over the end of every line and the Send button."""
-    page.set_viewport_size({"width": width, "height": 760})
-    show(page, {"panel": "bar", "values": [1, 2]})
-
-    def edges(part: str) -> tuple[int, int]:
-        box = page.locator(part).bounding_box()
-        return round(box["x"]), round(box["x"] + box["width"])
-
-    # The chat glides to its new width.
-    until(lambda: edges("#app")[1] == edges("#workspacePane")[0])
-    left, right = edges(".cmd-box")
-    assert right < edges("#workspacePane")[0] and right - left > 200
-    assert edges("#workspacePane")[1] == width
-
-
-def test_what_a_panel_shows_can_be_copied(page) -> None:
+def test_what_a_card_shows_can_be_copied(page) -> None:
     # A tab between the cells, so that it is a table again in a spreadsheet.
-    page.evaluate(
-        "navigator.clipboard.writeText = t => { window.copied = t; return Promise.resolve(); }"
-    )
+    page.evaluate(KEEP_COPIES)
     for panel, text in (
         ({"panel": "bar", "labels": ["Yes", "No"], "values": [12, 3]}, "Yes\t12\nNo\t3"),
         (
@@ -1113,8 +1710,9 @@ def test_what_a_panel_shows_can_be_copied(page) -> None:
         ({"panel": "list", "items": ["Bread", "Milk"]}, "Bread\nMilk"),
     ):
         show(page, panel)
-        page.click(".hud-win-copy")
-        assert page.evaluate("window.copied") == text
+        page.hover(".pn-card")
+        page.click(".pn-copy")
+        until(lambda: page.evaluate("window.copied") == text)
 
 
 ASKED = """[...document.querySelectorAll('.ix-panel')].map(p => [p.classList.contains('ix-used'),
@@ -1163,51 +1761,41 @@ def test_the_newest_question_gets_the_answer(page) -> None:
 
 
 def test_a_chart_belongs_to_its_answer(page) -> None:
-    cards = "_visibleWorkspaceWindows().map(w => w.querySelector('.hud-win-title').innerText)"
+    cards = "[...document.querySelectorAll('.pn-card')].map(c => c.getAttribute('aria-label'))"
     say(page, "asks")
     finish(page)
-    # The answer has a button to it, and what was closed stays closed until that is pressed.
-    page.click(".hud-win-close")
-    reloaded(page)
-    assert page.evaluate(cards) == []
-    page.click(".pn-chip")
     assert page.evaluate(cards) == ["Votes"]
     # Written again without a chart: the old one stood on beside the new answer.
     page.hover(".msg-row.user")
     page.click('.msg-row.user [data-act="edit"]')
     page.fill(".edit-area", "case panels")
     page.press(".edit-area", "Enter")
-    until(lambda: page.locator(".pn-chip").count() == 3)
+    until(lambda: len(page.evaluate(cards)) == 4)
     finish(page)
-    assert page.evaluate(cards) == ["Sales", "Won", "Won"]
-    reloaded(page)
-    assert page.evaluate(cards) == ["Sales", "Won", "Won"]
+    assert page.evaluate(cards) == ["Sales", "Won", "Won", "Lost"]
+    # The other version of the reply has its own.
+    page.click('.versions [aria-label="Earlier version of this message"]')
+    until(lambda: page.evaluate(cards) == ["Votes"])
 
 
 def test_an_answer_that_is_only_a_chart_is_not_an_empty_line(page) -> None:
-    page.evaluate(
-        "navigator.clipboard.writeText = t => { window.copied = t; return Promise.resolve(); }"
-    )
-    chart = '```hud\n{"panel":"bar","title":"Votes","labels":["Yes"],"values":[12]}\n```'
-    page.evaluate(
-        "many => { clearLog(); drawSaved(many); }", [{"role": "assistant", "content": chart}]
-    )
-    assert page.inner_text(".pn-chip") == "Votes"
+    page.evaluate(KEEP_COPIES)
+    show(page, {"panel": "bar", "title": "Votes", "labels": ["Yes"], "values": [12]})
+    assert page.is_visible(".pn-card")
     page.hover(".msg-row.assistant")
     page.click('.msg-row.assistant [data-act="copy"]')
-    assert page.evaluate("window.copied") == "Yes\t12"
+    until(lambda: page.evaluate("window.copied") == "Votes\nYes\t12")
 
 
-def test_half_a_panel_is_nothing_to_read(page) -> None:
-    """A reply stopped inside a panel ended in half of its JSON; one without the last fence in all of it."""
+def test_half_a_card_is_nothing_to_read(page) -> None:
+    """A reply stopped inside a card ended in half of its JSON; one without the last fence in all of it."""
     whole = '{"panel":"bar","title":"Votes","labels":["Yes"],"values":[12]}'
     for text, cards in ((whole[:30], 0), (whole, 1)):
-        page.evaluate("clearViewport()")
         chat = [{"role": "assistant", "content": f"Here it comes.\n\n```hud\n{text}"}]
         page.evaluate("many => { clearLog(); drawSaved(many); }", chat)
-        assert page.inner_text(".msg-body").strip() == "Here it comes."
+        assert page.inner_text(".msg-body > p").strip() == "Here it comes."
         assert page.locator(".j-thread pre").count() == 0
-        assert page.locator(".hud-window").count() == cards
+        assert page.locator(".pn-card").count() == cards
 
 
 HOSTILE = [
@@ -1234,19 +1822,17 @@ HOSTILE = [
 ]
 
 
-def test_a_panel_loads_nothing_and_stays_in_its_place(page) -> None:
+def test_a_card_loads_nothing_and_stays_in_its_place(page) -> None:
     # The address can hold what the model has just read, and nobody pressed anything.
     asked: list[str] = []
     page.route(
         "**/*evil.example/**", lambda route: (asked.append(route.request.url), route.abort())
     )
-    for panel in HOSTILE:
-        page.evaluate("p => renderPanels('```hud\\n' + JSON.stringify(p) + '\\n```')", panel)
-    assert page.locator(".hud-window").count() == len(HOSTILE)
-    assert page.locator(".hud-window img").count() == 0
+    assert len(show(page, *HOSTILE)) == len(HOSTILE)
+    assert page.locator(".pn-card img").count() == 0
     assert page.locator(".img-gate").count() == 1  # the picture waits for a click
     fixed = "all => all.filter(e => getComputedStyle(e).position === 'fixed').length"
-    assert page.eval_on_selector_all(".hud-win-body *", fixed) == 0
+    assert page.eval_on_selector_all(".pn-card *", fixed) == 0
     page.wait_for_timeout(200)
     assert asked == []
 
@@ -1297,3 +1883,16 @@ def test_the_voice_stops_when_the_person_goes_on(page) -> None:
         assert page.evaluate(reading) == aloud
         page.evaluate(go_on)
         assert page.evaluate(reading) == [False, ""], go_on
+
+
+def test_a_question_that_was_open_at_the_stop_was_asked(app, page) -> None:
+    """The line above its card said "Couldn't ask you a question"."""
+    say(page, "ask")
+    page.wait_for_selector(".ask-box:not(.decided)")
+    page.click("#stopBtn")
+    page.wait_for_selector(".note-row.ending")
+    for _ in ("live", "opened again"):
+        assert page.inner_text(".ask-box") == "Which?\nNot answered"
+        assert "ask you" not in page.inner_text(".j-thread")
+        page.evaluate("loadChat(state.currentId)")
+        page.wait_for_timeout(400)

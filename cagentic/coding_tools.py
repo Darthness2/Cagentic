@@ -15,18 +15,21 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import tempfile
 import textwrap
 import uuid
 from typing import Any, Callable
 
+from .tasks import OPEN, status_of
 from .tools import (
     _EDIT_NOT_FOUND,
     PathEscapeError,
     ToolContext,
     ToolError,
-    _blocked,
+    _as_tag_list,
     _find_file,
     _loose_note,
+    _not_saved,
     _note_file_version,
     _plan_edit,
     _read_text_robust,
@@ -34,10 +37,14 @@ from .tools import (
     _resolve_contained,
     _restore_eol,
     _stale_file_error,
+    _task_items,
     _truncate,
+    _which,
     _write_text_raw,
     apply_change,
     folder_to_open,
+    job_meant,
+    job_told,
 )
 
 # ============================================================================
@@ -53,7 +60,7 @@ _SYNTAX_EXT_LANG = {
     ".js": "javascript",
     ".mjs": "javascript",
     ".cjs": "javascript",
-    ".jsx": "javascript",
+    ".jsx": "jsx",
     ".ts": "typescript",
     ".tsx": "typescript",
     ".sh": "bash",
@@ -113,91 +120,118 @@ def _check_toml(src: str, label: str) -> tuple[bool, str]:
     return True, "ok"
 
 
-def _check_via_cmd(cmd: list[str], src: str | None, label: str) -> tuple[bool, str]:
-    """Run a parser-only external command. If the binary is missing return
-    'skipped' so the tool stays useful on machines without every toolchain."""
-    try:
-        proc = subprocess.run(
-            cmd,
-            input=src if src is not None else None,
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=15,
-        )
-    except FileNotFoundError:
-        return True, f"skipped ({cmd[0]} not installed)"
-    except subprocess.TimeoutExpired:
-        return False, f"{cmd[0]} timed out checking {label}"
-    if proc.returncode == 0:
-        return True, "ok"
-    err = (proc.stderr or proc.stdout).strip()
-    return False, err or f"{cmd[0]} exit {proc.returncode}"
+_CHECK_SECONDS = 15  # reading a file takes them a second or two
 
 
-def _check_js(src: str, label: str, is_ts: bool) -> tuple[bool, str]:
-    # `node --check` parses without running. For TS there's no built-in
-    # parser; use tsc only when present.
-    if is_ts:
-        import shutil
+def _asked(program: str | None, args: list[str], src: str, name: str = "") -> tuple[int, str]:
+    """What a language's own tool makes of the source: its exit code, and what it said. -1 when it
+    isn't installed or gives no answer, with the reason.
 
-        if shutil.which("tsc"):
-            import tempfile
+    Through `processes`, so without a black window that comes up behind the app at every check. With
+    *name*, it reads a file of that name in a folder without anything else, so no project's
+    settings either.
+    """
+    from . import processes
+    from .mcp_transports import through_cmd
 
-            suffix = ".tsx" if label.endswith(".tsx") else ".ts"
-            with tempfile.NamedTemporaryFile("w", suffix=suffix, delete=False) as f:
+    if program is None:
+        return -1, "not installed"
+    command: str | list[str] = [program, *args]
+    if program.lower().endswith(".cmd"):  # npm's, on Windows
+        command = through_cmd(program, args, os.environ.get("COMSPEC", "cmd.exe"))
+    with tempfile.TemporaryDirectory(
+        prefix="cagentic-check-", ignore_cleanup_errors=True
+    ) as folder:
+        if name:
+            with open(os.path.join(folder, name), "w", encoding="utf-8", newline="") as f:
                 f.write(src)
-                tmp = f.name
-            try:
-                return _check_via_cmd(["tsc", "--noEmit", "--allowJs", tmp], None, label)
-            finally:
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-        return True, "skipped (tsc not installed; node --check can't parse TS)"
-    return _check_via_cmd(["node", "--check", "-"], src, label)
+        try:
+            done = processes.Command(command, cwd=folder, input=None if name else src)
+            result = done.wait(_CHECK_SECONDS)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return -1, "didn't answer"
+    return result.returncode, (result.stderr or result.stdout).strip()
+
+
+def _check_js(src: str, label: str) -> tuple[bool, str]:
+    """As a script and as a module, because node takes what it is given for a script: it called
+    every file with an `import` in it broken."""
+    from . import processes
+
+    node, said = processes.program("node"), ""
+    for kind in ("commonjs", "module"):
+        code, words = _asked(node, [f"--input-type={kind}", "--check", "-"], src)
+        if code == 0:
+            return True, "ok"
+        if code == -1:
+            return True, f"skipped (node {words})"
+        if not said or re.search(r"\bmodules?$|'export'$", said):
+            # What follows the sentence is about node's own files.
+            sentence = re.search(r"Error: .*", words)
+            said = words[: sentence.end() if sentence else None].replace("[stdin]", label)
+    if said.endswith("Unexpected token '<'") and not src.lstrip().startswith("<"):
+        return _check_with_tsc(src, label, ".jsx")
+    return False, said
+
+
+def _check_with_tsc(src: str, label: str, kind: str) -> tuple[bool, str]:
+    """TypeScript, and JSX, which node can't read. Only how it is written: whether the types fit and
+    the imports exist can't be told without the project, and said that every file with an import in
+    it was broken."""
+    from . import processes
+
+    name = "source" + kind
+    settings = "--noEmit --noResolve --skipLibCheck --allowJs --jsx preserve"
+    args = [*settings.split(), "--target", "esnext", "--module", "esnext", name]
+    tsc = processes.program("tsc.cmd" if os.name == "nt" else "tsc")
+    code, words = _asked(tsc, args, src, name)
+    if code > 0 and "error TS" not in words:  # it is there, but the node it runs on isn't
+        code, words = -1, "didn't answer"
+    if code == -1:
+        return True, f"skipped (TypeScript's tsc {words})"
+    wrong = re.findall(r"^\S*\((\d+),\d+\): error (TS(?:1|17)\d{3}: .*)", words, re.MULTILINE)
+    if wrong:
+        return False, "\n".join(f"{label}:{line}: {what}" for line, what in wrong[:20])
+    return True, "ok (how it is written; not its types or imports)"
 
 
 def _check_bash(src: str, label: str) -> tuple[bool, str]:
-    # Resolve the shell the same way run_bash does rather than trusting PATH:
-    # on Windows the first `bash` is usually a WSL launcher, which would
-    # report "no installed distributions" as if it were a syntax error.
+    from . import processes
+
+    shell = processes.program("bash")
     if os.name == "nt":
+        # The first `bash` on the PATH is usually WSL's, which reports "no installed
+        # distributions" as if it were a syntax error. run_bash knows a better one.
         from .tools import windows_posix_shell
 
         shell = windows_posix_shell()
-        if not shell:
-            return True, "skipped (no POSIX shell installed)"
-        return _check_via_cmd([shell, "-n"], src, label)
-    return _check_via_cmd(["bash", "-n"], src, label)
+    code, words = _asked(shell, ["-n"], src)
+    if code in (0, -1):
+        return True, "ok" if code == 0 else f"skipped (bash {words})"
+    return False, re.sub(r"^.*?: (?=line \d)", f"{label}: ", words, flags=re.MULTILINE)
 
 
 def _check_go(src: str, label: str) -> tuple[bool, str]:
-    return _check_via_cmd(["gofmt", "-e"], src, label)
+    from . import processes
+
+    code, words = _asked(processes.program("gofmt"), ["-e"], src)
+    if code in (0, -1):
+        return True, "ok" if code == 0 else f"skipped (gofmt {words})"
+    return False, words.replace("<standard input>", label)
 
 
 def _check_rust(src: str, label: str) -> tuple[bool, str]:
-    # No stdin parse mode; write temp and use `rustc --emit=metadata`.
-    import shutil
-    import tempfile
+    """With rustfmt, which only reads. rustc also looks for what the file uses, and there is
+    nothing of the project around it."""
+    from . import processes
 
-    if not shutil.which("rustc"):
-        return True, "skipped (rustc not installed)"
-    with tempfile.NamedTemporaryFile("w", suffix=".rs", delete=False) as f:
-        f.write(src)
-        tmp = f.name
-    try:
-        return _check_via_cmd(
-            ["rustc", "--edition=2021", "--emit=metadata", "-o", os.devnull, tmp],
-            None,
-            label,
-        )
-    finally:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+    args = ["--edition", "2021", "--emit", "stdout"]
+    code, words = _asked(processes.program("rustfmt"), args, src)
+    if code == 0:
+        return True, "ok"
+    if code == -1 or "--> <stdin>" not in words or words.startswith("error[internal]"):
+        return True, f"skipped (rustfmt {words.splitlines()[0] if words else 'said nothing'})"
+    return False, words.replace("<stdin>", label)
 
 
 def _check_xml_like(src: str, label: str) -> tuple[bool, str]:
@@ -228,14 +262,18 @@ def _check_xml_like(src: str, label: str) -> tuple[bool, str]:
 def _check_css(src: str, label: str) -> tuple[bool, str]:
     # Stdlib has no CSS parser; brace-balance catches the common
     # "model cut the file off mid-rule" case.
-    depth = 0
-    for i, ch in enumerate(src):
+    depth, line = 0, 1
+    # Not the ones in a comment or in quotation marks.
+    apart = r"""/\*.*?\*/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'"""
+    for ch in re.sub(apart, lambda m: "\n" * m[0].count("\n"), src, flags=re.DOTALL):
         if ch == "{":
             depth += 1
+        elif ch == "\n":
+            line += 1
         elif ch == "}":
             depth -= 1
             if depth < 0:
-                return False, f"CSS in {label}: stray '}}' at offset {i}"
+                return False, f"CSS in {label}: stray '}}' in line {line}"
     if depth != 0:
         return False, f"CSS in {label}: {depth} unclosed brace(s)"
     return True, "ok (brace-balance only; install a CSS linter for full check)"
@@ -245,8 +283,10 @@ _SYNTAX_CHECKERS = {
     "python": lambda s, l: _check_python(s, l),
     "json": lambda s, l: _check_json(s, l),
     "yaml": lambda s, l: _check_yaml(s, l),
-    "javascript": lambda s, l: _check_js(s, l, is_ts=False),
-    "typescript": lambda s, l: _check_js(s, l, is_ts=True),
+    "javascript": lambda s, l: _check_js(s, l),
+    # As .tsx only what is called that: `<T>value` means a type in the one and a tag in the other.
+    "typescript": lambda s, l: _check_with_tsc(s, l, ".tsx" if l.endswith("x") else ".ts"),
+    "jsx": lambda s, l: _check_with_tsc(s, l, ".jsx"),
     "bash": lambda s, l: _check_bash(s, l),
     "go": lambda s, l: _check_go(s, l),
     "rust": lambda s, l: _check_rust(s, l),
@@ -255,6 +295,11 @@ _SYNTAX_CHECKERS = {
     "xml": lambda s, l: _check_xml_like(s, l),
     "css": lambda s, l: _check_css(s, l),
 }
+
+
+def _verdict(ok: bool, msg: str) -> str:
+    """Not a PASS where nobody looked: the app has no PyYAML, and most computers no tsc."""
+    return "FAIL" if not ok else "SKIP" if msg.startswith("skipped (") else "PASS"
 
 
 def t_check_syntax(args: dict, ctx: ToolContext) -> str:
@@ -271,7 +316,7 @@ def t_check_syntax(args: dict, ctx: ToolContext) -> str:
         if not checker:
             return f"ERROR: unsupported language '{language}'. Known: {', '.join(sorted(_SYNTAX_CHECKERS))}"
         ok, msg = checker(content, f"<inline:{language}>")
-        return f"{'PASS' if ok else 'FAIL'}  <inline:{language}>  {msg}"
+        return f"{_verdict(ok, msg)}  <inline:{language}>  {msg}"
 
     if not paths:
         return "ERROR: provide 'paths' (list of files) or 'content' + 'language'."
@@ -295,14 +340,15 @@ def t_check_syntax(args: dict, ctx: ToolContext) -> str:
             lines.append(f"SKIP  {raw}  no checker for '{lang}'")
             continue
         ok, msg = checker(src, str(p))
-        if ok:
-            lines.append(f"PASS  {raw}  [{lang}]  {msg}")
-        else:
-            any_fail = True
-            lines.append(f"FAIL  {raw}  [{lang}]  {msg}")
+        any_fail = any_fail or not ok
+        lines.append(f"{_verdict(ok, msg)}  {raw}  [{lang}]  {msg}")
 
-    header = "syntax check: " + ("FAILED" if any_fail else "all passed")
-    return _truncate(header + "\n" + "\n".join(lines))
+    found = "FAILED" if any_fail else "all passed"
+    if not any_fail and (skipped := sum(line.startswith("SKIP") for line in lines)):
+        found = "nothing was checked"
+        if len(lines) > skipped:
+            found = f"{len(lines) - skipped} passed, {skipped} not checked"
+    return _truncate(f"syntax check: {found}\n" + "\n".join(lines))
 
 
 # ============================================================================
@@ -523,7 +569,7 @@ def t_notebook_edit(args: dict, ctx: ToolContext) -> str:
     try:
         _write_text_raw(p, rendered)
     except OSError as exc:
-        return f"ERROR: {_blocked(path, exc)}"
+        return f"ERROR: {_not_saved(path, p, exc)}"
     _record_edit(ctx, p, raw, rendered, "edit" if existed else "create")
     return f"OK: {op} on {path} (now {len(cells)} cells)"
 
@@ -574,10 +620,54 @@ def t_pop_workspace(args: dict, ctx: ToolContext) -> str:
 # ============================================================================
 
 
-def t_powershell(args: dict, ctx: ToolContext) -> str:
-    import shutil as _shutil
+# What is set before a command. UTF-8, or Turkish letters arrive in the console's old code page. No
+# progress bars, because with nobody to draw them for they come out as pages of XML. And room: a
+# table is made to fit the window that nobody sees, 120 letters, so a list of files came with half
+# of each path and "…", or without its last columns. The PowerShell that every PC has divides the
+# room evenly among the columns, so it has to be a lot of it.
+_BEFORE = (
+    "try{[Console]::OutputEncoding=[Text.Encoding]::UTF8}catch{};"
+    "$ProgressPreference='SilentlyContinue';"
+    "&{try{$s=$Host.UI.RawUI.BufferSize;$s.Width=1000;$s.Height=300;"
+    "$Host.UI.RawUI.BufferSize=$s}catch{}}"
+)
+# And after it. PowerShell ends with 1 whatever a program ended with.
+_AFTER = "if(!$? -and $LASTEXITCODE){exit $LASTEXITCODE}"
+# Where a script has these, they have to come first, with nothing but comments before them.
+_COMMENTS = r"(?:\s|#[^\n]*(?:\n|$)|<#.*?#>)*"
+_USING = re.compile(
+    rf"(?:{_COMMENTS}using\s+(?:namespace|module|assembly)\s[^\n;]+(?:[;\n]|$))+", re.I | re.S
+)
+_PARAM = re.compile(rf"{_COMMENTS}(?:\[CmdletBinding\b|param\s*\()", re.I | re.S)
 
-    pwsh = _shutil.which("pwsh") or _shutil.which("powershell")
+
+def _whole_script(cmd: str, version_5: bool = True) -> str:
+    """The command with what goes before it.
+
+    On a line of its own, because an error shows the line it is in. PowerShell 7 shows none for a
+    script of one line. `using` and `param` are only allowed at the start, so with ours in front of
+    them a correct script failed, with an error about words the model had never written.
+    """
+    using = _USING.match(cmd)
+    begins = using.end() if using else 0
+    rest = cmd[begins:]
+    if _PARAM.match(rest):
+        rest = f"& {{\n{rest}\n}}"
+    between = "\n" if version_5 or "\n" in rest.strip() else ";"
+    return f"{cmd[:begins]}\n{_BEFORE}{between}{rest}{between}{_AFTER}".lstrip("\n")
+
+
+def _without_the_room(text: str) -> str:
+    """A table without the empty space that a window of that width leaves in it."""
+    return re.sub(
+        r" +$", "", re.sub(r"(?<=\S) {30,}|^ {60,}", "    ", text, flags=re.M), flags=re.M
+    )
+
+
+def t_powershell(args: dict, ctx: ToolContext) -> str:
+    from . import processes
+
+    pwsh = processes.program("pwsh") or processes.program("powershell")
     if not pwsh:
         return "ERROR: PowerShell not installed (pwsh / powershell.exe not on PATH)"
     cmd = args["command"]
@@ -585,11 +675,13 @@ def t_powershell(args: dict, ctx: ToolContext) -> str:
         return "ERROR: user denied command"
     from pathlib import Path
 
-    from . import processes
     from . import sandbox as _sandbox
     from .tools import (
         command_result,
+        end_on_windows,
         ended_result,
+        left_open,
+        not_started,
         seconds_argument,
         shell_sandbox_settings,
         stop_requested,
@@ -598,12 +690,8 @@ def t_powershell(args: dict, ctx: ToolContext) -> str:
     timeout = seconds_argument(args, 120)
     cfg = getattr(getattr(ctx, "engine", None), "config", None)
     enabled, network = shell_sandbox_settings(ctx, args)
-    # UTF-8, or Turkish letters arrive in the console's old code page. No progress
-    # bars, because with nobody to draw them for they come out as pages of XML.
-    script = (
-        "try{[Console]::OutputEncoding=[Text.Encoding]::UTF8}catch{};"
-        f"$ProgressPreference='SilentlyContinue';{cmd}"
-    )
+    enabled = enabled and _sandbox.backend(cfg) == "appcontainer"
+    script = _whole_script(cmd, version_5=Path(pwsh).stem.lower() != "pwsh")
     try:
         # Confined like run_bash when the Windows sandbox is on; otherwise a
         # PowerShell call would be the way around it. Elsewhere PowerShell has
@@ -615,18 +703,21 @@ def t_powershell(args: dict, ctx: ToolContext) -> str:
             cwd=Path(ctx.root),
             timeout=timeout,
             network=network,
-            enabled=enabled and _sandbox.backend(cfg) == "appcontainer",
+            enabled=enabled,
             config=cfg,
             stop=stop_requested(ctx),
+            leave_windows=True,
         )
     except (subprocess.TimeoutExpired, processes.Stopped) as exc:
         return ended_result(exc)
     except OSError as exc:
-        return (
-            f"ERROR: could not start the Windows sandbox ({exc}). Turn off "
-            '"Confine commands" in Settings > Tools to run commands unconfined.'
-        )
-    return command_result(proc.returncode, [("stdout", proc.stdout), ("stderr", proc.stderr)])
+        return not_started(exc, cmd, Path(ctx.root), "appcontainer" if enabled else "none")
+    code, said = end_on_windows(cmd, proc.returncode, proc.stdout + proc.stderr)
+    return command_result(
+        code,
+        [("stdout", _without_the_room(proc.stdout)), ("stderr", proc.stderr)],
+        notes=[*said, *left_open(proc)],
+    )
 
 
 # ============================================================================
@@ -752,52 +843,111 @@ def _task_graph(ctx: ToolContext):
     return getattr(ctx, "tasks", None)
 
 
+def _task_details(args: dict, tg: Any) -> tuple[dict, str]:
+    """What a call says about a task besides its title, or what is wrong with it."""
+    details: dict[str, Any] = {
+        key: args[key].strip()
+        for key in ("description", "result", "worktree")
+        if isinstance(args.get(key), str)
+    }
+    if said := args.get("status"):
+        details["status"] = status_of(said)
+        if not details["status"]:
+            states = "pending, active, done, blocked, failed, cancelled"
+            return {}, f"ERROR: status is one of {states}, and not '{said}'"
+    after = []
+    for dep in args.get("deps") or []:
+        # By its title as well. One that isn't there was kept, and nothing ever came after it.
+        found, problem = _which("task", {"id": dep}, _task_items(tg)) if dep else ("", "")
+        if problem:
+            return {}, problem
+        after += [found] if found else []
+    if after or args.get("deps") == []:
+        details["deps"] = after
+    return details, ""
+
+
 def t_task_create(args: dict, ctx: ToolContext) -> str:
     tg = _task_graph(ctx)
     if tg is None:
         return "ERROR: task graph not available"
-    task = tg.create(
-        title=args["title"],
-        description=args.get("description", ""),
-        deps=args.get("deps") or [],
-        parent_id=args.get("parent_id"),
-        worktree=args.get("worktree"),
+    title = " ".join(str(args.get("title") or "").split())
+    if not title:
+        return "ERROR: missing argument 'title': what there is to do"
+    details, problem = _task_details(args, tg)
+    if problem:
+        return problem
+    parent = _which("task", {"id": args.get("parent_id")}, _task_items(tg))[0] or None
+    # Asked a second time, or after the first answer was lost: one task, not two.
+    again = next(
+        (
+            t
+            for t in tg.list()
+            if t.status in OPEN and t.parent_id == parent and t.title.casefold() == title.casefold()
+        ),
+        None,
     )
-    return f"OK: created {task.id}  {task.short()}"
+    if again:
+        tg.update(again.id, **details)
+        return f"OK: created {again.id}  {title}  (it was on the list already)"
+    task = tg.create(
+        title=title,
+        description=details.pop("description", ""),
+        deps=details.pop("deps", []),
+        parent_id=parent,
+        worktree=details.pop("worktree", "") or None,
+    )
+    if details:  # it has begun already, or is over
+        task = tg.update(task.id, **details)
+    return f"OK: created {task.short(about=False)}"
 
 
 def t_task_update(args: dict, ctx: ToolContext) -> str:
     tg = _task_graph(ctx)
     if tg is None:
         return "ERROR: task graph not available"
-    tid = args["id"]
-    changes = {k: v for k, v in args.items() if k != "id"}
-    task = tg.update(tid, **changes)
-    if not task:
-        return f"ERROR: no task with id {tid}"
-    return f"OK: updated {task.short()}"
+    tid, problem = _which("task", args, _task_items(tg))
+    changes, wrong = _task_details(args, tg)
+    if problem or wrong:
+        return problem or wrong
+    # Without an id, the title is what says which one it is.
+    if args.get("id") and str(args.get("title") or "").strip():
+        changes["title"] = " ".join(str(args["title"]).split())
+    if not changes:
+        return "ERROR: nothing to change: give a status, title, description, result or deps"
+    changed = tg.update(tid, **changes)
+    if not changed:
+        return f"ERROR: no task {tid}"
+    return f"OK: {changed.short(about=False)}"
 
 
 def t_task_delete(args: dict, ctx: ToolContext) -> str:
     tg = _task_graph(ctx)
     if tg is None:
         return "ERROR: task graph not available"
-    return "OK: deleted" if tg.delete(args["id"]) else f"ERROR: no task {args['id']}"
+    tid, problem = _which("task", args, _task_items(tg))
+    task = tg.get(tid)
+    if not task or not tg.delete(tid):
+        return problem or f"ERROR: no task {tid}"
+    return f"OK: deleted: {task.title}"
 
 
 def t_task_stop(args: dict, ctx: ToolContext) -> str:
     """End a background job, or mark a task cancelled."""
-    bg = getattr(ctx, "background", None)
-    tid = args["id"]
-    if bg is not None and (job := bg.stop(tid)) is not None:
+    job, problem = job_meant(args, ctx)
+    if job is not None:
+        bg: Any = ctx.background
+        was_running = job.status == "running"
+        job = bg.stop(job.id)
         if job.status == "running":
-            return f"ERROR: {tid} is still running: it did not end when asked to"
-        return f"OK: {tid} is not running any more (it {job.status})\n{job.result}".rstrip()
+            return f"ERROR: {job.id} is still running: it did not end when asked to"
+        return job_told(job, "stopped" if was_running else "")
     tg = _task_graph(ctx)
-    if tg is not None:
-        if tg.update(tid, status="cancelled"):
-            return f"OK: task {tid} marked cancelled"
-    return f"ERROR: no task/job with id {tid}"
+    tid, no_task = _which("task", args, _task_items(tg)) if tg else ("", "")
+    task = tg.update(tid, status="cancelled") if tid else None
+    if task:
+        return f"OK: {task.id}  {task.title}  (cancelled)"
+    return f"{problem}\n{no_task.removeprefix('ERROR: ')}".rstrip()
 
 
 def t_brief(args: dict, ctx: ToolContext) -> str:
@@ -805,7 +955,9 @@ def t_brief(args: dict, ctx: ToolContext) -> str:
     state = getattr(ctx, "state", None)
     if state is None:
         return "ERROR: state not available"
-    op = args.get("op", "set")
+    # Without a text there is nothing to keep, so it is asked for. That call, and any op it didn't
+    # know ("read"), used to put an empty note in the place of the one that was wanted.
+    op = args.get("op") or ("get" if args.get("content") is None else "set")
     name = args["name"]
     if op == "get":
         return state.briefs.get(name, f"(no brief named '{name}')")
@@ -817,6 +969,8 @@ def t_brief(args: dict, ctx: ToolContext) -> str:
         state.briefs.pop(name, None)
         state.update(briefs=dict(state.briefs))
         return f"OK: deleted brief '{name}'"
+    if op != "set":
+        return f"ERROR: unknown op '{op}' (use set, get, list or delete)"
     text = args.get("content") or ""
     state.briefs[name] = text
     state.update(briefs=dict(state.briefs))
@@ -832,13 +986,34 @@ def _teams(ctx: ToolContext):
     return getattr(ctx, "teams", None)
 
 
+def _team_named(args: dict, reg: Any) -> str:
+    """The team a call is about. With a single one there is nothing to choose."""
+    teams = reg.list_teams()
+    if not args.get("team") and len(teams) == 1:
+        return teams[0]
+    if not args.get("team"):
+        raise ToolError("missing argument 'team'. There is: " + (", ".join(teams) or "none yet"))
+    asked = str(args["team"]).strip()
+    return next((team for team in teams if team.casefold() == asked.casefold()), asked)
+
+
+def _teammate_meant(args: dict, reg: Any, key: str = "name") -> tuple[Any, str]:
+    """The teammate a call is about, or what to say."""
+    team = _team_named(args, reg)
+    if not args.get(key):
+        raise ToolError(f"missing argument '{key}': the name of the teammate")
+    tm = reg.get_teammate(team, str(args[key]))
+    there = ", ".join(m.name for m in reg.list_teammates(team)) or "nobody"
+    return tm, "" if tm else f"ERROR: no teammate {args[key]} on {team}. There is: {there}"
+
+
 def t_team_create(args: dict, ctx: ToolContext) -> str:
     reg = _teams(ctx)
     if reg is None:
         return "ERROR: team registry not available"
     name = args["name"]
     reg.create_team(name)
-    return f"OK: team '{name}' ready at {reg.root / name}"
+    return f"OK: {name} is there\n[teammate_create adds somebody to it]"
 
 
 def t_team_delete(args: dict, ctx: ToolContext) -> str:
@@ -871,24 +1046,25 @@ def t_teammate_create(args: dict, ctx: ToolContext) -> str:
     reg = _teams(ctx)
     if reg is None:
         return "ERROR: team registry not available"
-    tm = reg.add_teammate(
-        team=args["team"],
-        name=args["name"],
-        role=args.get("role", ""),
-        skills=args.get("skills") or [],
-    )
-    return f"OK: created teammate {tm.short()}"
+    team, name = _team_named(args, reg), str(args["name"]).strip()
+    role, skills = str(args.get("role") or "").strip(), _as_tag_list(args.get("skills"))
+    if tm := reg.get_teammate(team, name):
+        # Added a second time there were two of that name, and mail went to either.
+        tm.role, tm.skills = role or tm.role, skills or tm.skills
+        reg.update_teammate(tm)
+        return f"OK: {tm.name}  (was on the team {tm.team} already)"
+    reg.add_teammate(team, name, role, skills)
+    return f"OK: {name} is on the team {team} now"
 
 
 def t_teammate_delete(args: dict, ctx: ToolContext) -> str:
     reg = _teams(ctx)
     if reg is None:
         return "ERROR: team registry not available"
-    return (
-        "OK: deleted"
-        if reg.delete_teammate(args["team"], args["name"])
-        else f"ERROR: no teammate {args['name']} on {args['team']}"
-    )
+    tm, problem = _teammate_meant(args, reg)
+    if tm is None or not reg.delete_teammate(tm.team, tm.id):
+        return problem or f"ERROR: {args['name']} could not be removed"
+    return f"OK: {tm.name} is not on the team {tm.team} any more"
 
 
 def t_teammate_list(args: dict, ctx: ToolContext) -> str:
@@ -906,74 +1082,84 @@ def t_send_message(args: dict, ctx: ToolContext) -> str:
     reg = _teams(ctx)
     if reg is None:
         return "ERROR: team registry not available"
-    team = args["team"]
-    to = args["to"]
-    sender = args.get("from", "lead")
-    content = args["content"]
-    kind = args.get("kind", "msg")
-    tm = reg.deliver(team, to, sender, content, kind=kind)
+    content = str(args.get("content") or "").strip()
+    if not content:
+        return "ERROR: missing argument 'content': what to tell the teammate"
+    tm, problem = _teammate_meant(args, reg, "to")
     if tm is None:
-        return f"ERROR: no teammate {to} on team {team}"
-    return f"OK: delivered to {team}/{tm.name}  (inbox now {len(tm.mailbox)})"
+        return problem
+    kind = args.get("kind") or "msg"
+    reg.deliver(tm.team, tm.id, args.get("from") or "lead", content, kind=kind)
+    return (
+        f"OK: {tm.name} has it\n"
+        "[Nobody reads it by itself: coordinator_run has the team work, and brings the answer.]"
+    )
 
 
 def t_inbox(args: dict, ctx: ToolContext) -> str:
     reg = _teams(ctx)
     if reg is None:
         return "ERROR: team registry not available"
-    tm = reg.get_teammate(args["team"], args["name"])
-    if not tm:
-        return f"ERROR: no teammate {args['name']} on {args['team']}"
+    tm, problem = _teammate_meant(args, reg)
+    if tm is None:
+        return problem
     if not tm.mailbox:
         return f"{tm.team}/{tm.name}: inbox empty"
     out = [f"{tm.team}/{tm.name}: {len(tm.mailbox)} message(s)"]
     for i, m in enumerate(tm.mailbox, 1):
-        head = (m.get("content") or "").splitlines()[0][:160]
+        head = (str(m.get("content") or "").splitlines() or [""])[0][:160]
         out.append(f"  {i}. [{m.get('kind', 'msg')}] from {m.get('from', '?')}: {head}")
     return "\n".join(out)
 
 
-def t_coordinator_tick(args: dict, ctx: ToolContext) -> str:
-    engine = getattr(ctx, "engine", None)
-    if engine is None:
+def _team_works(args: dict, ctx: ToolContext, rounds: int, most: int) -> str:
+    """Have the teammates answer their mail, and pass on what they say.
+
+    Of an answer only the first line came back, and of several rounds none: the team had worked,
+    and the chat never heard what it had found.
+    """
+    engine, reg = getattr(ctx, "engine", None), _teams(ctx)
+    if engine is None or reg is None:
         return "ERROR: engine not available"
     from .coordinator import tick as _coordinator_tick
 
-    results = _coordinator_tick(
-        engine,
-        team=args.get("team"),
-        auto_claim=bool(args.get("auto_claim", False)),
-        max_per_teammate=int(args.get("max_per_teammate", 1)),
-    )
+    team = _team_named(args, reg) if args.get("team") else None
+    stopping = getattr(engine, "stopping", None)
+    results: list[Any] = []
+    for _ in range(max(1, rounds)):
+        found = _coordinator_tick(
+            engine,
+            team=team,
+            # Only when it was asked for. The default took any open task there was, "Renew my
+            # passport" from another chat too, and ticked it off once somebody had answered.
+            auto_claim=bool(args.get("auto_claim", False)),
+            max_per_teammate=most,
+            say=ctx.progress or (lambda _: None),
+            stop_asked=stopping,
+        )
+        results += found
+        if not found or any(r.failed for r in found) or (stopping is not None and stopping()):
+            break
     if not results:
-        return "(no teammates with pending mail or claimable tasks)"
-    out = [f"processed {len(results)} teammate(s):"]
-    for r in results:
-        first = r.answer.splitlines()[0][:140] if r.answer else ""
-        claimed = f"  claimed={r.claimed_task_id}" if r.claimed_task_id else ""
-        out.append(f"  - {r.teammate}  inbox={r.inbox_count}{claimed}")
-        if first:
-            out.append(f"      → {first}")
-    return "\n".join(out)
+        return "(no mail for anybody: send_message gives a teammate something to do)"
+    if all(r.failed for r in results):
+        return "\n\n".join(dict.fromkeys(f"{r.answer} ({r.teammate})" for r in results))
+    who = list(dict.fromkeys(r.teammate.partition("/")[2] for r in results if not r.failed))
+    parts = [
+        f"{r.teammate}{' could not answer' if r.failed else ''}:\n"
+        f"{r.answer.removeprefix('ERROR: ')}" + (f"\n\n{r.did}" if r.did else "")
+        for r in results
+    ]
+    return _truncate(f"OK: {', '.join(who)} answered\n" + "\n\n".join(parts))
+
+
+def t_coordinator_tick(args: dict, ctx: ToolContext) -> str:
+    return _team_works(args, ctx, 1, int(args.get("max_per_teammate") or 1))
 
 
 def t_coordinator_run(args: dict, ctx: ToolContext) -> str:
     """Tick repeatedly until everyone is idle (or `max_rounds` reached)."""
-    engine = getattr(ctx, "engine", None)
-    if engine is None:
-        return "ERROR: engine not available"
-    from .coordinator import tick as _coordinator_tick
-
-    max_rounds = int(args.get("max_rounds", 5))
-    auto_claim = bool(args.get("auto_claim", True))
-    team = args.get("team")
-    rounds: list[str] = []
-    for r in range(1, max_rounds + 1):
-        results = _coordinator_tick(engine, team=team, auto_claim=auto_claim)
-        if not results:
-            break
-        rounds.append(f"round {r}: processed {len(results)} teammate(s)")
-    return "\n".join(rounds) if rounds else "(idle — nothing to do)"
+    return _team_works(args, ctx, int(args.get("max_rounds") or 5), 1)
 
 
 # ============================================================================
@@ -1192,7 +1378,7 @@ CODING_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "task_create",
-            "description": "Create a persistent task with status tracking and optional dependencies. Returns the new task id (e.g. t9f3e2c1).",
+            "description": "Note down a step of a longer project of yours, for other chats too. deps: the tasks that come first. What the user has to do goes to reminder_add.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1273,7 +1459,7 @@ CODING_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "team_create",
-            "description": "Create a persistent team (a directory of long-lived teammate personas).",
+            "description": "Create a team: helpers that stay, each with a role, and remember what you wrote to them.",
             "parameters": {
                 "type": "object",
                 "properties": {"name": {"type": "string"}},
@@ -1305,7 +1491,7 @@ CODING_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "teammate_create",
-            "description": "Add a teammate to a team. `role` is appended to the system prompt for that teammate; `skills` are tags used by the coordinator's auto-claim.",
+            "description": "Add a teammate to a team. role: who it is and how it works. skills: the kinds of tasks it takes.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1345,7 +1531,7 @@ CODING_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "send_message",
-            "description": "Send a message to a teammate's inbox (request-response protocol). Recipient processes mail next coordinator_tick / coordinator_run.",
+            "description": "Give a teammate something to do. It works on it when you call coordinator_run.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1378,7 +1564,7 @@ CODING_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "coordinator_tick",
-            "description": "One coordinator tick: process every teammate's mailbox by spawning a sub-agent. With auto_claim=true, idle teammates also pick up matching pending tasks from the task graph.",
+            "description": "Like coordinator_run, but one message for each teammate.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1396,7 +1582,7 @@ CODING_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "coordinator_run",
-            "description": "Tick the coordinator repeatedly until no teammate has work (or max_rounds is reached).",
+            "description": "Have the team work until nobody has mail left, and get their answers. auto_claim=true: also on open tasks from task_list.",
             "parameters": {
                 "type": "object",
                 "properties": {

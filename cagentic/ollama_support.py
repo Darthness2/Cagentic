@@ -22,6 +22,7 @@ and version of Ollama, and `installed_problem` is the question for every list of
 
 from __future__ import annotations
 
+import copy
 import functools
 import hashlib
 import json
@@ -32,8 +33,7 @@ import struct
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
-from types import SimpleNamespace
+from contextlib import contextmanager, suppress
 from typing import Any
 
 from . import storage
@@ -176,6 +176,31 @@ def _probe_format(client: Any, packed: int) -> bool | None:
         return None if refusal else True
 
 
+class _Once:
+    """What `storage` holds, read once for a whole list of models."""
+
+    def __init__(self) -> None:
+        self._all = functools.cache(self._read)
+
+    @staticmethod
+    def _read(namespace: str) -> dict[str, Any]:
+        found = {}
+        for key, text in storage.texts(namespace):
+            with suppress(ValueError):  # a damaged record says nothing, as in `storage.get`
+                found[key] = json.loads(text)
+        return found
+
+    def get(self, namespace: str, key: str) -> Any:
+        return self._all(namespace).get(key)
+
+    def list_values(self, namespace: str) -> list[Any]:
+        return list(self._all(namespace).values())
+
+
+def _kept(client: Any) -> Any:
+    return getattr(client, "kept", storage)
+
+
 def _answer(client: Any, namespace: str, what: Any, ask: Callable | None) -> bool | None:
     """What *ask* finds out about *what*, kept until Ollama's version changes. Without *ask* it is
     only looked up.
@@ -184,7 +209,7 @@ def _answer(client: Any, namespace: str, what: Any, ask: Callable | None) -> boo
     """
     try:
         key = f"{getattr(client, 'host', '')} {_version(client)} {what}"
-        known = storage.get(namespace, key)
+        known = _kept(client).get(namespace, key)
         if ask is None or isinstance(known, dict):
             return bool(known.get("runs")) if isinstance(known, dict) else None
         with _lock:
@@ -348,9 +373,9 @@ def installed_problem(
     found out is asked of Ollama, unless *ask* is off: it answers that behind a load it is busy with.
     """
     try:
-        failure = storage.get(_MODEL_NAMESPACE, model)
+        failure = _kept(client).get(_MODEL_NAMESPACE, model)
         if digest and not (isinstance(failure, dict) and failure.get("digest") in ("", None)):
-            kept = [f for f in storage.list_values(_MODEL_NAMESPACE) if isinstance(f, dict)]
+            kept = [f for f in _kept(client).list_values(_MODEL_NAMESPACE) if isinstance(f, dict)]
             failure = next((f for f in kept if f.get("digest") == digest), None)
         if isinstance(failure, dict) and failure.get("version") == _version(client):
             return str(failure.get("reason") or "")
@@ -368,8 +393,13 @@ def listed_problem(client: Any, listed: dict, *, ask: bool = True) -> str:
     return installed_problem(client, name, family, str(listed.get("digest") or ""), ask=ask)
 
 
-def known_problems(client: Any, listed: list[dict]) -> list[str]:
-    """What is known against each of these models. Ollama is asked for its version, no more."""
+def known_problems(client: Any, listed: list[dict], *, ask: bool = False) -> list[str]:
+    """What is known against each of these models. Ollama is asked for its version, no more; with
+    *ask* also about what nobody has asked it before.
+
+    Each model on its own was two or three looks into the database: 514 of them for 204 models, a
+    quarter of a second for every list, and more on Windows (Dec 2026).
+    """
 
     @functools.cache
     def version() -> tuple[int, ...]:
@@ -378,5 +408,6 @@ def known_problems(client: Any, listed: list[dict]) -> list[str]:
         except OllamaError:
             return ()
 
-    told = SimpleNamespace(host=getattr(client, "host", ""), version=version)
-    return [listed_problem(told, m, ask=False) for m in listed]
+    one = copy.copy(client)
+    one.version, one.kept = version, _Once()
+    return [listed_problem(one, m, ask=ask) for m in listed]

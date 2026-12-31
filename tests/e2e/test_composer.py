@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -22,6 +23,7 @@ sync_api = pytest.importorskip("playwright.sync_api")
 from cagentic import gateway as gateway_module  # noqa: E402
 from cagentic import sessions  # noqa: E402
 from cagentic.agent import Agent  # noqa: E402
+from cagentic.engine import QueryEngine  # noqa: E402
 from cagentic.gateway import Gateway  # noqa: E402
 from cagentic.ollama_client import OllamaError  # noqa: E402
 
@@ -346,21 +348,55 @@ def test_a_message_stopped_while_it_waited_stays_in_the_chat(page, app):
     assert until(lambda: saved(gw)[2:4] == ["quiet", "slow after stop"])
 
 
-def test_stop_never_sends_the_waiting_message(page):
+@pytest.mark.parametrize("on_its_way", [False, True], ids=["reply-begun", "message-on-its-way"])
+def test_stop_never_sends_the_waiting_message(page, on_its_way):
     # The page told the gateway first and let go of the reply after that. A reply that ended by
-    # itself in between sent the waiting message, and Stop then cut off its answer.
+    # itself in between sent the waiting message, and Stop then cut off its answer. It still did
+    # when Stop was pressed before the gateway had said that it has the message.
     say(page, "hello")
+    page.evaluate(
+        "hold => { const f = window.fetch; window.fetch = async (u, o) => {"
+        " if (String(u).includes('/api/abort')) await new Promise(r => setTimeout(r, 2500));"
+        " const got = await f(u, o);"
+        " if (hold && u === '/api/chat') { hold = false;"
+        " await new Promise(r => { window.letItIn = r; }); }"
+        " return got; }; }",
+        on_its_way,
+    )
     start(page, "quiet")
     say(page, "waiting", wait=False)
-    page.evaluate(
-        "() => { const f = window.fetch; window.fetch = (u, o) => String(u).includes('/api/abort')"
-        " ? new Promise(r => setTimeout(() => r(f(u, o)), 2500)) : f(u, o); }"
-    )
+    if on_its_way:
+        assert until(lambda: page.evaluate("!!window.letItIn"))
     page.click("#stopBtn")
+    if on_its_way:
+        page.evaluate("letItIn()")
     assert until(lambda: not busy(page))
     time.sleep(0.5)
     assert page.input_value("#input") == "waiting"
-    assert rows(page) == ["hello", "re: hello", "quiet"]
+    # The answer was done before the Stop got there: it is in the chat, and so it is shown.
+    assert rows(page) == ["hello", "re: hello", "quiet", "re: quiet"]
+
+
+def test_a_waiting_message_that_comes_back_brings_the_keyboard_along(page):
+    # Esc put it back in the box, and the keyboard stayed on what had been clicked last: Enter
+    # folded the model's thoughts again instead of sending it.
+    say(page, "hello")
+    clicked = "document.querySelector('.msg-row button').focus()"
+    start(page, "quiet")
+    say(page, "waiting", wait=False)
+    page.evaluate(clicked)
+    page.keyboard.press("Escape")
+    assert until(lambda: page.input_value("#input") == "waiting")
+    assert page.evaluate("document.activeElement.id") == "input"
+
+    # Not from under somebody who types somewhere else.
+    page.fill("#input", "")
+    start(page, "quiet")
+    say(page, "waiting", wait=False)
+    page.click("#modelSwitch")
+    page.evaluate("abortGeneration()")
+    assert until(lambda: page.input_value("#input") == "waiting")
+    assert page.evaluate("document.activeElement.id") == "mmSearch"
 
 
 # -- attachments, long messages and double clicks ----------------------------------
@@ -387,12 +423,58 @@ def test_a_refused_file_says_why_and_does_not_hold_up_the_message(page, app):
     assert saved(gw)[:2] == ["hello", "re: hello"]
 
 
+def test_enter_sends_after_a_file_was_added(page):
+    """The keyboard stayed on the paper clip, so Enter opened the file window once more and the
+    message stayed where it was."""
+    page.fill("#input", "look at this")
+    with page.expect_file_chooser() as window:
+        page.click("#attachBtn")
+    window.value.set_files([{"name": "n.txt", "mimeType": "text/plain", "buffer": b"hello"}])
+    assert until(lambda: "n.txt" in attached(page))
+    assert until(lambda: not page.query_selector(".attach-chip.pending"))
+    page.keyboard.press("Enter")
+    assert until(lambda: len(rows(page)) == 2 and not busy(page)), rows(page)
+    assert rows(page)[0].startswith("look at this")
+
+
+def test_a_damaged_picture_is_called_damaged(page):
+    # A small one was sent, for the model to trip over. One above 8 MB was "larger than 8 MB".
+    for size in (2_000, 9 * 1024 * 1024):
+        noise = {"name": f"{size}.jpg", "mimeType": "image/jpeg", "buffer": b"\xff\xd8" * size}
+        page.set_input_files("#fileInput", files=[noise])
+        assert until(lambda: "The file is damaged" in attached(page))
+        page.click("#attachBar .ac-x")
+        assert until(lambda: attached(page) == "")
+
+
 PIXEL = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 )
 
 
-def test_a_sent_picture_is_shown_now_and_after_a_reload(page):
+def test_the_question_put_beside_a_file_makes_room_for_your_own(page):
+    """ "Ask about a file" wrote "Summarize this file" with the cursor behind it, and the question
+    that people then typed went out as "Summarize this fileWhen is the rent due?"."""
+    for typed, sent in (
+        ("When is the rent due?", "When is the rent due?"),
+        ("", "Summarize this file"),
+    ):
+        page.evaluate("newChat()")
+        with page.expect_file_chooser() as window:
+            page.click("#starterPromptList .qcard:has-text('Ask about a file')")
+        file = {"name": "contract.txt", "mimeType": "text/plain", "buffer": b"on the third"}
+        window.value.set_files(files=[file])
+        assert until(lambda: "contract.txt" in attached(page))
+        assert until(lambda: not page.query_selector(".attach-chip.pending"))
+        page.keyboard.type(typed)
+        page.keyboard.press("Enter")
+        page.wait_for_selector(".msg-row.user")
+        assert page.locator(".user-message-text").all_inner_texts() == [sent]
+        assert until(lambda: not busy(page))
+
+
+def test_a_sent_picture_is_shown_now_and_after_a_reload(page, monkeypatch):
+    monkeypatch.setattr(QueryEngine, "sees_pictures", lambda *_: False)
     page.set_input_files(
         "#fileInput",
         files=[{"name": "tatil fotoğrafı.png", "mimeType": "image/png", "buffer": PIXEL}],
@@ -401,9 +483,72 @@ def test_a_sent_picture_is_shown_now_and_after_a_reload(page):
     say(page, "look")
     shown = ".user-picture img[alt='tatil fotoğrafı.png']"
     assert until(lambda: page.query_selector(shown))
+    # That the model didn't see it, and the way out, were gone when the chat was opened again.
+    why = "() => [...document.querySelectorAll('.note-row')].map(n => n.innerText.split('\\n'))"
+    page.wait_for_selector(".note-row")
+    told = page.evaluate(why)
+    assert "can't see pictures" in told[0][0] and told[0][-1] == "Choose one that can"
+    page.wait_for_selector("#stopBtn", state="hidden")
     page.reload()
     page.wait_for_selector("#input:enabled")
-    assert until(lambda: page.query_selector(shown))
+    assert until(lambda: page.query_selector(shown)) and page.evaluate(why) == told
+    page.click(".note-act")
+    page.wait_for_selector("#modelMenu:not(.hidden)")
+
+
+def add_pictures(pg, **files: bytes) -> list[dict]:
+    """Add files by hand and wait for them; `name_ext` is the file name.ext."""
+    named = {name.replace("_", "."): data for name, data in files.items()}
+    pg.set_input_files(
+        "#fileInput",
+        files=[{"name": n, "mimeType": "image/any", "buffer": data} for n, data in named.items()],
+    )
+    assert until(lambda: pg.evaluate("_attachments.length&&_attachments.every(a=>!a.pending)"), 30)
+    return pg.evaluate("_attachments.map(({name,path,error})=>({name,path,error}))")
+
+
+def test_a_photo_from_a_phone_is_made_smaller_and_stays_upright(page, app):
+    """It was refused for its 8 MB. A phone keeps a photo lying on its side and says so in it."""
+    _gw, workspace = app
+    drawn = page.evaluate(
+        """()=>{ const c=document.createElement('canvas'); c.width=3000; c.height=2000;
+        const g=c.getContext('2d'), d=g.createImageData(3000,2000);
+        for(let i=0;i<d.data.length;i+=4){ const left=i/4%3000<1500, n=Math.random()*120;
+          d.data[i]=left?255:n; d.data[i+1]=n; d.data[i+2]=left?n:255; d.data[i+3]=255; }
+        g.putImageData(d,0,0); return c.toDataURL('image/jpeg',1).split(',')[1]; }"""
+    )
+    photo = base64.b64decode(drawn)
+    # "Turn me to the right": the red half, on the left as it is stored, belongs at the top.
+    turned = b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0"
+    photo = photo[:2] + b"\xff\xe1" + (len(turned) + 2).to_bytes(2, "big") + turned + photo[2:]
+    assert len(photo) > 8 * 1024 * 1024
+    [sent] = add_pictures(page, beach_JPG=photo)
+    assert sent["name"] == "beach.jpg" and not sent["error"]
+    data = (workspace / sent["path"]).read_bytes()
+    assert len(data) < 4 * 1024 * 1024
+    seen = page.evaluate(
+        """async b=>{ const i=new Image(); i.src='data:image/jpeg;base64,'+b; await i.decode();
+        const c=document.createElement('canvas'), g=c.getContext('2d'); c.width=1; c.height=2;
+        g.drawImage(i,0,0,1,2); const [r,,b1,,r2,,b2]=g.getImageData(0,0,1,2).data;
+        return {w:i.naturalWidth,h:i.naturalHeight,redAbove:r>b1,blueBelow:b2>r2}; }""",
+        base64.b64encode(data).decode(),
+    )
+    assert seen == {"w": 1582, "h": 2372, "redAbove": True, "blueBelow": True}
+
+
+def test_other_pictures_stay_as_they_are_or_become_one_a_model_knows(page, app):
+    _gw, workspace = app
+    # One white pixel, the way Paint keeps it.
+    bmp = b"BM:\0\0\0\0\0\0\0" + b"6\0\0\0(\0\0\0\x01\0\0\0\x01\0\0\0\x01\0\x18\0"
+    bmp += b"\0" * 24 + b"\xff\xff\xff\0"
+    small, paint, iphone = add_pictures(
+        page, lamp_png=PIXEL, paint_bmp=bmp, holiday_heic=b"\0\0\0\x18ftypheic" + b"\0" * 40
+    )
+    assert (workspace / small["path"]).read_bytes() == PIXEL
+    assert (workspace / paint["path"]).read_bytes()[:3] == b"\xff\xd8\xff"
+    assert paint["name"] == "paint.jpg"
+    # Chrome can't read what an iPhone writes. Where the window can (a Mac), it goes along.
+    assert "save it as a JPEG" in iphone["error"] and "holiday.heic" in attached(page)
 
 
 def test_what_was_sent_can_be_opened_again(page):
@@ -498,6 +643,21 @@ def test_a_double_click_on_the_pencil_opens_the_editor_and_sends_nothing(page, a
     page.keyboard.type(" again")
     assert page.input_value(".edit-area") == "hello again"
     assert len(gw.engine.client.requests) == 1
+
+
+def test_esc_goes_back_to_where_the_editor_was_opened_from(page):
+    # After the arrow up it left the cursor on the pencil, and what was typed next went nowhere.
+    say(page, "hello")
+    page.press("#input", "ArrowUp")
+    page.wait_for_selector(".edit-area:focus")
+    page.keyboard.press("Escape")
+    page.keyboard.type("next")
+    assert page.input_value("#input") == "next"
+    page.hover(".msg-row.user")
+    page.click('[data-act="edit"]')
+    page.wait_for_selector(".edit-area:focus")
+    page.keyboard.press("Escape")
+    assert page.evaluate("document.activeElement.dataset.act") == "edit"
 
 
 def test_a_double_click_on_send_does_not_stop_the_reply(page):
@@ -739,6 +899,27 @@ def test_dictation_follows_the_browser_language_and_ends_with_the_message(app):
         browser.close()
 
 
+def test_voice_input_that_fails_in_the_windows_app_shows_another_way(app):
+    # "Voice input couldn't reach the speech service." came with every click there.
+    exe = os.environ.get("CAGENTIC_E2E_CHROMIUM") or None
+    with sync_api.sync_playwright() as p:
+        browser = p.chromium.launch(executable_path=exe)
+        page = browser.new_page()
+        page.add_init_script(
+            "Object.defineProperty(navigator, 'platform', {get: () => 'Win32'});"
+            "window.webkitSpeechRecognition = window.SpeechRecognition = class {"
+            " start() { this.onstart(); this.onerror({error: 'network'}); this.onend(); } };"
+        )
+        for shell, words in (("desktop", "the Windows key and H"), ("", "couldn’t reach")):
+            page.goto(f"http://127.0.0.1:{app[0].port}/?shell={shell}")
+            page.wait_for_selector("#input:enabled")
+            page.click("#micBtn")
+            sync_api.expect(page.locator("#appToast.show")).to_contain_text(words)
+            if shell:  # that writes where the cursor is
+                assert page.evaluate("document.activeElement.id") == "input"
+        browser.close()
+
+
 # -- when something is slow or gone -------------------------------------------------
 
 
@@ -770,10 +951,20 @@ def test_after_a_restart_the_page_says_to_reload(page, app):
     # Every action failed with "(403)": the token is a new one each time the app starts.
     gw, _workspace = app
     say(page, "hello")
+    # It didn't answer, and then it was there again: one of the two is said.
+    page.route("**/api/bootstrap*", lambda route: route.abort())
+    page.evaluate("reconcileCurrent()")
+    page.wait_for_selector(".note-row.err:has-text('responding')")
+    page.unroute("**/api/bootstrap*")
     gw.token = "made anew"
+    page.evaluate("reconcileCurrent()")
+    page.wait_for_selector(".note-row.err:has-text('was restarted')")
+    assert page.locator(".note-row.err").count() == 1
+    page.evaluate("setBootReady(true)")
     page.fill("#input", "still there?")
     page.press("#input", "Enter")
-    page.click(".note-row.err button:has-text('Reload')")
+    with page.expect_navigation():
+        page.click(".note-row.err button:has-text('Reload')")
     page.wait_for_selector("#input:enabled")
     # Kept with the chat it was written in.
     page.evaluate(f"loadChat('{gw.session['id']}')")
@@ -789,9 +980,29 @@ def test_a_refused_message_is_not_lost_with_the_page(page, app):
     page.evaluate("() => { Response.prototype.json = () => new Promise(() => {}); }")
     page.fill("#input", "Is it still raining?")
     page.press("#input", "Enter")
-    page.click(".note-row.err button:has-text('Reload')")
+    with page.expect_navigation():
+        page.click(".note-row.err button:has-text('Reload')")
     page.wait_for_selector("#input:enabled")
     assert until(lambda: page.input_value("#input") == "Is it still raining?")
+
+
+def test_a_message_that_a_hook_stopped_is_back_in_the_box(page, app):
+    # It stood in the chat as if it had been sent, with "Try another model" under it, and was gone
+    # after a reload.
+    gw, _workspace = app
+    say(page, "one")
+    guard = (
+        f'"{sys.executable}" -c "import sys; sys.stderr.write(\'No names, please\'); sys.exit(2)"'
+    )
+    gw.config["hooks"] = {"UserPromptSubmit": [{"command": guard}]}
+    page.fill("#input", "Write to Ada")
+    page.press("#input", "Enter")
+    assert until(lambda: page.is_visible(".note-row.err"))
+    said = "Couldn\u2019t send your message. Your hook stopped this message: No names, please. "
+    assert page.inner_text(".note-row.err") == said + "What you wrote is back in the box."
+    assert until(lambda: page.input_value("#input") == "Write to Ada")
+    assert rows(page) == ["one", "re: one"]
+    assert saved(gw) == ["one", "re: one"]
 
 
 def test_a_link_from_another_program_lands_in_the_message(page) -> None:

@@ -374,6 +374,42 @@ def test_ollama_is_asked_to_refuse_instead_of_cutting_in_silence(chat, monkeypat
     assert len(json.dumps(bodies[1])) < len(json.dumps(bodies[0]))
 
 
+def test_a_reply_is_never_longer_than_the_context(monkeypatch):
+    """Ollama doesn't end it there. It throws away the older half of what the model has read, the
+    question with it, and "Hello, Hello, Hello" went on for ever."""
+    from cagentic import ollama_client
+
+    bodies = []
+
+    class Reply:
+        status_code, text = 200, "{}"
+
+        def json(self):
+            return {"message": {"role": "assistant", "content": "Hello."}}
+
+    def post(_url, json=None, **_kwargs):
+        bodies.append(json)
+        return Reply()
+
+    monkeypatch.setattr(ollama_client.hang_up, "post", post)
+    monkeypatch.setattr(ollama_client.OllamaClient, "_template", lambda *_: None)
+    client = ollama_client.OllamaClient("http://127.0.0.1:1", num_ctx=32768)
+    small = (client.host, ollama_client.model_key("small"))
+    facts = {"can": ["completion"], "context": 8192, "asked": True}
+    monkeypatch.setattr(ollama_client, "_FACTS", {small: facts})
+
+    def longest(model: str, **more) -> int | None:
+        client.chat(model, [{"role": "user", "content": "Say hello in one word."}], **more)
+        return bodies[-1]["options"].get("num_predict")
+
+    assert (longest("small"), longest("big")) == (8192, 32768)
+    # Whoever asks for a few words has a limit of their own, and so has the other side of a cloud
+    # model: it takes ours for the most it may write, and refuses more than the model can.
+    assert (longest("big", options={"num_predict": 5}), longest("glm:cloud")) == (5, None)
+    client.num_predict = 300
+    assert (longest("small"), longest("glm:cloud")) == (300, 300)
+
+
 def test_a_paste_that_needs_a_second_cut_is_announced_once(chat):
     refusal = OllamaError("request (9000 tokens) exceeds the available context size (8192 tokens)")
     engine = chat(Model(refusal, "Fine."))

@@ -12,9 +12,12 @@ from __future__ import annotations
 
 import base64
 import os
+import re
 import socket
 import threading
 import time
+from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -54,6 +57,7 @@ class Ollama:
         self.loading = 0.0  # seconds a load takes
         self.refuses = ""  # why a load fails
         self.script = ScriptedClient()  # what it answers in a chat
+        self.read: list[list[dict]] = []  # what it read before there was a message
 
     def _answers(self) -> None:
         if not self.up:
@@ -114,6 +118,9 @@ def ollama(monkeypatch) -> Ollama:
     monkeypatch.setattr(OllamaClient, "model_limits", lambda _s, m: pretend.limits(m))
     monkeypatch.setattr(OllamaClient, "delete_model", lambda _s, m: pretend.names.remove(m))
     monkeypatch.setattr(OllamaClient, "model_vram_status", lambda _s, m: pretend.inside.get(m))
+    monkeypatch.setattr(
+        OllamaClient, "read_ahead", lambda _s, messages, **_k: pretend.read.append(messages)
+    )
     script = pretend.script
     for name in ("chat", "chat_stream", "chat_stream_assembled"):
         monkeypatch.setattr(
@@ -129,6 +136,9 @@ def gw(tmp_path, monkeypatch, ollama):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(gateway_module, "_warm_model_cache", lambda _cfg: None)
     monkeypatch.setattr(providers, "_MODEL_CACHE", {})
+    monkeypatch.setattr(
+        providers, "_OLLAMA_LIST", ("", None)
+    )  # nor the last list for the next file
     workspace = tmp_path / "work"
     workspace.mkdir()
     monkeypatch.setenv("CAGENTIC_WORKSPACE_ROOTS", str(workspace))
@@ -206,6 +216,20 @@ def slowly(pg, path: str, seconds: float, times: int = 1) -> None:
         route.fulfill(response=answer)
 
     pg.route(path, handle)
+
+
+def held(pg, path: str) -> Callable[[], None]:
+    """Answers of *path* wait for the returned function; the gateway acts on them at once."""
+    go: list[bool] = []
+
+    def handle(route):
+        answer = route.fetch()
+        while not go:
+            pg.wait_for_timeout(20)
+        route.fulfill(response=answer)
+
+    pg.route(path, handle)
+    return lambda: go.append(True)
 
 
 # -- the header says which model answers -------------------------------------------------------
@@ -316,6 +340,35 @@ def answering(monkeypatch, ollama) -> list[str]:
     return asked
 
 
+def test_the_model_reads_the_chat_while_you_write(gw, pg, ollama) -> None:
+    """It began with Send: on a slow computer the first word came a minute later."""
+    read = ollama.read
+
+    def has_read(times: int) -> bool:
+        for _ in range(100):
+            if len(read) >= times:
+                break
+            pg.wait_for_timeout(20)
+        pg.wait_for_timeout(200)  # and no more often than that
+        return len(read) == times
+
+    pg.type("#input", "Hel")  # which loads the model, and then there is something to read
+    assert has_read(1)
+    pg.type("#input", "lo")
+    assert has_read(1)
+    pg.keyboard.press("Enter")
+    expect(pg.locator(".msg-row.assistant .msg-actions")).to_have_count(1)
+    pg.type("#input", "And now?")
+    assert has_read(2)
+    assert [m["role"] for m in read[1]] == ["system", "user", "assistant", "user"]
+    # A chat it may not have read yet, also when a message was begun in the other one.
+    pg.evaluate("newChat()")
+    until(pg, "!document.querySelector('.msg-row')&&!state.creatingChat")
+    pg.type("#input", "Something else")
+    assert has_read(3)
+    assert [m["role"] for m in read[2]] == ["system", "user"]
+
+
 def test_a_message_sent_right_after_a_choice_is_for_the_model_just_chosen(
     gw, pg, ollama, monkeypatch
 ) -> None:
@@ -336,6 +389,53 @@ def test_a_message_sent_right_after_a_choice_is_for_the_model_just_chosen(
     expect(pg.locator(".msg-body").last).to_contain_text("Hello from the fake model")
     assert asked == [LLAMA]
     assert not pg.locator("#appToast.show").count()
+
+
+def test_a_chat_says_before_it_leaves_this_computer(gw, pg, ollama, monkeypatch) -> None:
+    # Every message goes with all those before it, so the first one to a cloud model sends the whole
+    # chat away. "Cloud" beside the new name was all there was to tell.
+    build = gateway_module._build_client
+    monkeypatch.setattr(
+        gateway_module,
+        "_build_client",
+        lambda cfg, provider: ollama.script if provider == "anthropic" else build(cfg, provider),
+    )
+    note, claude = pg.locator("#cloudNote"), "switchModel('anthropic:claude-opus-4-8')"
+    says = "With your next message, all of this chat goes to Anthropic. Stay with Qwen3 0.6B"
+
+    def say(text: str, replies: int) -> None:
+        pg.fill("#input", text)
+        pg.keyboard.press("Enter")
+        expect(note).to_be_hidden()  # it was said, and is on its way now
+        expect(pg.locator(".msg-row.assistant .done-stats")).to_have_count(replies)
+
+    say("Something private", 1)
+    pg.evaluate(claude)
+    expect(note).to_have_text(says)
+    pg.click("#cloudNote button")
+    expect(pg.locator("#msName")).to_have_text("Qwen3 0.6B")
+    expect(note).to_be_hidden()
+
+    pg.evaluate(claude)
+    expect(note).to_have_text(says)
+    until(
+        pg, "!mm.switching"
+    )  # a page that goes before the app has heard of a choice takes it along
+    pg.reload()  # nothing has been sent yet
+    expect(note).to_have_text(says)
+    say("Go on", 2)
+    expect(note).to_be_hidden()
+    pg.reload()
+    expect(pg.locator(".msg-row.assistant")).to_have_count(2)
+    expect(note).to_be_hidden()  # Anthropic has it, so there is nothing left to say
+
+    pg.evaluate(f"switchModel('{QWEN}')")
+    say("Between us", 3)
+    pg.evaluate(claude)
+    expect(note).to_have_text(says)
+    pg.click("#sidebarNewChatBtn")
+    expect(pg.locator(".j-empty")).to_be_visible()
+    expect(note).to_be_hidden()
 
 
 def test_a_message_for_a_model_that_cant_be_had_goes_to_no_other(
@@ -378,6 +478,18 @@ def test_another_model_chosen_while_a_message_waits_answers_that_message(
     assert asked == [LLAMA]
 
 
+def test_a_model_that_answers_again_at_once_is_not_said_to_wait(gw, pg) -> None:
+    # "Choose one that can", under a picture the model couldn't see, has the message answered again.
+    # "SmolVLM will answer your next message" stood over it while that was already going on.
+    pg.evaluate("""() => { state.busy=true; loadModel=()=>{}; chooseModel=async()=>({later:true});
+      mm.then=()=>{ window._again=true; }; }""")
+    pg.evaluate("m => switchModel(m)", LLAMA)
+    assert pg.evaluate("window._again") is True
+    assert not pg.locator("#appToast.show").count()
+    pg.evaluate("m => switchModel(m)", LLAMA)  # chosen in the menu, for what is asked next
+    expect(pg.locator("#appToast.show")).to_contain_text("will answer your next message")
+
+
 def test_the_header_and_the_chat_count_the_same_seconds(gw, pg, ollama) -> None:
     # One load, two clocks: "Loading 7s" at the top and "8s" beside the message that waited for it.
     ollama.loading = 3.5
@@ -394,6 +506,20 @@ def test_the_header_and_the_chat_count_the_same_seconds(gw, pg, ollama) -> None:
     )
     assert len(seen) > 10
     assert [pair for pair in seen if pair[0] != pair[1]] == []
+
+
+def test_the_header_stops_counting_when_the_load_is_stopped(gw, pg, ollama) -> None:
+    # "This reply was stopped." stood in the chat, and "Loading 2s" above it for up to a second more.
+    ollama.loading = 3
+    pg.evaluate("() => { warmModel = () => {}; }")  # the message begins the load, not the typing
+    pg.fill("#input", "hi")
+    pg.press("#input", "Enter")
+    until(pg, "/^Loading/.test(msState.textContent)")
+    pg.evaluate("() => { memEvery = () => 60000; clearTimeout(mem.timer); }")  # no look by itself
+    pg.click("#stopBtn")
+
+    until(pg, "!/^Loading/.test(msState.textContent)")
+    expect(pg.locator("#log")).to_contain_text("This reply was stopped.")
 
 
 def test_a_choice_that_fails_goes_back_and_says_why(gw, pg, monkeypatch) -> None:
@@ -423,6 +549,186 @@ def test_the_page_follows_a_switch_made_somewhere_else(gw, pg) -> None:
     pg.press("#input", "Enter")
     pg.wait_for_selector(".msg-body:has-text('Hello from the fake model.')")
     expect(pg.locator("#msName")).to_have_text("Gemma 3 4B")
+
+
+def test_two_windows_on_two_chats_keep_the_models_of_their_chats(gw, pg) -> None:
+    # A choice went to the chat that some window had opened last. The header here named the new
+    # model, the old one answered, and any look at the list brought the other chat's name up here.
+    def say(page) -> None:
+        page.fill("#input", "hi there")
+        page.press("#input", "Enter")
+        page.wait_for_selector(".msg-body:has-text('Hello from the fake model.')")
+
+    say(pg)
+    other = pg.context.browser.new_page()
+    other.goto(pg.url)
+    other.wait_for_selector("#modelSwitch:enabled")
+    other.click("#sidebarNewChatBtn")
+    until(other, "!document.querySelector('.msg-row')")
+    say(other)
+    here, there = (page.evaluate("state.currentId") for page in (pg, other))
+    assert here != there
+
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    until(pg, "!mm.switching")
+    assert gw.shown_chat(here).spec == LLAMA
+    assert gw.shown_chat(there).spec == QWEN
+
+    for page, name in ((other, "Qwen3 0.6B"), (pg, "Llama 3.2 3B"), (other, "Qwen3 0.6B")):
+        page.evaluate("loadModelCatalog().then(mbRefreshSettings)")
+        assert page.inner_text("#msName") == name
+        with page.expect_response("**/api/chats/shown"):
+            page.evaluate("dispatchEvent(new Event('focus'))")  # somebody goes on in this window
+        until(page, "!_asking.size")
+        assert page.inner_text("#msName") == name
+        assert gw._model_spec == page.evaluate("state.settings.model")
+
+
+def two_chats(pg) -> list[str]:
+    """Two chats with a message each, the second one open."""
+    chats = []
+    for _ in range(2):
+        pg.click("#sidebarNewChatBtn")
+        until(pg, "!document.querySelector('.msg-row')&&!state.creatingChat")
+        pg.fill("#input", "hi there")
+        pg.press("#input", "Enter")
+        pg.wait_for_selector(".msg-body:has-text('Hello from the fake model.')")
+        chats.append(pg.evaluate("state.currentId"))
+    return chats
+
+
+def test_a_choice_stays_with_its_chat_when_another_one_is_opened_at_once(gw, pg, ollama) -> None:
+    # The chat opened meanwhile got the name of the choice in its header and its own model as the
+    # one that answers, and that one was put into memory as if it had been chosen.
+    one, two = two_chats(pg)
+    ollama.inside.clear()
+    pg.evaluate("memPoll()")
+    taken = held(pg, "**/api/model")
+
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    pg.click(f'.chat-item-j[data-id="{one}"] .ci-title')
+    until(pg, f"state.currentId === '{one}'")
+    assert pg.inner_text("#msName") == "Qwen3 0.6B"
+    taken()
+    until(pg, "!mm.switching")
+    pg.wait_for_timeout(100)
+    assert pg.inner_text("#msName") == "Qwen3 0.6B"
+    assert (gw.shown_chat(one).spec, gw.shown_chat(two).spec) == (QWEN, LLAMA)
+    assert QWEN not in ollama.inside
+
+
+@pytest.mark.parametrize("opened", ["another chat", "a new chat"])
+def test_a_choice_right_after_a_click_on_another_chat_is_for_that_one(gw, pg, opened) -> None:
+    one, two = two_chats(pg)
+    arrives = held(pg, "**/api/chats/load" if opened == "another chat" else "**/api/chats/new")
+    if opened == "another chat":
+        pg.click(f'.chat-item-j[data-id="{one}"] .ci-title')
+    else:
+        pg.click("#sidebarNewChatBtn")
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    assert pg.inner_text("#msName") == "Llama 3.2 3B"
+    assert pg.evaluate("state.currentId") == two  # the other one isn't there yet
+    arrives()
+
+    until(pg, "!mm.switching")
+    now = pg.evaluate("state.currentId")
+    assert now == one if opened == "another chat" else now not in (one, two)
+    assert pg.inner_text("#msName") == "Llama 3.2 3B"
+    assert (gw._model_spec, gw.shown_chat(two).spec) == (LLAMA, QWEN)
+
+
+def test_a_choice_goes_to_the_chat_it_was_made_for_when_somebody_clicks_on(gw, pg) -> None:
+    # It waits for its chat to arrive, and went to the one that was clicked after that.
+    one, two = two_chats(pg)
+    arrives = held(pg, "**/api/chats/load")
+    pg.click(f'.chat-item-j[data-id="{one}"] .ci-title')
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    pg.click(f'.chat-item-j[data-id="{two}"] .ci-title')
+    arrives()
+
+    until(pg, "!mm.switching&&!_openingId")
+    assert pg.evaluate("state.currentId") == two
+    assert pg.inner_text("#msName") == "Qwen3 0.6B"
+    assert (gw.shown_chat(one).spec, gw.shown_chat(two).spec) == (LLAMA, QWEN)
+    deadline = time.monotonic() + 5
+    while gw.current_chat()["id"] != two:  # what a new window would open with
+        assert time.monotonic() < deadline
+        pg.wait_for_timeout(30)
+
+
+def test_the_second_of_two_quick_choices_stays_with_its_chat_too(gw, pg) -> None:
+    # It is sent when the first one has been answered, and by then another chat was on the screen.
+    one, two = two_chats(pg)
+    taken = held(pg, "**/api/model")
+    for model in (LLAMA, GEMMA):
+        pg.click("#modelSwitch")
+        pg.click(f'#mmList [data-m="{model}"]')
+    pg.click(f'.chat-item-j[data-id="{one}"] .ci-title')
+    until(pg, f"state.currentId === '{one}'")
+    taken()
+
+    until(pg, "!mm.switching")
+    assert pg.inner_text("#msName") == "Qwen3 0.6B"
+    assert (gw.shown_chat(one).spec, gw.shown_chat(two).spec) == (QWEN, GEMMA)
+
+
+def test_a_click_on_the_open_chat_right_after_a_choice_doesnt_bring_the_old_name_back(
+    gw, pg
+) -> None:
+    # The chat was read before the gateway had taken the choice, and its answer came after that. The
+    # header went back to the old name while the new model answered, and choosing the old one again
+    # did nothing: it looked chosen.
+    _one, two = two_chats(pg)
+    read: list[bool] = []
+
+    def choose(route):
+        while not read:
+            pg.wait_for_timeout(20)
+        route.fulfill(response=route.fetch())
+
+    def load(route):
+        answer = route.fetch()
+        read.append(True)
+        until(pg, "!mm.switching")
+        route.fulfill(response=answer)
+
+    pg.route("**/api/model", choose)
+    pg.route("**/api/chats/load", load)
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    pg.click(f'.chat-item-j[data-id="{two}"] .ci-title')
+
+    until(pg, "!mm.switching&&!_openingId")
+    assert gw.shown_chat(two).spec == LLAMA
+    assert pg.inner_text("#msName") == "Llama 3.2 3B"
+
+
+@pytest.mark.parametrize("opened", ["another chat", "a new chat"])
+def test_a_chat_that_arrives_late_leaves_the_open_menu_alone(gw, pg, opened) -> None:
+    # The composer took the keyboard when the chat was there. That closed the menu under the pointer,
+    # the click meant for a model hit the chat behind it, and the rest of the word went in there.
+    one, _two = two_chats(pg)
+    arrives = held(pg, "**/api/chats/load" if opened == "another chat" else "**/api/chats/new")
+    if opened == "another chat":
+        pg.click(f'.chat-item-j[data-id="{one}"] .ci-title')
+    else:
+        pg.click("#sidebarNewChatBtn")
+    pg.click("#modelSwitch")
+    pg.keyboard.type("lla")
+    before = pg.evaluate("state.currentId")
+    arrives()
+    until(pg, f"state.currentId !== '{before}'")
+    pg.wait_for_timeout(150)
+    pg.keyboard.type("ma")
+    assert pg.evaluate("[modelMenuOpen(),$('#mmSearch').value,input.value]") == [True, "llama", ""]
+    pg.keyboard.press("Enter")
+    until(pg, "!mm.switching")
+    assert gw._model_spec == LLAMA
+    assert pg.evaluate("document.activeElement.id") == "input"
 
 
 def test_deleting_the_open_chat_leaves_an_empty_one_with_its_model(gw, pg) -> None:
@@ -485,7 +791,7 @@ def test_the_default_model_leaves_the_open_chat_alone(gw, pg) -> None:
 def test_a_chat_that_cant_be_opened_says_why(gw, pg, monkeypatch) -> None:
     # Any reason ended in "Cagentic isn't responding", a red dot and "Try again", also where the
     # gateway had just answered and trying again couldn't help.
-    monkeypatch.setattr(gw, "load_chat", lambda _id: {"error": "Add an OpenAI key first."})
+    monkeypatch.setattr(gw, "load_chat", lambda *_: {"error": "Add an OpenAI key first."})
     pg.evaluate("loadChat('abc')")
     expect(pg.locator("#log")).to_contain_text("Couldn’t open the chat. Add an OpenAI key first.")
     expect(pg.locator("#gatewayStatusText")).to_have_text("")
@@ -623,6 +929,61 @@ def test_a_reply_that_ends_leaves_the_open_menu_alone(gw, pg, ollama) -> None:
     assert pg.input_value("#input") == ""
 
 
+def test_a_model_picked_in_a_new_chat_leaves_the_question_of_another_alone(gw, pg, ollama) -> None:
+    # The page called off the load of the model it turned away from, also when a message in another
+    # chat was waiting for it. That one read "Loading Qwen3 0.6B was cancelled, so there is no
+    # answer.", and nobody had cancelled anything.
+    ollama.loading = 1.5
+    pg.fill("#input", "hi there")
+    pg.press("#input", "Enter")
+    until(pg, "modelState(state.settings.model).kind === 'loading'")
+    pg.evaluate("newChat()")
+
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    until(pg, f"state.settings.model === '{LLAMA}'")
+    pg.click("#sessionList .ci-title:has-text('hi there')")
+
+    expect(pg.locator("#log")).to_contain_text("Hello from the fake model.")
+    assert "cancelled" not in pg.inner_text("#log")
+
+
+@pytest.mark.parametrize("opens", ["openModels()", "toggleModelMenu(true)"])
+def test_a_second_esc_after_a_window_does_not_stop_the_reply(gw, pg, ollama, opens) -> None:
+    # Closed with a double Esc, or with one more because the window was still fading away: the answer
+    # that somebody had waited for was gone.
+    ollama.script.reply_delay = 2.5
+    pg.fill("#input", "hi there")
+    pg.press("#input", "Enter")
+    until(pg, "state.busy")
+    pg.evaluate(opens)
+
+    pg.keyboard.press("Escape")
+    until(pg, "!_visibleDialog() && !menuOpen()")
+    pg.wait_for_timeout(100)
+    pg.keyboard.press("Escape")
+
+    expect(pg.locator("#log")).to_contain_text("Hello from the fake model.")
+    assert "stopped" not in pg.inner_text("#log")
+
+    # Alone, and a moment later, it does.
+    pg.fill("#input", "once more")
+    pg.press("#input", "Enter")
+    until(pg, "state.busy")
+    pg.evaluate(opens)
+    pg.keyboard.press("Escape")
+    pg.wait_for_timeout(800)
+    pg.keyboard.press("Escape")
+    expect(pg.locator("#log")).to_contain_text("This reply was stopped.")
+
+
+def test_change_length_puts_the_keyboard_into_the_length(gw, pg) -> None:
+    # It opened the page of settings with the keyboard on a tab: a length that was typed went nowhere.
+    pg.evaluate("toggleContextPanel()")
+    pg.locator("#ctxLength").click()
+    expect(pg.locator("#tn-num_ctx")).to_be_focused()
+
+
 def test_what_is_typed_in_the_open_menu_looks_for_a_model(gw, pg, ollama) -> None:
     # After a click on Unload the keyboard was on that button: the words of a sentence went nowhere,
     # and each space in it pressed the button, which by then said Load, then Cancel, then Load.
@@ -658,6 +1019,20 @@ def test_enter_held_in_the_menu_sends_no_message(gw, pg) -> None:
     pg.keyboard.type(" Berlin")
     pg.keyboard.press("Enter")
     expect(pg.locator(".user-message-text")).to_have_text("Write a poem about Berlin")
+
+
+def test_with_no_other_model_here_the_way_out_is_to_get_one(pg, ollama) -> None:
+    """ "Try another model" opened a menu that held the model that had just failed, and nothing else."""
+    ollama.names[:] = [QWEN]
+    pg.evaluate("loadModelCatalog()")
+    until(pg, "readyModels().length === 1")
+    ollama.script.fail = ModelMemoryError("This model ran out of memory.")
+    pg.fill("#input", "hello there")
+    pg.press("#input", "Enter")
+    ways = pg.locator(".ending .note-act")
+    expect(ways.first).to_have_text("Get another model", timeout=15000)
+    ways.first.click()
+    expect(pg.locator("#modelsModal")).to_be_visible()
 
 
 def test_a_missing_model_is_replaced_or_fetched_from_the_reply_that_missed_it(gw, pg, ollama):
@@ -810,14 +1185,20 @@ def test_a_model_that_couldnt_be_loaded_comes_with_the_step_that_helps(
         raise error
 
     monkeypatch.setattr(ollama, "load", load)
+    # This Ollama goes on listing the model that isn't installed. On a busy machine a list that was
+    # asked for after the load came before the click below, and took "isn't installed" away with it.
+    monkeypatch.setattr(gw.model_memory, "are_here", lambda *_a: None)
     pg.evaluate("m => loadModel(m)", QWEN)
     notice = pg.locator("#appToast.show")
-    expect(notice).to_contain_text("couldn\u2019t be loaded")
+    said = str(error).replace(f'"{QWEN}"', "Qwen3 0.6B")  # by the name it has everywhere
+    named = said.startswith("Qwen3 0.6B")  # "Qwen3 couldn't be loaded. Qwen3 isn't installed."
+    whole = said if named else f"Qwen3 0.6B couldn\u2019t be loaded. {said}"
+    expect(notice).to_have_text(re.compile("^" + re.escape(whole)))
     expect(notice.locator(".toast-act")).to_have_text([help_with_it] if help_with_it else [])
 
     pg.click("#modelSwitch")
     row = pg.locator("#mmList .mm-row", has=pg.locator(".mm-item.active"))
-    expect(row.locator(".mem-detail")).to_have_text(str(error))
+    expect(row.locator(".mem-detail")).to_have_text(said)
     button = row.locator("[data-mem]")
     if help_with_it:
         expect(button).to_have_text(help_with_it)
@@ -827,6 +1208,47 @@ def test_a_model_that_couldnt_be_loaded_comes_with_the_step_that_helps(
         button.click()
         expect(pg.locator("#stPane-tuning")).to_be_visible()
         expect(pg.locator("#tn-num_ctx")).to_be_focused()
+
+
+def test_a_load_that_fails_under_a_message_is_told_once(gw, pg, ollama, monkeypatch) -> None:
+    """The chat gave the reason with its buttons, and a second later a notice with the same words and
+    the same button came up over it."""
+    go = threading.Event()
+
+    def load(*_a, **_k):
+        go.wait(10)
+        raise ModelMemoryError("This model ran out of memory.")
+
+    monkeypatch.setattr(ollama, "load", load)
+    pg.fill("#input", "hi")
+    pg.press("#input", "Enter")
+    until(pg, "(memRow(state.settings.model)||{}).state==='loading'")
+    pg.evaluate("clearTimeout(mem.timer)")  # the next look comes after the end of the reply
+    go.set()
+    expect(pg.locator(".ending .note-text")).to_have_text("This model ran out of memory.")
+    pg.evaluate("memPoll()")
+    expect(pg.locator("#msState")).to_have_text("Couldn\u2019t load")
+    expect(pg.locator("#appToast.show")).to_have_count(0)
+
+
+def test_the_notice_about_a_failed_load_makes_way_for_the_next_message(
+    pg, ollama, monkeypatch
+) -> None:
+    """It stayed for its eight seconds, over the question that was asked meanwhile, and said word for
+    word what the line under that question said."""
+
+    def load(*_a, **_k):
+        raise ModelMemoryError("This model ran out of memory.")
+
+    monkeypatch.setattr(ollama, "load", load)
+    notice = pg.locator("#appToast.show")
+    pg.evaluate("m => loadModel(m)", QWEN)
+    expect(notice).to_contain_text("This model ran out of memory.")
+    pg.fill("#input", "hi")
+    pg.press("#input", "Enter")
+    expect(notice).to_have_count(0, timeout=1000)
+    expect(pg.locator(".ending .note-text")).to_have_text("This model ran out of memory.")
+    expect(notice).to_have_count(0)
 
 
 def test_a_second_try_to_load_takes_back_what_was_said_of_the_first(
@@ -999,6 +1421,23 @@ def test_a_chat_with_a_model_that_is_gone_says_who_answers_instead(gw, pg, ollam
     expect(note).to_have_count(0)
 
 
+def test_the_note_about_a_stand_in_goes_with_the_next_choice(gw, pg, ollama) -> None:
+    """The chat's own model was downloaded again and chosen, and above its answer it still said that
+    it "isn't on this computer any more" and that another one answers from here on."""
+    chat = {**sessions.make("gone:7b"), "title": "gone"}
+    chat["messages"] = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}]
+    sessions.save(chat)
+    pg.evaluate("id => loadChat(id)", chat["id"])
+    note = pg.locator(".note-row")
+    expect(note).to_contain_text("Qwen3 0.6B answers from here on.")
+    pg.evaluate("chooseModel('nowhere:1b')")  # refused, so the other one still answers
+    expect(note).to_have_count(1)
+    pg.click("#modelSwitch")
+    pg.click(f'#mmList [data-m="{LLAMA}"]')
+    expect(pg.locator("#msName")).to_have_text("Llama 3.2 3B")
+    expect(note).to_have_count(0)
+
+
 # -- when the app itself doesn't answer -------------------------------------------------------
 
 
@@ -1013,7 +1452,7 @@ def test_an_app_that_is_gone_says_nothing_about_the_model(gw, pg, ollama) -> Non
     pg.route("**/api/models/unload", lambda route: route.abort())
     button.click()
     # Not even asked, so it is still there and can be pressed again.
-    expect(pg.locator("#appToast.show")).to_contain_text("isn\u2019t answering")
+    expect(pg.locator("#appToast.show")).to_contain_text("isn\u2019t responding")
     expect(button).to_have_text("Unload")
 
     pg.route("**/api/**", lambda route: route.abort())
@@ -1072,6 +1511,43 @@ def test_a_reply_that_breaks_off_shows_in_the_header_at_once(gw, pg, ollama, mon
 
     expect(pg.locator(".ending .note-text")).to_contain_text("in the middle of the reply")
     expect(pg.locator("#msState")).to_have_text("Ollama is off", timeout=3000)
+
+
+def test_the_header_knows_soon_that_ollama_is_back(gw, pg, ollama) -> None:
+    """Somebody who reads "Ollama is off" starts it, and it went on saying so for 20 seconds."""
+    ollama.up = False
+    pg.evaluate("memPoll()")
+    expect(pg.locator("#msState")).to_have_text("Ollama is off")
+    ollama.up = True
+    expect(pg.locator("#msState")).to_have_text("", timeout=6000)
+    # A cloud model doesn't need Ollama, so nothing is asked every few seconds for it.
+    pg.evaluate("mem.ollama='stopped'; mem.available=false; state.settings.model='openai:gpt-5'")
+    assert pg.evaluate("memEvery()") == 20000
+
+
+def test_a_model_that_ollama_was_not_there_for_is_not_called_broken(gw, pg, ollama) -> None:
+    """The header said "Ollama is off", and after the next message "Couldn't load", in red beside
+    the model's name, as if something were wrong with the model."""
+    ollama.up = False
+    pg.fill("#input", "hello")
+    pg.press("#input", "Enter")
+    expect(pg.locator(".ending .note-text")).to_contain_text("Ollama isn")
+    expect(pg.locator("#msState")).to_have_text("Ollama is off")
+    assert pg.evaluate(f"memRow('{QWEN}').state") == "error"
+    ollama.up = True
+    expect(pg.locator("#msState")).to_have_text("", timeout=6000)
+
+
+def test_a_model_whose_time_is_up_is_gone_from_the_header_at_once(gw, pg, ollama) -> None:
+    """It was "in memory and ready", with a green dot, for up to 20 seconds after it had gone."""
+    ollama.load(QWEN)
+    goes = datetime.now(timezone.utc) + timedelta(seconds=3)
+    ollama.inside[QWEN]["expires_at"] = goes.isoformat()
+    pg.evaluate("memPoll()")
+    expect(pg.locator("#msDot")).to_have_class("ms-dot ready")
+    pg.wait_for_timeout(2000)
+    ollama.unload(QWEN)
+    expect(pg.locator("#msDot")).to_have_class("ms-dot idle", timeout=5000)
 
 
 def test_an_answer_being_written_proves_that_its_model_is_there(
@@ -1158,6 +1634,18 @@ PHOTO = {
 
 def offered(pg) -> list[str]:
     return pg.eval_on_selector_all("#mmList [data-m]", "rows => rows.map(r => r.dataset.m)")
+
+
+def test_a_model_that_was_said_not_to_see_a_picture_isnt_offered_for_it(gw, pg) -> None:
+    # Its row in the list didn't say either way; only the answer to the upload did.
+    pg.set_input_files("#fileInput", files=[PHOTO])
+    until(pg, "_attachments.length === 1 && !_attachments[0].pending")
+    pg.evaluate("_attachments[0].unseenBy = state.settings.model; renderAttachments()")
+    note = pg.locator("#attachNote")
+    expect(note).to_contain_text("Qwen3 0.6B can’t see pictures.")
+    note.get_by_role("button").click()
+    expect(pg.locator("#mmOnly")).to_be_visible()
+    assert sorted(offered(pg)) == sorted([LLAMA, GEMMA])
 
 
 def test_a_picture_for_a_model_that_cant_see_it_says_so_before_it_is_sent(gw, pg, ollama) -> None:
@@ -1287,6 +1775,80 @@ def test_ready_is_said_after_a_long_wait_and_not_over_what_you_write(gw, pg) -> 
     expect(notice).to_contain_text("is ready")
 
 
+def test_the_header_does_not_ask_for_a_model_before_it_knows_of_one(gw, pg) -> None:
+    """With a model chosen it said "Choose a model" for as long as the page took to start."""
+    pg.add_init_script("""window._names = [];
+      new MutationObserver(() => { const n = document.querySelector('#msName');
+        if (n && _names[_names.length - 1] !== n.textContent) _names.push(n.textContent); })
+        .observe(document, {childList: true, subtree: true, characterData: true});""")
+    slowly(pg, "**/api/boot*", 0.6)
+    pg.reload()
+    expect(pg.locator("#msName")).to_contain_text("Qwen")
+    assert "Choose a model" not in pg.evaluate("_names")
+
+
+def test_a_model_is_loaded_under_each_of_its_names(gw, pg) -> None:
+    """Ollama has "gemma4" and "gemma4:12b" in memory once, under one name. The other one "isn't in
+    memory yet" and had a Load button, while it was writing the answer."""
+    row = {"name": "twin:1b", "also": [QWEN.replace("ollama:", "")], "state": "loaded", "size": 6e9}
+    # Answered to the page itself, which asks again whenever it likes, as it does when the menu opens.
+    said = {**pg.evaluate("api('/api/models/loaded')"), "ollama": "running", "available": True}
+    pg.route(
+        "**/api/models/loaded", lambda r: r.fulfill(json={**said, "models": [row], "total": 6e9})
+    )
+    pg.click("#modelSwitch")
+    ours = pg.locator(f'#mmList [data-mem="{QWEN}"]')
+    expect(ours).to_have_text("Unload")
+    look = "s => [modelState(s).kind, memOthers(s).length, memOthers('third:1b').length]"
+    assert pg.evaluate(look, QWEN) == pg.evaluate(look, "twin:1b") == ["loaded", 0, 1]
+    pg.route("**/api/models/unload", lambda route: None)  # no answer yet
+    ours.click()
+    expect(ours).to_have_text("Unloading")
+
+
+def test_what_a_model_waits_for_has_a_name(gw, pg) -> None:
+    """ "Waiting for another model to finish loading 30s": which one, and what for? It was the one
+    that the question in the other chat needed. And under a model of 279 MB that waited like this
+    stood "Large models can take a few minutes"."""
+    ours, theirs = QWEN.replace("ollama:", ""), "gemma3:12b"
+    rows = [
+        {"name": theirs, "state": "loading", "since": 9, "waits_for": ""},
+        {"name": ours, "state": "loading", "since": 3, "waits_for": "load"},
+    ]
+    said = {**pg.evaluate("api('/api/models/loaded')"), "ollama": "running", "available": True}
+    pg.route("**/api/models/loaded", lambda r: r.fulfill(json={**said, "models": rows}))
+    pg.click("#modelSwitch")
+    expect(pg.locator("#mmList")).to_contain_text("Waiting for Gemma 3 12B to load")
+
+    line = """([spec,why,size,seconds])=>{ const was={...wait};
+      Object.assign(wait,{phase:'loading',spec,waitsFor:why,size}); const says=[waitLabel(),waitHint(seconds)];
+      Object.assign(wait,was); return says; }"""
+    one, by_one = "Waiting for Gemma 3 12B to load", "Models are loaded one after the other."
+    assert pg.evaluate(line, [QWEN, "load", 279e6, 90]) == [one, by_one]
+    large = "Large models can take a few minutes."
+    assert pg.evaluate(line, [QWEN, "", 279e6, 90])[1] != large
+    assert pg.evaluate(line, [QWEN, "", 36e9, 90])[1] == large
+    assert pg.evaluate(line, [QWEN, "", 0, 90])[1] == large  # nobody has said how big it is
+
+    # The other thing a load waits for is a reply. It is named where it can only be the one.
+    busy = "chats=>{ state.chats=chats; return loadWaits('x:1b','reply'); }"
+    france = {"id": "f", "title": "France's capital", "mark": "answering"}
+    quiet = {"id": "q", "title": "Hello", "mark": "new"}
+    assert pg.evaluate(busy, [france, quiet]).endswith("the reply in \u201cFrance's capital\u201d")
+    assert pg.evaluate(busy, [france, {**france, "id": "g"}]) == "Waiting for an answer to finish"
+    assert pg.evaluate(busy, [quiet]) == "Waiting for an answer to finish"
+
+
+def test_a_model_that_leaves_after_the_reply_says_so(gw, pg) -> None:
+    """Unload, pressed during a reply, said "Unloading\u2026" for the twenty seconds that the reply took,
+    as if freeing the memory were that much work."""
+    says = """([spec,why])=>{ memApply({available:true,ollama:'running',
+        models:[{name:spec.replace('ollama:',''),state:'unloading',since:1,waits_for:why}]});
+      return [describeModel(spec).text, memDetail(memRow(spec))]; }"""
+    assert pg.evaluate(says, [QWEN, "reply"]) == ["Unloads after the reply"] * 2
+    assert pg.evaluate(says, [QWEN, ""]) == ["Unloading\u2026"] * 2
+
+
 COVERED = """() => {
   const over = document.querySelector('#appToast.show').getBoundingClientRect();
   const under = n => { const r = n.getBoundingClientRect();
@@ -1324,6 +1886,35 @@ def test_a_notice_covers_neither_the_question_nor_a_button(gw, pg, width) -> Non
     )
     box = pg.locator("#appToast.show").bounding_box()
     assert box["x"] >= 0 and box["x"] + box["width"] <= width and box["y"] > 0
+
+
+def test_the_smallest_window_at_a_high_zoom_still_shows_models(gw, pg) -> None:
+    # What is pinned around the two lists took all of their room: the menu of models had none in it.
+    pg.set_viewport_size({"width": 434, "height": 297})  # 760 x 520 at 175 %
+    seen = """box => { const list = document.querySelector(box).getBoundingClientRect();
+      return Math.min(list.bottom, innerHeight - 12) - list.top; }"""
+    pg.click("#modelSwitch")
+    assert pg.evaluate(seen, "#mmList") >= 100
+    pg.click("#mmBrowse")
+    pg.evaluate("mbSelectTab('installed')")
+    pg.wait_for_selector("#mbList .mb-row")
+    assert pg.evaluate(seen, "#mbList") >= 100
+
+
+def test_a_notice_makes_way_for_a_window_that_opens_under_it(gw, pg) -> None:
+    # It stood in the line of the chat, which is where the tabs of the Models window come: a click on
+    # "Hugging Face" closed "Qwen3 14B didn't finish downloading" and opened nothing.
+    pg.set_viewport_size({"width": 1280, "height": 820})
+    words = "Qwen3 14B didn’t finish downloading, because Cagentic was closed."
+    pg.evaluate("text => toast(text, true, {label: 'Try again', run() {}})", words)
+    assert pg.evaluate(COVERED) == []
+    pg.evaluate("openModels('installed')")
+    pg.wait_for_timeout(300)
+    assert pg.evaluate(COVERED) == []
+    pg.evaluate("closeModels()")  # and back into the line of the chat
+    pg.wait_for_timeout(300)
+    box, line = (pg.locator(at).bounding_box() for at in ("#appToast.show", ".hud-header"))
+    assert box["y"] < line["y"] + line["height"]
 
 
 def test_a_shortcut_goes_by_shift_and_not_by_the_case_of_its_letter(gw, pg) -> None:

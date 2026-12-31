@@ -48,7 +48,7 @@ def pg(gw):
         browser = p.chromium.launch(executable_path=exe)
         page = browser.new_page()
         page.goto(f"http://127.0.0.1:{gw.port}/")
-        page.wait_for_selector("#input")
+        page.wait_for_selector("#input:enabled")
         until(lambda: page.evaluate("state.bootReady"))
         yield page
         browser.close()
@@ -106,6 +106,28 @@ def test_what_the_system_did_not_show_is_said_by_the_page(gw, pg):
     pg.reload()
     until(lambda: pg.evaluate("notices.seen !== null"))
     assert toast.count() == 0
+
+
+def test_a_reply_that_somebody_sees_in_a_browser_is_not_said_on_the_desktop(gw, pg, monkeypatch):
+    """The system says that a long reply is done while Cagentic's own window isn't in front. The one
+    of a browser can be, or Chrome's side panel, and only the page in there knows."""
+    monkeypatch.setattr(gateway_module, "LONG_REPLY", 0)
+
+    def ask() -> None:
+        before = gw.reply_in("")
+        pg.fill("#input", "hello")
+        pg.keyboard.press("Enter")
+        until(lambda: gw.reply_in("") not in (None, before) and gw.reply_in("").notice)
+
+    ask()
+    until(lambda: not gw.unnoticed())
+    pg.evaluate("document.hasFocus=()=>false")
+    ask()
+    time.sleep(0.5)
+    (news,) = gw.unnoticed().values()
+    assert news["title"].endswith("is answered") and news["body"]
+    pg.evaluate("document.hasFocus=()=>true; window.dispatchEvent(new Event('focus'))")
+    until(lambda: not gw.unnoticed())
 
 
 def test_a_notice_answered_elsewhere_is_gone_here(gw, pg):

@@ -48,6 +48,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import __version__, ed25519
+from .config import _patiently
 
 _log = logging.getLogger("cagentic.updater")
 
@@ -204,8 +205,10 @@ def check(manifest_url: str = MANIFEST_URL, key: bytes | None = None) -> Update 
     """The newer verified release, or None when this is current or nothing is published yet."""
     import requests
 
+    from . import hang_up  # its get() trusts what this computer trusts
+
     try:
-        response = requests.get(manifest_url, timeout=15)
+        response = hang_up.get(manifest_url, timeout=15)
     except requests.RequestException as exc:
         raise UpdateError(
             "GitHub can't be reached. Check your internet connection and try again."
@@ -296,6 +299,8 @@ def download(
     """Fetch the installer and prove it is the signed one. Returns its path."""
     import requests
 
+    from . import hang_up
+
     folder = _download_folder()
     folder.mkdir(parents=True, exist_ok=True)
     # The release's own file name (the installer, or the Mac zip), reduced to safe characters.
@@ -309,7 +314,7 @@ def download(
     digest = hashlib.sha256()
     done = 0
     try:
-        with requests.get(update.url, stream=True, timeout=(15, 120)) as response:
+        with hang_up.get(update.url, stream=True, timeout=(15, 120)) as response:
             response.raise_for_status()
             with open(partial, "wb") as out:
                 for chunk in response.iter_content(chunk_size=256 * 1024):
@@ -343,7 +348,7 @@ def download(
         _log.warning("the update has %s bytes, %s", done, digest.hexdigest())
         partial.unlink(missing_ok=True)
         raise UpdateError(DAMAGED)
-    os.replace(partial, target)
+    _patiently(lambda: os.replace(partial, target))  # a virus scanner looks at each new program
     return target
 
 
@@ -375,9 +380,16 @@ def launch_installer(installer: Path) -> None:
     flags = 0
     for name in ("DETACHED_PROCESS", "CREATE_NEW_PROCESS_GROUP"):
         flags |= getattr(subprocess, name, 0)
-    started = subprocess.Popen(  # noqa: S603 - verified above
-        installer_command(installer), close_fds=True, creationflags=flags
-    )
+    command = installer_command(installer)
+    try:
+        started = _patiently(
+            lambda: subprocess.Popen(command, close_fds=True, creationflags=flags)  # noqa: S603
+        )
+    except OSError as exc:
+        _log.warning("the installer didn't start", exc_info=True)
+        raise UpdateError(
+            "Windows didn't let the installer start. That may be your virus scanner."
+        ) from exc
     try:
         code = started.wait(INSTALLER_LOOK)
     except subprocess.TimeoutExpired:
@@ -645,7 +657,8 @@ class UpdateManager:
         self._on_restart = on_restart
         self._checker = checker
         self._cli_running = cli_running
-        self._at_work = at_work  # what a restart would cut off: "download", "reply" or nothing
+        # What a restart would cut off: "download", "reply", "background" or nothing.
+        self._at_work = at_work
         self._later: dict = later if isinstance(later, dict) else {}
         self._on_later = on_later
         self._lock = threading.Lock()
@@ -776,7 +789,7 @@ class UpdateManager:
         self._offer(update, later=self._put_off(update))
 
     def do_not_wait(self) -> None:
-        """Restart although that throws a download away. A terminal session it still waits for."""
+        """Restart although that cuts something off. A terminal session it still waits for."""
         self._hurry = True
         self._look_again.set()
 
@@ -793,7 +806,7 @@ class UpdateManager:
         self._offer(update)
 
     def _waits_for(self) -> str:
-        """What holds the installer off right now: "terminal", "download", "reply" or nothing."""
+        """What holds the installer off right now: "terminal", what `at_work` says, or nothing."""
         if self._cli_running():
             return "terminal"
         return "" if self._hurry else self._at_work()

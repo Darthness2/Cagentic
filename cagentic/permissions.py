@@ -46,6 +46,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
+from . import known_folders, processes
 from .state import AppState
 
 _log = logging.getLogger(__name__)
@@ -84,6 +85,7 @@ READ_ONLY: set[str] = {
     # Hands out the steps of a skill, a file read_file may read as well.
     "skill",
     "reminder_list",
+    "clock",
     "goal_list",
     "calendar_event_list",
     "personal_briefing",
@@ -112,6 +114,7 @@ READ_ONLY: set[str] = {
     "gh_get_repo",
     "gh_get_file",
     "gh_list_issues",
+    "gh_get_issue",
     "gh_list_pulls",
     "gh_get_pull",
     "gh_search_code",
@@ -142,14 +145,25 @@ CONCURRENT_SAFE: set[str] = set(READ_ONLY)
 SELF_MANAGED: set[str] = {"memory", "skill_save"}
 
 
+# A helper can do what its chat may do without asking, and nothing more (`subagent._rules`): every
+# file it reads and every page it opens is judged here like the chat's own. So a yes to "Start a
+# helper for this?" allowed nothing, and a job for two helpers asked twice before it began.
+HELPERS: frozenset[str] = frozenset({"agent_call", "agent_call_async"})
+
+
 # The model's own bookkeeping: its checklist, its list of tasks, waiting for a job it
 # was allowed to start, switching to the stricter mode. None of it touches anything of
 # the person's, and "Use todo write: approve or deny?" came up in the middle of every
 # longer piece of work. Not READ_ONLY either: "ask for everything" asks and a deny rule
 # wins, and they must not run side by side.
-OWN_BOOKKEEPING: frozenset[str] = frozenset(
-    {"todo_write", "brief", "task_create", "task_update", "task_wait", "enter_plan_mode"}
-)
+OWN_BOOKKEEPING: frozenset[str] = HELPERS | {
+    "checklist",
+    "brief",
+    "task_create",
+    "task_update",
+    "task_wait",
+    "enter_plan_mode",
+}
 
 
 def _self_managed_ok(name: str, args: dict, state: AppState) -> bool:
@@ -290,7 +304,7 @@ def auto_deny_resolver(name: str, args: dict, state: AppState) -> str:
 PLAN_MODE_EXTRAS = {
     "enter_plan_mode",
     "ask_user_question",
-    "todo_write",
+    "checklist",
     # Remembering what the user just said changes nothing they are planning.
     "memory",
     "tool_search",
@@ -395,11 +409,13 @@ def _path_subjects(path: str, workspace: Path) -> tuple[list[str], list[str]]:
         leads_to += [inside, str(root / inside)]
     except ValueError:
         pass
-    spellings = [*leads_to, path, str(written)]
-    try:
-        spellings.append(written.relative_to(root).as_posix())
-    except ValueError:
-        pass
+    spellings = [*leads_to, path]
+    for spelling in (written, known_folders.usual(written), known_folders.usual(real)):
+        spellings.append(str(spelling))
+        try:
+            spellings.append(spelling.relative_to(root).as_posix())
+        except ValueError:
+            pass
     return leads_to, spellings
 
 
@@ -617,21 +633,23 @@ def is_own_settings(filename: str, workspace: Path) -> bool:
     now = time.monotonic()
     cached = _TRACKED_CACHE.get(str(path))
     if cached is None or now - cached[0] > _TRACKED_TTL:
-        try:
-            proc = subprocess.run(
-                # No fsmonitor: that is a command the folder's own git config names.
-                ["git", "-c", "core.fsmonitor=false", "ls-files", "--error-unmatch", filename],
-                cwd=str(path.parent),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=10,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            # 1 is "not one of ours". Anything else is git not being able to say,
-            # and then asking once too often is the better mistake.
-            tracked = proc.returncode != 1
-        except (OSError, subprocess.SubprocessError):
-            tracked = True
+        # Only an exit code of 1 is "not one of ours". Anything else is git not being able to
+        # say, and then asking once too often is the better mistake.
+        tracked, git = True, processes.program("git")
+        if git is not None:
+            try:
+                proc = subprocess.run(
+                    # No fsmonitor: that is a command the folder's own git config names.
+                    [git, "-c", "core.fsmonitor=false", "ls-files", "--error-unmatch", filename],
+                    cwd=str(path.parent),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=10,
+                    creationflags=processes.NO_WINDOW,
+                )
+                tracked = proc.returncode != 1
+            except (OSError, subprocess.SubprocessError):
+                pass
         cached = (now, tracked)
         _TRACKED_CACHE[str(path)] = cached
     return not cached[1]
@@ -863,6 +881,10 @@ def can_use_tool(
     # aliases by itself, so a rule or a "never" for run_bash used to be skipped
     # by a model that simply called it `bash`.
     name = canonical_name(name)
+    if name.startswith("gh_"):
+        from .github import with_repository
+
+        args = with_repository(args, state)
 
     # Before any permission question: is this tool even available to this agent?
     # A group the caller does not have is not a thing to approve or deny, it is
@@ -922,7 +944,9 @@ def can_use_tool(
     novel_fetch = name in FETCH_TOOLS and fetch_is_novel(args, messages)
     if name in READ_ONLY and not ask_all and not novel_fetch:
         return True, "read-only tool"
-    if name in OWN_BOOKKEEPING and not ask_all:
+    # With "ask for everything" a helper says itself that it can't be sent (`why_no_helper`). A
+    # question came first, and a yes to it changed nothing.
+    if name in OWN_BOOKKEEPING and (not ask_all or name in HELPERS):
         return True, "the model's own bookkeeping"
 
     if (
@@ -1176,6 +1200,13 @@ def _lines(items: Iterable[tuple[str, Any]]) -> list[str]:
     return lines
 
 
+def _to_be_committed(args: dict, state: AppState) -> str:
+    """The files a commit takes. "all: true" and a message were all there was to say yes to."""
+    from .git_tools import commit_preview
+
+    return commit_preview(args, state.workspace)
+
+
 def describe_request(name: str, args: dict, state: AppState | None = None) -> str:
     """Everything the call would do, in full, for an approval prompt.
 
@@ -1189,6 +1220,13 @@ def describe_request(name: str, args: dict, state: AppState | None = None) -> st
         text = str(args.get("plan") or "")
     elif name == "mcp_call":
         text = _mcp_request(args, state)
+    elif name == "github_api":
+        from .github import in_words
+
+        what, sent = in_words(args)
+        text = "\n".join([what, *_lines(sent.items())])
+    elif name == "git_commit" and state is not None and (files := _to_be_committed(args, state)):
+        text = f"{args.get('message') or ''}\n\n{files}"
     else:
         if name in ("agent_call", "agent_call_async") and args.get("prompt"):
             # A name for the job and a narrower set of tools give nobody more to decide.
@@ -1323,10 +1361,10 @@ def rule_title(rule: str) -> str:
     if tool in SHELL_TOOLS:
         return f"{pattern[:-2]} …" if pattern.endswith(" *") else pattern
     place = pattern[:-2] if pattern.endswith("/*") else pattern
-    if tool in EDIT_TOOLS:
-        return f"changes to files in {place}"
-    if tool == "read_file":
-        return f"reading files in {place}"
+    if tool in EDIT_TOOLS or tool == "read_file":
+        what = "reading" if tool == "read_file" else "changes to"
+        folder = place.replace("/", os.sep)  # as the rest of the card writes it on Windows
+        return f"{what} files in {folder}"
     if tool in FETCH_TOOLS:
         return f"pages on {place.split('://')[-1]}"
     if tool == "mcp_call":

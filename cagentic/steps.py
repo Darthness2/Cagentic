@@ -17,6 +17,7 @@ from typing import Any
 
 from . import diff, open_file
 from .permissions import EDIT_TOOLS, SHELL_TOOLS
+from .tasks import checklist
 from .tool_labels import COMMAND_ENDED, HELPER_ENDED, HELPER_UNFINISHED, step_name
 
 # Characters of one step that the page gets. The tools cut their own answers at about as many.
@@ -27,18 +28,24 @@ _SHOWN_ELSEWHERE = frozenset(
     "show_widget ask_user_question enter_plan_mode exit_plan_mode memory skill_save".split()
 )
 # These answer with something to read. The rest is code or a list, and keeps its columns.
-_PROSE = re.compile(r"web_|agent_|chat_|note_|browser_read|personal_|skill$|mcp_|task_|memory$")
+_PROSE = re.compile(
+    r"web_|agent_|chat_|note_|browser_read|skill$|mcp_|memory$|gh_get_issue|"
+    r"personal_|task_|inbox_|reminder_|goal_|calendar_|routine_|team|coordinator_"
+)
 
 _EXIT = re.compile(r"(?:PASS|FAIL) \(exit code (-?\d+)\)")
 _HTTP = re.compile(r"HTTP (\d{3})\b")
 _SIZE = re.compile(r".+ {2}\(([^()]+)\)(?: {2}(.+))?$")  # notes.md  (5 lines), or a time
 _A_FILE = re.compile(r".+ \([\d.]+ (?:bytes|[KMG]B)\)$")  # data.json (12 KB), and no web page
 _CHANGE = re.compile(r"\S+ .* \+(\d+) -(\d+)(?: |$)")  # wrote notes.md +3 -0
-_ITEMS = re.compile(r"(\d+) ([\w-]+)\(s\)")  # 2 todo(s):
+_ITEMS = re.compile(r"(\d+) ([\w-]+)\(s\)")  # 2 message(s):
 # The number a tool gave a thing. The model names it by that later; to anybody else it is noise.
-_ID = re.compile(r"\b(?=\w*\d)[a-z]{0,10}_?[0-9a-f]{6,}(?:  | \u2014 )")
-_HAS_IDS = re.compile(r"(?:goal|calendar|reminder|routine|inbox|notification|email)_")
-_RAISED = re.compile(r"^[A-Z]\w*(?:Error|Exception): ")
+_ID = re.compile(r"\b(?:created )?(?=\w*\d)[a-z]{0,10}_?[0-9a-f]{6,}(?:  | \u2014 )")
+_HAS_IDS = re.compile(
+    r"(?:goal|calendar|reminder|routine|inbox|notification|email|task|team|coordinator)_"
+    r"|teammate_|send_message$"
+)
+RAISED = re.compile(r"^[A-Z]\w*(?:Error|Exception): ")
 _NOT_THERE = re.compile(r"\(no [\w ]+ (?:named|with id)\b")
 # What only the model needs to hear, behind the answer: a line in brackets, or an instruction.
 _FOR_THE_MODEL = re.compile(r"^\[[^\]\n]{20,}\]\n?| Tell the user\.$", re.MULTILINE)
@@ -53,6 +60,12 @@ _ROWS = {
     "reminder_list": ("reminder",),
     "goal_list": ("goal",),
     "calendar_event_list": ("event",),
+    "task_list": ("task",),
+    "inbox_list": ("item",),
+    "gh_list_repos": ("repository", "repositories"),
+    "gh_list_issues": ("issue",),
+    "gh_list_pulls": ("pull request",),
+    "gh_search_code": ("match", "matches"),
 }
 
 # An answer that only says again what the step is called.
@@ -81,14 +94,22 @@ _NOT_RUN: tuple[tuple[str, str], ...] = (
 
 # What the model reads of a call that Stop came before.
 STOPPED = "not finished, because the reply was stopped."
+_CUT_SHORT = "stopped by the user"  # and of a command that Stop ended (see `processes.Stopped`)
 
-_SPEAKS = ("mcp_", "calendar_connection_", "email_connection_")
+# Added to the result of a step whose change to a file was taken back. The model would go on from a
+# file that isn't there any more, and the chat has to say so when it is opened again.
+UNDONE = "[The person has undone this change. The file is as it was before it.]"
+DELETED_AGAIN = "[The person has undone this step. The file it made is deleted again.]"
+
+_SPEAKS = ("mcp_", "calendar_connection_", "email_connection_", "gh_", "github_")
 # Stands between a helper's answer and what it did, in the result of `agent_call`. The second one
 # is how chats from before Dec 26 2026 have it.
 HELPER_DID = "[What the helper did]"
 _HELPER_DID = re.compile(rf"\n+(?:{re.escape(HELPER_DID)}|\[what it did\])\n")
 
 _WRONG_WAY = "The model used this tool the wrong way"
+# Said to the model by every kind of tool, also by those that speak for themselves.
+_MISCALLED = re.compile(r"missing argument|unsupported method|body has to be an object", re.I)
 _UNREACHED = "The page couldn\u2019t be reached"
 
 # Why a step failed, by the beginning of the tool's own message. The first match counts, and
@@ -103,6 +124,8 @@ _FAILED: tuple[tuple[str, str], ...] = (
     (r"the helper ended without an answer: (?P<why>.+)", "{why}"),
     (r"nothing was saved: no time could be read", "It didn\u2019t understand the time"),
     (r"nothing was saved: a reminder can't repeat", "A reminder can\u2019t repeat like that"),
+    (r"nothing was saved: an event here is once", "An event can\u2019t repeat here"),
+    (r"one [\w ]+ at a time, each by its id", "It has to do them one by one"),
     (r"nothing was saved: .+ is over\b", "That time is already over"),
     (r"nothing was saved: (?P<why>.+)", "{why}"),
     (
@@ -146,6 +169,12 @@ _FAILED: tuple[tuple[str, str], ...] = (
 )
 
 
+def in_a_persons_words(tool: str) -> bool:
+    """Whether only `told` can say what came of this tool: its own answer is full of numbers to ask
+    by, or the list as the model wrote it."""
+    return bool(_HAS_IDS.match(tool)) or tool == "checklist"
+
+
 def told(tool: str, args: Any, result: str, about: str = "") -> dict[str, Any]:
     """A finished step for the page.
 
@@ -155,18 +184,32 @@ def told(tool: str, args: Any, result: str, about: str = "") -> dict[str, Any]:
     """
     args = args if isinstance(args, dict) else {}
     result = _ALIAS.sub("", str(result or ""))
+    if result.endswith((UNDONE, DELETED_AGAIN)):
+        gone = result.endswith(DELETED_AGAIN)
+        done = result.removesuffix(DELETED_AGAIN if gone else UNDONE).rstrip()
+        step = told(tool, args, done, about)
+        step["outcome"] = ", ".join(filter(None, (step["outcome"], "undone")))
+        body = step["body"] or {}
+        body.pop("wrote", None)  # so the reply doesn't list it as made
+        if gone:
+            body["gone"] = True
+        return step
     first = result.split("\n", 1)[0].strip()
     failed = first.startswith("ERROR")
-    error = _RAISED.sub("", first[6:].strip()) if failed else ""
+    error = RAISED.sub("", first[6:].strip()) if failed else ""
     denied = re.sub(r"^permission denied \((.+)\)$", r"\1", error)
     refused = _reason(_NOT_RUN, denied) or (_sentence(denied) if denied != error else "")
     if refused:
         body = {"command": str(args.get("command") or "")} if tool in SHELL_TOOLS else None
         return _step(tool, "unrun", "unrun", about, refused, body)
+    if error.startswith(_CUT_SHORT):
+        # It was at work until then: "Couldn't run" was wrong.
+        name = "ok" if tool in SHELL_TOOLS else "unrun"
+        return _step(tool, "unrun", name, about, "Stopped", _body(tool, args, result, "Stopped"))
     if tool == "agent_call" and (not failed or error.startswith("the helper ")):
         return _helped(about, failed, error, result)
     if tool == "agent_call_async" and not failed:
-        return _step(tool, "ok", "ok", about, "It goes on in the background", None)
+        return _step(tool, "ok", "ok", about, _BESIDE, None)
     exit_code, http = _EXIT.match(first), _HTTP.match(first)
     if exit_code and exit_code[1] != "0":
         # It did run. Only what it ran went wrong.
@@ -179,6 +222,7 @@ def told(tool: str, args: Any, result: str, about: str = "") -> dict[str, Any]:
         # A connected tool speaks for itself: its "invalid token" isn't the model's mistake. What is
         # wrong with a calendar or a mailbox is said to the person in the first place.
         known = "" if tool.startswith(_SPEAKS) else _reason(_FAILED, error)
+        known = _WRONG_WAY if _MISCALLED.match(error) else known
         outcome = known or _sentence(error) or "It didn\u2019t work"
         name = "ok" if tool in SHELL_TOOLS and error.startswith("timed out") else "bad"
     else:
@@ -207,6 +251,8 @@ def _helped(about: str, failed: bool, error: str, result: str) -> dict[str, Any]
     return _step("agent_call", "bad" if failed else "ok", "ok", about, outcome, shown)
 
 
+# "It goes on in the background" stood there for good, also above "A helper finished".
+_BESIDE = "In the background"
 _ENDED_BY = {"cancelled": "You stopped it", "closed": "Cagentic was closed"}
 
 
@@ -262,11 +308,11 @@ def _outcome(tool: str, args: dict, first: str, result: str, about: str) -> str:
     if first.startswith("(no "):
         return "None" if "_list" in tool else "Nothing found"
     if tool in _SHOWN_ELSEWHERE or tool in SHELL_TOOLS or _HTTP.match(first):
-        return "It goes on in the background" if tool == "bash_async" else ""
-    if tool == "todo_write":
+        return _BESIDE if tool == "bash_async" else ""
+    if tool == "checklist":
         marks = [mark for mark, _ in _checklist(args)]
         done = marks.count("\u2713")
-        return f"{done} of {len(marks)} done" if done else _count(len(marks), "step")
+        return f"{done} of {len(marks)} done" if done else _count(len(marks), "step") * bool(marks)
     if tool == "web_search":
         return _count(sum(row.startswith("- ") for row in rows), "result")
     if tool in _ROWS:
@@ -319,9 +365,10 @@ def _body(tool: str, args: dict, result: str, outcome: str) -> dict[str, Any] | 
 
     `command` is what was run and `text` what came back. `diff` stands for `text` where a file was
     changed, and with `error` it is the tool's own message. `path` is the file that was read or,
-    with `wrote`, written, and with `opens` one that a click may open. `url` is a page, `note` a
-    word about how a command was run, and `more` counts the characters that are left out. With
-    `markdown` the text is drawn as a reply is.
+    with `wrote`, written, and with `opens` one that a click may open. It is `gone` if that was
+    undone and there was no such file before. `url` is a page, `note` a word about how a command was
+    run, and `more` counts the characters that are left out. With `markdown` the text is drawn as a
+    reply is.
     """
     if tool in _SHOWN_ELSEWHERE:
         return None
@@ -333,11 +380,15 @@ def _body(tool: str, args: dict, result: str, outcome: str) -> dict[str, Any] | 
         if "NOTE: NOT sandboxed" in result:
             shown["note"] = "Nothing limited what this command could reach."
     elif first.startswith("ERROR"):
-        text = _RAISED.sub("", first[6:].strip()) + ("\n" + rest if rest else "")
-        if _sentence(text, 10_000) == outcome:
-            return None
+        text = RAISED.sub("", first[6:].strip()) + ("\n" + rest if rest else "")
         if _HAS_IDS.match(tool):
-            text = _ID.sub("", text)
+            text = _FOR_THE_MODEL.sub("", _ID.sub("", text)).rstrip("\n")
+        # What a mailbox or a connected tool says after its first sentence is meant for the person.
+        all_said = _sentence(text, 10_000)
+        if tool.startswith(_SPEAKS) and len(" ".join(text.split()).rstrip(".")) > len(all_said):
+            all_said = text
+        if all_said == outcome:
+            return None
         shown["error"] = shown["prose"] = True
     elif tool in EDIT_TOOLS:
         shown["wrote"], shown["diff"] = True, _change(tool, args)
@@ -348,14 +399,14 @@ def _body(tool: str, args: dict, result: str, outcome: str) -> dict[str, Any] | 
             _HTTP.match(first) or tool not in _ROWS and _SIZE.match(first)
         )
         text = rest if said_already else result
-        if first.startswith("(no ") and "\n" not in text or text.strip() == "(empty)":
-            text = ""
         if _HAS_IDS.match(tool):
             text = _FOR_THE_MODEL.sub("", _ID.sub("", text))
         elif tool == "note_get":
             text = re.sub(r"^--- .+ ---\n", "", text)  # the file it is kept in
+        if first.startswith("(no ") and "\n" not in text.strip() or text.strip() == "(empty)":
+            text = ""
         text = textwrap.dedent(text)
-        if tool == "todo_write":
+        if tool == "checklist":
             text = "\n".join(f"{mark} {item}" for mark, item in _checklist(args))
         shown["url"] = str(args.get("url") or "") if tool == "web_fetch" else ""
     if (tool in EDIT_TOOLS or tool == "read_file") and not first.startswith("ERROR"):
@@ -382,13 +433,13 @@ def _is_markdown(tool: str, args: dict, first: str) -> bool:
 
 
 def _checklist(args: dict) -> list[tuple[str, str]]:
-    """The model's checklist, a mark and a text for each line. The tool answers "[c] Read it"."""
-    marks = {"pending": "\u25cb", "completed": "\u2713", "done": "\u2713", "cancelled": "\u2717"}
-    lines = []
-    for item in args.get("items") or []:
-        item = item if isinstance(item, dict) else {"text": item}
-        lines.append((marks.get(str(item.get("status") or "pending"), "\u2192"), item.get("text")))
-    return [(mark, str(text)) for mark, text in lines if text]
+    """The model's checklist, a mark and a text for each line."""
+    marks = {"pending": "\u25cb", "done": "\u2713", "cancelled": "\u2717", "failed": "\u2717"}
+    try:
+        items = checklist(args.get("items") or [])
+    except ValueError:
+        return []
+    return [(marks.get(item["status"], "\u2192"), item["text"]) for item in items]
 
 
 def _printed(result: str) -> str:

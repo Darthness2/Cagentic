@@ -28,6 +28,7 @@ from .config import _one_process_at_a_time, _patiently, config_dir
 
 _log = logging.getLogger(__name__)
 _LOCK = threading.RLock()
+_COPYING = threading.Lock()  # held while a backup is made, which has the database open
 _WAIT = 10.0  # seconds for another program to let go of the database
 _MIGRATED: set[tuple[str, str]] = set()
 _F = TypeVar("_F", bound=Callable[..., Any])
@@ -282,6 +283,82 @@ def dates(namespace: str) -> list[tuple[str, float]]:
     return [(str(key), float(updated_at)) for key, updated_at in rows]
 
 
+# What a list says about each record. Whoever changes or deletes a record takes its summary out in the
+# same step, also a version of Cagentic that knows nothing of them: so one that is there is right.
+_SUMMARIES = (
+    """CREATE TABLE IF NOT EXISTS summaries (
+        namespace TEXT NOT NULL,
+        key TEXT NOT NULL,
+        shape TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        PRIMARY KEY(namespace, key)
+    )""",
+    """CREATE TRIGGER IF NOT EXISTS summary_of_changed AFTER UPDATE ON objects BEGIN
+        DELETE FROM summaries WHERE namespace=old.namespace AND key=old.key;
+    END""",
+    """CREATE TRIGGER IF NOT EXISTS summary_of_deleted AFTER DELETE ON objects BEGIN
+        DELETE FROM summaries WHERE namespace=old.namespace AND key=old.key;
+    END""",
+)
+
+
+@_survives_damage
+def summaries(
+    namespace: str, shape: str, summarise: Callable[[str, str], object]
+) -> list[tuple[str, Any]]:
+    """What *summarise* makes of the key and the text of each record, as (key, that), newest first.
+
+    It is kept, and a record is read again only after it was changed. The list of chats read all
+    of them at every start and after every reply, and with pictures in them, fifty are 250 MB.
+    *shape* says what is in a summary; those of another shape are made anew.
+    """
+    kept: dict[str, str] = {}
+    with _LOCK, _connect() as db:
+        # On a full disk or in a folder that can't be written the list is there as well.
+        with contextlib.suppress(sqlite3.OperationalError):
+            _prepare_summaries(db)
+            wanted = "SELECT key, payload FROM summaries WHERE namespace=? AND shape=?"
+            kept.update(db.execute(wanted, (namespace, shape)).fetchall())
+        newest_first = "SELECT key FROM objects WHERE namespace=? ORDER BY updated_at DESC, key"
+        keys = [str(key) for (key,) in db.execute(newest_first, (namespace,))]
+    missing = [key for key in keys if key not in kept]
+    while missing:
+        some, missing = missing[:25], missing[25:]  # so that nobody waits long to write
+        kept.update(_summarise(namespace, shape, summarise, some))
+    return [(key, json.loads(kept[key])) for key in keys if key in kept]
+
+
+def _prepare_summaries(db: sqlite3.Connection) -> None:
+    there = "SELECT count(*) FROM sqlite_master WHERE name LIKE 'summar%'"
+    if db.execute(there).fetchone() != (len(_SUMMARIES),):
+        with db:  # all or nothing: without the triggers they would soon be wrong
+            db.execute("BEGIN IMMEDIATE")
+            for statement in _SUMMARIES:
+                db.execute(statement)
+
+
+def _summarise(
+    namespace: str, shape: str, summarise: Callable[[str, str], object], keys: list[str]
+) -> dict[str, str]:
+    made: dict[str, str] = {}
+    with _LOCK, _connect() as db:
+        with contextlib.suppress(sqlite3.OperationalError):
+            db.execute("BEGIN IMMEDIATE")  # nobody changes a record while it is being read
+        for key in keys:
+            row = db.execute(
+                "SELECT payload FROM objects WHERE namespace=? AND key=?", (namespace, key)
+            ).fetchone()
+            if row is not None:
+                made[key] = json.dumps(summarise(key, str(row[0])))
+        if db.in_transaction:
+            with contextlib.suppress(sqlite3.OperationalError):
+                db.executemany(
+                    "INSERT OR REPLACE INTO summaries(namespace,key,shape,payload) VALUES(?,?,?,?)",
+                    [(namespace, key, shape, payload) for key, payload in made.items()],
+                )
+    return made
+
+
 def get(namespace: str, key: str):
     payload = text(namespace, key)
     if payload is None:
@@ -359,16 +436,16 @@ def migrate_json_files(namespace: str, paths: Iterable[Path]) -> int:
             return 0
     imported = 0
     with _LOCK, _connect() as db:
+        rows = db.execute("SELECT key FROM objects WHERE namespace=?", (namespace,))
+        known = {str(key) for (key,) in rows}
         for path in paths:
-            record = _from_file(path)
-            if record is None:
-                continue
-            exists = db.execute(
-                "SELECT 1 FROM objects WHERE namespace=? AND key=?", (namespace, record[0])
-            ).fetchone()
-            if exists is not None:
+            # A file has the name of its record. To read them all for what they are called took
+            # as long at every start as to read all the chats.
+            record = None if path.stem in known else _from_file(path)
+            if record is None or record[0] in known:
                 continue
             db.execute(_UPSERT, (namespace, *record))
+            known.add(record[0])
             imported += 1
         _MIGRATED.add(marker)
     return imported
@@ -387,6 +464,9 @@ BACKUP_EVERY_SECONDS = 24 * 3600
 # a week. Seven copies were kept, and for somebody who opens the app once a week the oldest of
 # those was 42 days old (Dec 2026).
 BACKUP_KEEP_SECONDS = 7 * 24 * 3600
+# What they may take together, though the two newest stay in any case. The photos of a chat are in
+# every copy: with 300 MB of them the week took 2 GB that nobody knew of.
+BACKUP_ROOM = 1024 * 1024 * 1024
 _BACKUP_NAME = re.compile(r"state-(\d{8}-\d{6})\.sqlite3")
 
 
@@ -446,18 +526,21 @@ def backup_now(now: float | None = None) -> Path | None:
     d.mkdir(parents=True, exist_ok=True)
     target = d / f"state-{stamp}.sqlite3"
     part = target.with_suffix(".part")
+    part.touch(stat.S_IRUSR | stat.S_IWUSR)
     try:
+        # In small steps, between which everybody else can read and write. The first start of the
+        # day waited until all of it was copied, with an empty window.
         with (
-            _LOCK,
+            _COPYING,
             _connect() as src,
             contextlib.closing(sqlite3.connect(part)) as dst,
         ):
-            src.backup(dst)
+            src.backup(dst, pages=1000, sleep=0.05)
         if not _sound(part):
             raise _Damaged("its copy did not pass the check")
         with contextlib.suppress(OSError):
             os.chmod(part, stat.S_IRUSR | stat.S_IWUSR)
-        os.replace(part, target)
+        _patiently(lambda: os.replace(part, target))
     finally:
         with contextlib.suppress(OSError):
             part.unlink(missing_ok=True)
@@ -465,10 +548,13 @@ def backup_now(now: float | None = None) -> Path | None:
 
 
 def delete_old_backups(now: float | None = None) -> None:
-    """Delete every copy older than a week, but never the only one that is left."""
+    """Delete every copy older than a week, and the oldest ones when all of them are too large,
+    but never the only one that is left."""
     current = now or time.time()
     copies = list_backups()
     keep = [copy for copy in copies if _usable(copy, current)] or copies[-1:]
+    while len(keep) > 2 and sum(map(_size, keep)) > BACKUP_ROOM:
+        del keep[0]
     for copy in copies:
         if copy in keep:
             continue
@@ -478,6 +564,11 @@ def delete_old_backups(now: float | None = None) -> None:
             except OSError:
                 # Windows may still hold it for a moment; the next round tries again.
                 pass
+    # One that was being made when Cagentic ended, with every chat in it.
+    for part in backups_dir().glob("state-*.part"):
+        with contextlib.suppress(OSError):
+            if current - part.stat().st_mtime > 3600:
+                part.unlink()
 
 
 def maybe_backup(now: float | None = None) -> Path | None:
@@ -516,10 +607,16 @@ def problem() -> str:
     return " ".join(text for text in (cannot_save(), _problem) if text)
 
 
-def cannot_save() -> str:
+def cannot_save(failed: BaseException | None = None) -> str:
+    """Why nothing can be saved, in words for the person, or "". *failed* is what just went wrong:
+    on a disk that is almost full a chat has no room any more where the little file here has."""
     root = config_dir()
     probe = root / f".probe-{os.getpid()}"
     try:
+        if isinstance(failed, OSError) and failed.errno == errno.ENOSPC:
+            raise failed
+        if isinstance(failed, sqlite3.Error) and "disk is full" in str(failed):
+            raise OSError(errno.ENOSPC, str(failed))
         probe.write_bytes(b"\0" * 65536)
     except FileNotFoundError:
         return ""
@@ -547,7 +644,7 @@ def _rebuild() -> None:
     """
     global _problem
     path = database_path()
-    with _LOCK, _one_process_at_a_time():
+    with _LOCK, _COPYING, _one_process_at_a_time():
         damaged = _size(path) > 0
         if damaged and _sound(path):
             return  # the app and the terminal both ran into it, and the other one was first
@@ -681,14 +778,23 @@ def erase_all() -> int:
     return removed
 
 
-def compact() -> None:
-    """Take deleted text out of the files as well.
+def compact(worth: float = 0.0) -> None:
+    """Take deleted text out of the files as well, and give back the room it took. Best effort: an
+    open terminal can hold the file.
 
-    SQLite only marks the space as free, so every chat stayed readable in the file. Best effort:
-    an open terminal can hold the file.
+    *worth* is the share of the file that has to be empty for it. All of the file is written anew,
+    1.4 seconds for 300 MB, and until then nothing else is stored: too much for each chat that is
+    deleted, and what is deleted is overwritten at once (see `_connect`). Only what an older
+    version deleted can still be read in there, so each file gets it once in any case.
     """
     try:
         with _LOCK, _connect() as db:
-            db.execute("VACUUM")
+            empty, pages, cleaned = (
+                db.execute(f"PRAGMA {what}").fetchone()[0]
+                for what in ("freelist_count", "page_count", "user_version")
+            )
+            if not cleaned or empty >= pages * worth:
+                db.execute("VACUUM")
+                db.execute("PRAGMA user_version=1")
     except sqlite3.Error:
         _log.warning("could not compact after erasing", exc_info=True)

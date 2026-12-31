@@ -37,18 +37,19 @@ import logging
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
 from pathlib import Path
 from typing import Any
 
 import requests
 
-from . import magnitude_files, storage
+from . import magnitude_files, processes, storage
 from .fmt import fmt_bytes
 from .magnitude_client import NOT_RUNNING, explain, note_model
 from .model_hub import DAMAGED, IN_THE_WAY, PERHAPS, STAYS, WAIT, PullProblem
@@ -167,7 +168,7 @@ def executable() -> str | None:
     Magnitude was installed (this one) still has the old PATH.
     """
     found = shutil.which("magnitude")
-    if found:
+    if found and os.path.isabs(found):  # Windows finds one in the project first, at the terminal
         return found
     places: list[Path] = []
     if sys.platform == "win32":
@@ -210,6 +211,15 @@ def _health(url: str) -> requests.Response | None:
         return None
 
 
+def _taken(url: str) -> bool:
+    """Whether any program has the port of *url*, also one that never heard of HTTP."""
+    try:
+        with socket.create_connection(("127.0.0.1", int(url.rpartition(":")[2])), timeout=2.0):
+            return True
+    except OSError:
+        return False
+
+
 def _finish(
     line: list[str], timeout: float, wanted: Callable[[], bool]
 ) -> subprocess.CompletedProcess[bytes]:
@@ -249,14 +259,45 @@ def install_command(script: str = "") -> list[str]:
     return ["sh", script, "--version", TESTED_VERSION]
 
 
-def _install_env() -> dict[str, str]:
+def _install_env(scratch: str = "") -> dict[str, str]:
     """The environment without PSModulePath, which only means something to one PowerShell.
 
     Started from a PowerShell 7 terminal, Cagentic passed version 7's folders on to the Windows
     PowerShell that runs the installer. It then couldn't find Get-FileHash and every install
     failed (seen on Mete's PC, Dec 2026). Without the variable it uses its own.
+
+    With *scratch* its temporary files go there: one that is ended can't clear them itself.
     """
-    return {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+    env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+    return {**env, **dict.fromkeys(("TEMP", "TMP", "TMPDIR"), scratch)} if scratch else env
+
+
+_NO_WEBSITE = (
+    "Magnitude, which runs this model, has to be installed first, and magnitude.dev can't be "
+    "reached. Check your internet connection, and any firewall or VPN."
+)
+_ROOM = 2 * 10**9  # what installing it takes: its archives, and 750 MB of programs
+
+
+def _why_not_installed() -> MagnitudeError:
+    """Why its installer gave up. That says so in words for programmers and, on Windows, in the
+    language of the computer, so the usual reasons are looked for here."""
+    try:
+        requests.head(WEBSITE, timeout=10)
+    except requests.RequestException:
+        return MagnitudeError(_NO_WEBSITE, WAIT)
+    with contextlib.suppress(OSError):
+        free = shutil.disk_usage(Path.home()).free
+        if free < _ROOM:
+            return MagnitudeError(
+                f"Magnitude, which runs this model, needs about {fmt_bytes(_ROOM)} to install, and "
+                f"the drive has {fmt_bytes(free)} free. Free some space, then try again.",
+                IN_THE_WAY,
+            )
+    return MagnitudeError(
+        "Magnitude's installer didn't finish. Try again, or install it yourself from "
+        "magnitude.dev and then start this download again."
+    )
 
 
 # ------------------------------------------------------------- its JSON, made flat ----
@@ -325,8 +366,11 @@ def _error(message: str, code: str = "") -> MagnitudeError:
     if "upstream model service failed" in message:
         _log.warning("Magnitude said: %s", message[:1000])
         return said(_NO_ANSWER, WAIT)
-    if code == "no_service_running":
-        return said("Magnitude closed or restarted.")
+    if code in ("no_service_running", "service_unavailable"):
+        # The second in the eight seconds or so in which its engine, having crashed, starts again.
+        gone = said("Magnitude closed or restarted.")
+        gone.code = "not_running"
+        return gone
     known, kind = explain({"code": code, "message": message})
     if known:
         _log.warning("Magnitude said %s: %s", code, message[:1000])
@@ -336,18 +380,33 @@ def _error(message: str, code: str = "") -> MagnitudeError:
     return said(_plain(message) or _UNKNOWN)
 
 
+def no_room(need: int, free: int, whole: int = 0) -> PullProblem:
+    """A full drive. Half way through a download Magnitude names the rest at that moment. What has
+    arrived goes with the download, though, so the next try needs the *whole* of it, and finds so
+    much more room."""
+    if 0 < need < whole:
+        need, free = whole, free + whole - need
+    return PullProblem(
+        f"This download needs {fmt_bytes(need)} of disk space, and the drive Magnitude saves "
+        f"models on has {fmt_bytes(free)} free. Free some space or delete a model you no "
+        "longer use, then try again."
+    )
+
+
+def _short_of(raw: Any) -> tuple[int, int] | None:
+    """(bytes needed, bytes free) when that is what a download failed for."""
+    if not isinstance(raw, dict) or raw.get("_tag") != "InsufficientDiskSpace":
+        return None
+    return _count(raw.get("requiredBytes")), _count(raw.get("availableBytes"))
+
+
 def _failure(raw: Any) -> PullProblem:
     """Why a download or load failed. Downloads only carry a tag, so those are worded here."""
     said = PullProblem
     raw = raw if isinstance(raw, dict) else {}
     tag = str(raw.get("_tag") or "")
-    if tag == "InsufficientDiskSpace":
-        need, free = int(raw.get("requiredBytes") or 0), int(raw.get("availableBytes") or 0)
-        return said(
-            f"This download needs {fmt_bytes(need)} of disk space, and the drive Magnitude saves "
-            f"models on has {fmt_bytes(free)} free. Free some space or delete a model you no "
-            "longer use, then try again."
-        )
+    if room := _short_of(raw):
+        return no_room(*room)
     known = {
         # Its word for no internet, and for a server that is busy or broken as well.
         "NetworkUnavailable": said(_NO_ANSWER, WAIT),
@@ -372,30 +431,48 @@ def _failure(raw: Any) -> PullProblem:
     return said(explain(raw)[0] or _plain(str(raw.get("message") or "")) or _UNKNOWN, PERHAPS)
 
 
+def _part(record: dict, key: str) -> dict:
+    """A record within a record, or nothing where that is of another kind than it was."""
+    found = record.get(key)
+    return found if isinstance(found, dict) else {}
+
+
+def _count(raw: Any) -> int:
+    return int(raw) if isinstance(raw, int | float) else 0
+
+
+def _records(answer: dict, key: str = "models") -> list[dict]:
+    found = answer.get(key)
+    return [m for m in found if isinstance(m, dict)] if isinstance(found, list) else []
+
+
 def simplify(model: dict) -> dict:
     """One row for the page out of Magnitude's nested model record.
 
-    Tolerant on purpose: a field that moved in a newer version costs that fact, not the list.
+    Tolerant on purpose: a field that a newer version moved, or gave another kind of value, costs
+    that fact, not the list.
     """
-    shown = model.get("presentation") or {}
-    explore = model.get("explore") or {}
-    serving = model.get("servingState") or {}
-    assessment = serving.get("assessment") or {}
-    metadata = serving.get("metadata") or {}
-    capabilities = serving.get("capabilities") or {}
-    placement = assessment.get("placement") or {}
-    residency = assessment.get("residency") or {}
-    held = model.get("acquisitionState") or {}
-    params = explore.get("parameterization") or {}
-    progress = held.get("progress") or {}
+    shown = _part(model, "presentation")
+    explore = _part(model, "explore")
+    serving = _part(model, "servingState")
+    assessment = _part(serving, "assessment")
+    metadata = _part(serving, "metadata")
+    capabilities = _part(serving, "capabilities")
+    placement = _part(assessment, "placement")
+    residency = _part(assessment, "residency")
+    held = _part(model, "acquisitionState")
+    params = _part(explore, "parameterization")
+    progress = _part(held, "progress")
     tag = held.get("_tag") or "NotInstalled"
-    memory = held.get("residencyState") or {}
+    memory = _part(held, "residencyState")
     loaded = memory.get("_tag") or ""
-    allocation = memory.get("allocation") or {}
-    held_in = allocation.get("memoryDomains") or []
-    thoughts = (capabilities.get("reasoning") or {}).get("efforts") or []
+    fraction = memory.get("fraction")
+    allocation = _part(memory, "allocation")
+    held_in = _records(allocation, "memoryDomains")
+    thoughts = _part(capabilities, "reasoning").get("efforts")
+    sees = capabilities.get("vision")
 
-    source = (model.get("origin") or {}).get("source") or {}
+    source = _part(_part(model, "origin"), "source")
 
     state, problem = "available", None
     if tag == "Installing":
@@ -412,52 +489,52 @@ def simplify(model: dict) -> dict:
             "Requested": "loading",
             "Loading": "loading",
             "Stopping": "unloading",
-        }.get(loaded, "installed")
+        }.get(str(loaded), "installed")
         if loaded == "Failed":
             problem = _failure(memory.get("failure"))
 
     fit = {"Fits": "yes", "DoesNotFit": "no", "Unsupported": "unsupported"}.get(
         str(assessment.get("_tag")), "checking"
     )
-    disk = int(placement.get("diskBytes") or 0)
+    disk = _count(placement.get("diskBytes"))
     return {
         "id": str(model.get("modelId") or ""),
         "name": str(shown.get("displayName") or model.get("modelId") or ""),
         "quant": str(shown.get("variantLabel") or metadata.get("quantizationName") or ""),
-        "size": int(model.get("storageBytes") or metadata.get("storageBytes") or 0),
+        "size": _count(model.get("storageBytes") or metadata.get("storageBytes")),
         "desc": str(shown.get("description") or explore.get("description") or ""),
         "license": str(shown.get("license") or ""),
-        "params": int(params.get("totalParameters") or 0),
-        "active_params": int(params.get("activeParameters") or 0),
+        "params": _count(params.get("totalParameters")),
+        "active_params": _count(params.get("activeParameters")),
         # The longest chat it takes: as it is loaded, or would be now. 0 while that isn't known.
-        "context": int(
+        "context": _count(
             allocation.get("contextWindowTokens")
-            or (assessment.get("served") or {}).get("contextLength")
-            or 0
+            or _part(assessment, "served").get("contextLength")
         ),
         "tools": bool(capabilities.get("tools")),
-        "vision": capabilities.get("vision"),  # None while it doesn't say
-        "always_thinks": bool(thoughts) and "none" not in thoughts,
+        "vision": sees if isinstance(sees, bool) else None,  # None while it doesn't say
+        "always_thinks": isinstance(thoughts, list) and bool(thoughts) and "none" not in thoughts,
         "state": state,
         # Trying out what makes a new model quickest here. Nothing can use the model before that.
         "tuning": tag in ("Optimizing", "OptimizationPending"),
         "error": problem.text if problem else "",
         "code": explain(memory.get("failure"))[1] if problem else "",
-        "said": str((memory.get("failure") or {}).get("message") or "")[:1000],  # for the log
+        "said": str(_part(memory, "failure").get("message") or "")[:1000],  # for the log
         "problem": problem,
+        "short_of": _short_of(held.get("failure")),
         # Of a download: queued, resolving, checking_space, downloading, verifying, publishing.
         "stage": str(progress.get("stage") or ""),
-        "completed": int(progress.get("completedBytes") or 0),
-        "total": int(progress.get("totalBytes") or 0),
-        "fraction": float(memory.get("fraction") or 0),
+        "completed": _count(progress.get("completedBytes")),
+        "total": _count(progress.get("totalBytes")),
+        "fraction": fraction if isinstance(fraction, int | float) else 0,
         # A model found in another program's folder is run in place and never deleted by us.
         "external": tag == "External",
         # Whose folder that is ("Ollama", "LMStudio"…); there `name` is that program's name for it.
         "found_in": str(source.get("_tag") or "") if tag == "External" else "",
         "fit": fit,
         "streamed": residency.get("_tag") == "Streamed",
-        "gpu": int(placement.get("deviceBytes") or 0),
-        "ram": int(placement.get("hostBytes") or 0),
+        "gpu": _count(placement.get("deviceBytes")),
+        "ram": _count(placement.get("hostBytes")),
         # What a loaded model really takes, where the three around this are the plan for it.
         "memory": sum(
             v for d in held_in for k, v in d.items() if k.endswith("Bytes") and isinstance(v, int)
@@ -488,6 +565,10 @@ class Engine:
     FRESH = 1.5
     # Its service starts its engine again when that has crashed. That took 3 to 5 seconds.
     COMES_BACK = 20.0
+    # For two of them nothing answered at all.
+    SIGN_OF_LIFE = 5.0
+    # The time between two looks at whether the copy we started is needed; two that say no end it.
+    REST = 120.0
 
     def __init__(self) -> None:
         self._models = Latest(self._look)
@@ -500,9 +581,13 @@ class Engine:
         self.trouble = NOT_RUNNING  # why it didn't start the last time that was tried
         self.broken = False  # and whether installing it again is what helps
         self._install_lock = threading.Lock()
+        self._awaited: list[Callable[[], bool]] = []  # whether each who waits for it still does
         self._live: set[str] = set()  # what this process is downloading right now
         self._ours: set[str] = set()  # what is in memory because this process asked for it
         self._over = False  # the app quits, and nobody would end a Magnitude started now
+        self._used = 0.0  # when it was last asked for something, other than what it has
+        self._orders: list[float] = []  # what it hasn't answered yet of that, and since when
+        self._leaving = False  # ours is perhaps being ended just now, so an answer of it is no news
         self._own_memory: bool | None = None
         self._known: list[dict] | None = None
         self._sized: set[str] = set()
@@ -512,8 +597,9 @@ class Engine:
     def ensure(self) -> bool:
         """Make sure Magnitude answers, starting it if it is installed. Can take a minute. When it
         doesn't, `trouble` says why."""
+        self._used = time.monotonic()
         url = base_url()
-        if alive(url):
+        if not self._leaving and alive(url):
             return True
         command = executable()
         if not command:
@@ -537,19 +623,25 @@ class Engine:
             self._process = process  # before the look at `_over`: `stop` does it in reverse
             if self._answers(url, START_TIMEOUT):
                 self.broken = False
+                threading.Thread(
+                    target=self._rest, args=(process,), name="cagentic-magnitude", daemon=True
+                ).start()
                 self._discard_cut_off()
                 return True
             code = process.poll()
             if not self._over:
                 _log.warning("Magnitude did not start (exit code %s)", code)
             self._end_process()
+            if code is not None and self._other_comes_back(url):
+                self.broken = False
+                return True
             self.trouble = NOT_RUNNING if code is None else _CLOSES
             self.broken = code is not None
-            if _health(url) is not None and not alive(url):
+            if _taken(url) and not alive(url):
                 self.broken = False
                 self.trouble = (
-                    f"Another program is using the port of Magnitude, which runs this model "
-                    f"({url.rpartition(':')[2]}). Close that program, or pick another model."
+                    f"Another program is using port {url.rpartition(':')[2]}, which Magnitude needs "
+                    "to run this model. Close that program, or pick another model."
                 )
             return False
 
@@ -564,6 +656,69 @@ class Engine:
                 return True
             time.sleep(0.25)
         return False
+
+    def _other_comes_back(self, url: str) -> bool:
+        """Ours ended at once. It does so too when there is one that somebody else started, and that
+        one doesn't answer for a moment because its engine is just starting again."""
+        began = time.monotonic()
+        until = began + self.SIGN_OF_LIFE
+        while time.monotonic() < until and not self._over:
+            if alive(url):
+                return True
+            health = _health(url)
+            if health is not None and health.status_code == 503:
+                until = began + self.COMES_BACK
+            time.sleep(0.25)
+        return False
+
+    def _rest(self, process: subprocess.Popen) -> None:
+        """End the copy this process started once nothing has needed it for a while.
+
+        It keeps some 600 MB without any model (0.3.51), and graphics memory where there is some.
+        Somebody who presses Unload before a game wants that, too. The next message starts it again:
+        a few seconds, before a load that takes longer.
+        """
+        idle = False
+        while self._process is process and process.poll() is None and not self._over:
+            began = time.monotonic()
+            time.sleep(self.REST)
+            before, idle = idle, not self._needed()
+            if not (before and idle):
+                continue
+            with self._start_lock:
+                self._leaving = True  # before the look at `_used`: `ensure` does it in reverse
+                try:
+                    if self._process is process and self._used < began and not self._orders:
+                        _log.info("ending Magnitude, which had nothing to do for a while")
+                        self._end_process()
+                        self._ours.clear()
+                        self.changed()
+                finally:
+                    self._leaving = False
+
+    @contextlib.contextmanager
+    def at_work(self) -> Iterator[None]:
+        """While it does something for us it is needed, whatever its list says. A load stands there
+        only once Magnitude has taken the order, which took 20 s and more before a first one."""
+        self._used = began = time.monotonic()
+        self._orders.append(began)
+        try:
+            yield
+        finally:
+            self._orders.remove(began)
+
+    def _needed(self) -> bool:
+        """Is anything in memory or under way, whoever asked for it? Yes where it doesn't say."""
+        if self._orders:
+            return True
+        try:
+            rows = self.rows()
+            if not rows:  # as while it is too busy to answer; asked outright, that is an error
+                rows = [simplify(m) for m in _records(self._run("models", "list"))]
+        except MagnitudeError:
+            return True
+        under_way = (*_RESIDENT, "downloading", "removing")
+        return bool(self._live) or any(m["state"] in under_way or m["tuning"] for m in rows)
 
     def stop(self) -> None:
         """The app quits: end its downloads, and the copy of Magnitude it started. One that isn't
@@ -586,7 +741,7 @@ class Engine:
             # One that isn't ours goes on, maybe with somebody else's download from there.
             try:
                 left = max(0.5, deadline - time.monotonic())
-                rows = map(simplify, self._run("models", "list", timeout=left).get("models") or [])
+                rows = map(simplify, _records(self._run("models", "list", timeout=left)))
             except MagnitudeError:
                 return  # they stay noted
             busy = _fetching({m["id"]: m["state"] for m in rows if m["id"] not in downloads})
@@ -623,7 +778,8 @@ class Engine:
             # `magnitude.exe` runs the engine as a child, and ending a process on Windows leaves
             # its children running with the model's memory still taken. Its output isn't read:
             # that takes threads on Windows, and at the end of the program none can start.
-            command = ["taskkill", "/PID", str(process.pid), "/T", "/F"]
+            ending = processes.program("taskkill") or "taskkill"
+            command = [ending, "/PID", str(process.pid), "/T", "/F"]
             with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                 subprocess.run(command, timeout=5, **_unheard())
         else:
@@ -678,16 +834,17 @@ class Engine:
             raise ValueError(action)
         if not valid_model(model):
             raise MagnitudeError("That isn't a model Magnitude can use.")
-        if action == "load":
-            self.limit_context(model)
-        elif action in ("stop", "rm"):
-            self._ours.discard(model)
-        try:
-            # A pull answers once it is queued, but looks the files up on Hugging Face first.
-            limit = {"pull": 180.0, "load": 3600.0 if wanted else 60.0}.get(action, 60.0)
-            self._run("models", action, model, timeout=limit, wanted=wanted)
-        finally:
-            self.changed()
+        with self.at_work():
+            if action == "load":
+                self.limit_context(model)
+            elif action in ("stop", "rm"):
+                self._ours.discard(model)
+            try:
+                # A pull answers once it is queued, but looks the files up on Hugging Face first.
+                limit = {"pull": 180.0, "load": 3600.0 if wanted else 60.0}.get(action, 60.0)
+                self._run("models", action, model, timeout=limit, wanted=wanted)
+            finally:
+                self.changed()
 
     def delete(self, model: str) -> None:
         """Remove a model, freeing its memory first: Windows keeps a file that is still open."""
@@ -718,7 +875,7 @@ class Engine:
             return
         try:
             sizes = self._run("models", "context", model)
-            chosen = (sizes.get("current") or {}).get("_tag")
+            chosen = _part(sizes, "current").get("_tag")
             if chosen == "Auto" and int(sizes.get("autoRung") or 0) > MAX_CONTEXT:
                 self._run("models", "context", model, str(MAX_CONTEXT))
                 self.changed()
@@ -780,6 +937,11 @@ class Engine:
                 return True
             if state == "downloading":
                 self.act("cancel", model)
+            elif state == "available":
+                # Still on its list from before this start: it stands there like this for a second
+                # and then begins, from zero. A "cancel" in that second says that it went well and
+                # ends nothing (0.3.51); "rm" ends it, also when it has begun meanwhile.
+                self.act("rm", model)
         busy = _fetching(states) | {magnitude_files.repository(m) for m in others}
         gone = self._clear(model, busy)
         if state == "failed":
@@ -799,7 +961,7 @@ class Engine:
             if listed.get("initializing") is not True:
                 break
             time.sleep(0.5)
-        return [simplify(m) for m in listed.get("models") or []]
+        return [simplify(m) for m in _records(listed)]
 
     def _discard_cut_off(self, but: str = "") -> list[str]:
         """Downloads that a quit, a crash or a power loss cut off: Magnitude, which has just
@@ -845,8 +1007,7 @@ class Engine:
     def _card_has_memory(self) -> bool:
         """Whether there is a graphics card with memory of its own. Asked once: it won't change."""
         if self._own_memory is None:
-            hardware = self._run("hardware").get("hardware") or {}
-            domains = hardware.get("memoryDomains") or []
+            domains = _records(_part(self._run("hardware"), "hardware"), "memoryDomains")
             self._own_memory = any(d.get("kind") == "PhysicalDevice" for d in domains)
         return self._own_memory
 
@@ -889,7 +1050,7 @@ class Engine:
         """
         last = self._models.last()
         age = time.monotonic() - self.looked
-        if last.number <= self._outdated or age > max(self.FRESH, 1.5 * self._took):
+        if last.number <= self._outdated or age >= max(self.FRESH, 1.5 * self._took):
             return self._models.look(patience, after=self._outdated)
         return last
 
@@ -911,7 +1072,7 @@ class Engine:
         finally:
             self.looked, self._took = time.monotonic(), time.monotonic() - began
         own_memory = self._card_has_memory()
-        rows = [_place(simplify(m), own_memory) for m in listed.get("models") or []]
+        rows = [_place(simplify(m), own_memory) for m in _records(listed)]
         for m in rows:
             note_model(m["id"], m["context"], m["always_thinks"])
         # A list read before its folders were looked through is short, not empty.
@@ -933,7 +1094,7 @@ class Engine:
             told = self._run("models", "recommend", "--limit", "10")
         except MagnitudeError:
             return saved
-        rows = [simplify(pick.get("model") or {}) for pick in told.get("models") or []]
+        rows = [simplify(_part(pick, "model")) for pick in _records(told)]
         keep = ("id", "name", "quant", "size", "desc", "tools")
         picks = [{key: m[key] for key in keep} for m in rows if m["id"]]
         # Empty while it is still measuring the computer, which is no reason to forget.
@@ -945,46 +1106,55 @@ class Engine:
 
     # -- installing -----------------------------------------------------------
 
-    def install(self) -> None:
-        """Run Magnitude's installer and start it. Takes minutes; raises MagnitudeError."""
-        with self._install_lock:
-            if missing():
-                self._install()
+    def install(self, wanted: Callable[[], bool] = lambda: True) -> None:
+        """Run Magnitude's installer and start it. Takes minutes; raises MagnitudeError.
+
+        The installer is ended once nobody who asked for it *wanted* it any more. If that leaves
+        Magnitude half installed, the next download installs it again (`missing`).
+        """
+        self._awaited.append(wanted)
+        try:
+            with self._install_lock:
+                if wanted() and missing():
+                    self._install()
+        finally:
+            self._awaited.remove(wanted)
+        if not wanted():
+            raise MagnitudeError("Magnitude isn't needed any more.")
         if not self.ensure():
             raise MagnitudeError(self.trouble)
 
+    def _unwanted(self) -> bool:
+        return self._over or not any(wanted() for wanted in list(self._awaited))
+
     def _install(self) -> None:
         try:
-            with tempfile.TemporaryDirectory(prefix="cagentic-magnitude-") as scratch:
+            with tempfile.TemporaryDirectory(
+                prefix="cagentic-magnitude-", ignore_cleanup_errors=True
+            ) as scratch:
                 script = Path(scratch) / "install.sh"
                 if sys.platform != "win32":
                     reply = requests.get(f"{WEBSITE}/install.sh", timeout=30)
                     reply.raise_for_status()
                     script.write_bytes(reply.content)
-                done = subprocess.run(  # noqa: S603 - the publisher's installer, asked for
-                    install_command(str(script)),
-                    capture_output=True,
-                    stdin=subprocess.DEVNULL,
-                    timeout=INSTALL_TIMEOUT,
-                    cwd=scratch,
-                    env=_install_env(),
-                    **_quiet(),
+                installer = processes.Command(
+                    install_command(str(script)), cwd=scratch, env=_install_env(scratch)
                 )
+                done = installer.wait(INSTALL_TIMEOUT, stop=self._unwanted)
         except requests.RequestException as exc:
-            raise MagnitudeError(
-                "magnitude.dev couldn't be reached. Check your internet, then try again."
-            ) from exc
+            raise MagnitudeError(_NO_WEBSITE, WAIT) from exc
         except subprocess.TimeoutExpired as exc:
             raise MagnitudeError("The installer took too long and was stopped. Try again.") from exc
+        except processes.Stopped as exc:
+            _log.info("Magnitude's installer was ended: nobody wants it any more")
+            raise MagnitudeError("Magnitude's installer was stopped.") from exc
         except OSError as exc:
             _log.warning("Magnitude could not be installed", exc_info=True)
             raise MagnitudeError("Magnitude couldn't be installed on this computer.") from exc
         if done.returncode != 0 or executable() is None:
-            tail = done.stderr.decode("utf-8", "replace").strip()[-800:]
+            tail = done.stderr.strip()[-800:]
             _log.warning("Magnitude's installer failed (%s): %s", done.returncode, tail)
-            raise MagnitudeError(
-                "Magnitude's installer didn't finish. The reason is in Cagentic's log."
-            )
+            raise _why_not_installed()
 
 
 # One per process, like the engine itself: the chat client, the page and exit must agree on

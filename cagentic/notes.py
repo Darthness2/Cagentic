@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import text_files
-from .config import config_dir
+from .config import _patiently, config_dir
 from .sessions import fold
 
 # Names that Windows keeps for devices, whatever comes after the first dot.
@@ -55,7 +55,7 @@ def _files() -> list[Path]:
 def _find(name: str) -> Path | None:
     """The file of a note, however its name is written: somebody may have put a "Shopping
     List.md" there themselves, and a small model leaves the accents out."""
-    wanted = slugify(name)
+    wanted = slugify(re.sub(r"\.md$", "", str(name).strip(), flags=re.I))
     exact = notes_dir(create=False) / f"{wanted}.md"
     if exact.is_file():
         return exact
@@ -121,7 +121,7 @@ def delete(name: str) -> bool:
     p = _find(name)
     if p is None:
         return False
-    p.unlink()
+    _patiently(p.unlink)
     return True
 
 
