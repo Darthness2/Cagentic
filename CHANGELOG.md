@@ -4,7 +4,7 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
-## Unreleased
+## 0.7.1.2 — 2026-12-31
 
 - **You can always get back to a regenerated reply.** When the first reply was stopped or failed before
   its first word, going back to it (1/2) left no arrows to return to the new one. They now stand under
