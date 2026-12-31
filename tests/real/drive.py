@@ -785,7 +785,8 @@ def an_older_second_engine(app: App) -> None:
     row = app.follow(ITS_OWN, lambda row: row.get("completed", 0) > 0, timeout=900)
     look(not magnitude.outdated(), f"updated in {time.monotonic() - began:.0f} s: {row}")
     app.ask("/api/models/pull/cancel", {"model": ITS_OWN})
-    look("doesn't support" not in str(row), "and the newer one knows the format")
+    refused = "doesn't support" in str(row) or "updating it" in str(row)
+    look(not refused, f"and the newer one takes the format: {row.get('state')} {row.get('error')}")
 
 
 def the_end(app: App) -> None:

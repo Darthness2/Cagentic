@@ -1535,3 +1535,16 @@ def test_somebody_elses_magnitude_is_never_ended_for_an_update(older):
 def test_an_update_nobody_asked_for_does_not_happen(older):
     magnitude.Engine().install()
     assert older.installs == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in is a shell script")
+def test_an_update_is_seen_though_the_programs_date_stays_the_same(monkeypatch, tmp_path):
+    # All of Magnitude's programs are dated 1970. The version was remembered by that date, so on a
+    # real Windows and a real Mac "updating it changed nothing" ended every update (Dec 2026).
+    program = tmp_path / "magnitude"
+    monkeypatch.setattr(magnitude, "executable", lambda: str(program))
+    for version, old in (("0.3.51", True), (magnitude.TESTED_VERSION, False)):
+        program.write_text(f"#!/bin/sh\necho {version}\n")
+        program.chmod(0o755)
+        os.utime(program, (0, 0))
+        assert magnitude.outdated() is old
