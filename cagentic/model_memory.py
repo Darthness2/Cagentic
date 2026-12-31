@@ -625,7 +625,8 @@ class ModelMemory:
                 if op["state"] == "loading" and op.get("asked"):
                     # It goes on with the settings it was asked for with.
                     row["reload"] = self._client().loads_again({"name": op["model"]})
-                if op.get("asked") and op["asked"] > min(loading):
+                # `loading` can be without this one: Ollama is asked in another thread, just now even.
+                if op.get("asked") and any(first < op["asked"] for first in loading):
                     row["waits_for"] = "load"  # Ollama brings in one model at a time
                 elif op.get("asked") and (
                     busy := self._in_the_way(op, there, inside, answer.asked)

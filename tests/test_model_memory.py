@@ -99,6 +99,24 @@ def _until(check) -> None:
         time.sleep(0.01)
 
 
+def test_a_load_that_begins_while_the_list_is_made_does_not_break_it() -> None:
+    """Ollama is asked in another thread. Asked between two lines of the list, the whole list was an
+    error, and the page heard nothing of any model that time."""
+
+    class JustNow(dict):
+        looks = 0
+
+        def get(self, key, default=None):
+            self.looks += key == "asked"
+            return None if key == "asked" and self.looks == 1 else super().get(key, default)
+
+    memory = ModelMemory(FakeOllama)
+    about = {"model": "qwen3:8b", "state": "loading", "since": time.monotonic(), "asked": 1.0}
+    memory._ops["qwen3:8b"] = JustNow(about)
+    [row] = memory.status()["models"]
+    assert (row["state"], row["waits_for"]) == ("loading", "")
+
+
 @pytest.mark.parametrize(
     ("name", "family", "mixture"),
     [
