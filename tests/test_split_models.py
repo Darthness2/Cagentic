@@ -253,36 +253,33 @@ def test_a_hugging_face_that_is_busy_at_the_start_is_waited_for(hub, monkeypatch
         (_Answer(404, b"Entry not found", kind="text/plain"), ""),
     ],
 )
-def test_only_the_rest_of_the_same_file_is_added_to_what_has_arrived(hub, tmp_path, answer, says):
+def test_only_the_rest_of_the_same_file_is_added_to_what_has_arrived(
+    hub, monkeypatch, tmp_path, answer, says
+):
     # A web filter's page came with 200, as if the server had started over: 40 GB gone for 3 KB
     # of HTML, which the next try then continued.
     second = list(PARTS)[1]
-    hub.silent.update(PARTS)
-    manager = _manager(_Ollama())
-    manager.start(MODEL)
-    _until(lambda: manager.list()[0]["waiting"])
-    part = next((tmp_path / "cfg/cagentic/downloads").iterdir()) / "00001.part"
-    part.write_bytes(PARTS[second][:1234])
-    real = hub.get
+    # The connection drops there. The test used to write the beginning of the file itself, and now
+    # and then a try that was just running emptied it again.
+    hub.cut[second] = 1234
 
     def get(url, headers):
-        return answer if second in url and headers.get("Range") else real(url, headers)
+        return answer if second in url and headers.get("Range") else hub.get(url, headers)
 
-    hub.silent.clear()
-    split_models._get, before = get, split_models._get
-    try:
-        if says:
-            _until(lambda: says in manager.list()[0]["status"])
-            assert part.read_bytes() == PARTS[second][:1234]  # and it is waited for
-            split_models._get = before
-            _until(lambda: manager.list()[0]["state"] == "done")
-            assert (second, 1234) in hub.ranges
-        else:
-            _until(lambda: manager.list()[0]["state"] == "error")
-            assert "was changed on Hugging Face" in manager.list()[0]["error"]
-            assert manager.list()[0]["can_retry"]
-    finally:
-        split_models._get = before
+    monkeypatch.setattr(split_models, "_get", get)
+    manager = _manager(_Ollama())
+    manager.start(MODEL)
+    if says:
+        _until(lambda: says in manager.list()[0]["status"])
+        part = next((tmp_path / "cfg/cagentic/downloads").iterdir()) / "00001.part"
+        assert part.read_bytes() == PARTS[second][:1234]  # and it is waited for
+        monkeypatch.setattr(split_models, "_get", hub.get)
+        _until(lambda: manager.list()[0]["state"] == "done")
+        assert (second, 1234) in hub.ranges
+    else:
+        _until(lambda: manager.list()[0]["state"] == "error")
+        assert "was changed on Hugging Face" in manager.list()[0]["error"]
+        assert manager.list()[0]["can_retry"]
 
 
 def test_an_old_worker_does_not_touch_the_file_of_a_new_download(monkeypatch, tmp_path):
