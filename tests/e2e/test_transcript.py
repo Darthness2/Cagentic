@@ -670,6 +670,10 @@ def test_a_command_that_was_stopped_says_what_it_had_printed(app, page) -> None:
     time.sleep(0.7)
     page.click("#stopBtn")
     page.wait_for_selector(".tool-row:last-child button.tool-line", state="attached")
+    # The step says so first, and on a busy computer the end of the reply came after the look at it.
+    page.wait_for_selector(
+        ".msg-row.assistant:not(.live) ~ .ending, .msg-row.assistant:not(.live) .ending"
+    )
     live = page.evaluate(DUMP)
     assert page.text_content(".tool-activity > summary") == "Read a file, 1 stopped"
     page.click(".tool-activity > summary")
