@@ -320,6 +320,8 @@ def coming(moment: Moment, now: float | None = None) -> Moment:
     base = datetime.fromtimestamp(time.time() if now is None else now)
     day = datetime.fromtimestamp(moment.at)
     later = _in_month(day, day.year + 1, day.month)
+    if not moment.timed:  # of today, nine in the morning can be over, and the day isn't
+        later = datetime.fromtimestamp(_day_only(later.date(), base).at)
     if moment.kind == "day" and timedelta(0) <= later - base < base - day:
         return replace(moment, at=later.timestamp())
     return moment
