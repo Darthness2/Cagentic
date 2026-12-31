@@ -1411,8 +1411,12 @@ def test_the_installer_goes_on_for_another_model_that_waits_for_it(monkeypatch, 
     downloads.start(first)
     _until(lambda: works.exists() and works.stat().st_size)
     downloads.start(second)
-    time.sleep(0.3)
-    assert downloads.cancel(first) and _at_work(works)
+    # Not after a time: on GitHub's Windows the second one came later than 0.3 s.
+    _until(lambda: len(magnitude.engine._awaited) == 2)
+    assert downloads.cancel(first)
+    before = works.read_text()
+    _until(lambda: len(works.read_text()) > len(before) + 8)
+    assert works.read_text().startswith(before), "the same installer, not one begun anew"
     assert downloads.cancel(second)
     _until(lambda: downloads.over(first) and downloads.over(second), 5.0)
     assert not _at_work(works)
