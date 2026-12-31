@@ -1165,6 +1165,45 @@ def test_the_library_knows_a_model_that_came_from_hugging_face(dialog: Dialog) -
         expect(lead).to_contain_text(text)
 
 
+def test_the_library_shows_the_size_that_is_here_first(dialog: Dialog) -> None:
+    """The list said "Installed", and the page behind it "Recommended for this computer: 14B" with
+    seven other sizes folded away, one of which was the one on this computer."""
+    page, expect = dialog.page, sync_api.expect
+    here = [model("qwen3:4b", 3 * GB), model("qwen3:8b", 5 * GB)]
+    dialog.says[INSTALLED] = {"available": True, "models": here}
+    sizes = ["0.6b", "1.7b", "4b", "8b", "14b", "30b", "32b", "235b"]
+    family = {**FAMILIES[0], "sizes": sizes, "best": "14b", "fits": dict.fromkeys(sizes, "good")}
+    dialog.says[LIBRARY] = {"results": [family]}
+    dialog.open("Lib")
+    page.click("#mbList [role=option]")
+    lead = page.locator("#mbQuants .mb-quant.lead")
+    for text in ("On this computer", "4B", "Use"):
+        expect(lead.nth(0)).to_contain_text(text)
+    for text in ("On this computer", "8B", "Use"):
+        expect(lead.nth(1)).to_contain_text(text)
+    for text in ("Recommended for this computer", "14B", "Download"):
+        expect(lead.nth(2)).to_contain_text(text)
+    expect(page.locator("#mbQuants .mb-fold")).to_have_text("5 other sizes")
+    # The one that was typed goes first, whatever is here.
+    dialog.says[LIBRARY] = {"results": [{**family, "asked": "30b"}]}
+    page.fill("#mbSearch", "qwen3:30b")
+    expect(page.locator("#mbList [role=option]")).to_contain_text("30B runs well")
+    page.click("#mbList [role=option]")
+    expect(lead.nth(0)).to_contain_text("The one you asked for")
+
+
+def test_a_model_with_one_size_is_not_spoken_of_as_several(dialog: Dialog) -> None:
+    """ "All of these are too big", and below it "Bigger models answer better": there was one."""
+    page, expect = dialog.page, sync_api.expect
+    family = {**FAMILIES[0], "sizes": ["122b"], "best": "", "fits": {"122b": "no"}}
+    dialog.says[LIBRARY] = {"results": [family]}
+    dialog.open("Lib")
+    page.click("#mbList [role=option]")
+    choices = page.locator("#mbQuants")
+    expect(choices).to_contain_text("This model is too big for this computer. It would be very slow")
+    expect(choices).not_to_contain_text("Bigger models")
+
+
 # -- what people paste ----------------------------------------------------------------
 
 TINY = "acme/Tiny-GGUF"

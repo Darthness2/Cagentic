@@ -8820,10 +8820,11 @@ function mbShowFiles(repo){
 // one solid button in view, and the rest is folded under it. It was a wall of 23 names like Q5_K_S,
 // and the first one in sight was the worst. *rows* go from small to large.
 function mbRenderChoices(box,rows,o){
-  const can=rows.filter(r=>!r.cant), wanted=can.find(r=>r.wanted), mine=can.find(r=>r.mine);
-  // Nobody needs a second copy of a model that runs as well as this one would.
-  const best=can.find(r=>r.best&&r.fit!=='no'&&(!mine||mine.fit!=='good'&&r.fit==='good'));
-  const top=[wanted,mine,best].filter((r,i,all)=>r&&all.indexOf(r)===i), rest=rows.filter(r=>!top.includes(r));
+  const can=rows.filter(r=>!r.cant), wanted=can.find(r=>r.wanted), mine=can.filter(r=>r.mine);
+  // Nobody needs a second copy of a model that runs as well as this one would. Another size of the
+  // library's is another model.
+  const best=can.find(r=>r.best&&r.fit!=='no'&&(o.family||!mine.length||mine[0].fit!=='good'&&r.fit==='good'));
+  const top=[wanted,...mine,best].filter((r,i,all)=>r&&all.indexOf(r)===i), rest=rows.filter(r=>!top.includes(r));
   const size=r=>r.size?(r.about?'about ':'')+fmtSize(r.size):'';
   const row=(r,lead)=>'<div class="mb-quant'+(lead?' lead':'')+'" data-row="'+esc(r.model)+'"><div class="mb-quant-text">'+
       (lead?'<span class="mb-eyebrow">'+(r===wanted?'The one you asked for':r.from?'You have it from '+esc(r.from):r.mine?'On this computer':r.fit==='slow'?'The smallest that keeps its quality':'Recommended for this computer')+'</span>':'')+
@@ -8834,12 +8835,12 @@ function mbRenderChoices(box,rows,o){
   const open=rest.length&&(!top.length||rest.length<=5||mb.more.has('sizes'));
   let html=o.warn?'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-warning"/></svg><span>'+esc(o.warn)+'</span></div>':'';
   if(!can.length) html+=mbEmpty('Nothing to download',o.none);
-  else if(!top.length&&can.every(r=>r.fit==='no')) html+='<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-warning"/></svg><span>All of these are too big for this computer. They would be very slow, or not start at all.</span></div>';
+  else if(!top.length&&can.every(r=>r.fit==='no')) html+='<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-warning"/></svg><span>'+(can.length>1?'All of these are too big for this computer. They':'This model is too big for this computer. It')+' would be very slow, or not start at all.</span></div>';
   // Why the best there is isn't good was only in a tooltip.
   const slow=top.length&&top[0].fit==='slow'&&top[0].note;
   if(top.length) html+='<div class="mb-quants">'+top.map(r=>row(r,true)).join('')+'</div>'+(slow?'<p class="mb-footnote">'+esc(slow)+'.</p>':'');
   if(rest.length&&can.length) html+=(top.length?'<button class="mb-fold" type="button" data-fold aria-expanded="'+!!open+'"><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg>'+(rest.length===1?'One other size':rest.length+' other sizes')+'</button>':'')+
-    '<div class="mb-others'+(open?'':' hidden')+'"><div class="mb-quants">'+rest.map(r=>row(r,false)).join('')+'</div>'+(o.sizes?'<p class="mb-footnote">'+esc(o.sizes)+'</p>':'')+'</div>';
+    '<div class="mb-others'+(open?'':' hidden')+'"><div class="mb-quants">'+rest.map(r=>row(r,false)).join('')+'</div>'+(o.sizes&&rows.length>1?'<p class="mb-footnote">'+esc(o.sizes)+'</p>':'')+'</div>';
   mbDraw(box,html);
   mbBindActions(box);
   const fold=box.querySelector('[data-fold]');
@@ -9119,13 +9120,13 @@ function mbRenderFamily(){
   const m=mb.results.find(r=>r.name===mb.selected), box=$('#mbQuants'); if(!m||!box) return;
   const sizes=m.sizes.length?m.sizes:[''];
   mbRenderChoices(box,sizes.flatMap(s=>{
-    const model=s?m.name+':'+s:m.name, mine=mbInstalledSet().has(mbKey(model))?null:mbMine((m.identities||{})[s]);
+    const model=s?m.name+':'+s:m.name, here=mbInstalledSet().has(mbKey(model)), mine=here?null:mbMine((m.identities||{})[s]);
     const row={name:s?s.toUpperCase():'Standard',best:!!s&&s===m.best,wanted:!!s&&s===mb.want}, better=(m.better||{})[s];
-    if(mine) return {...row,model:mine.name,size:mine.size,fit:mine.fit,from:mbFrom(mine)};
-    const its={...row,model,size:(m.about||{})[s],about:true,fit:(m.fits||{})[s],note:(m.fit_notes||{})[s]};
+    if(mine) return {...row,model:mine.name,size:mine.size,fit:mine.fit,mine:true,from:mbFrom(mine)};
+    const its={...row,model,mine:here,size:(m.about||{})[s],about:true,fit:(m.fits||{})[s],note:(m.fit_notes||{})[s]};
     return better?[{...better,name:row.name+' from '+mbFrom({name:better.model}),note:better.fit_note,best:!m.best,wanted:row.wanted},{...its,wanted:false}]:its;
   }),
-    {sizes:'Bigger models answer better, but more slowly.'});
+    {family:true,sizes:'Bigger models answer better, but more slowly.'});
 }
 
 // -- Installed --
