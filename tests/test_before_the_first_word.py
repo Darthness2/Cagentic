@@ -610,14 +610,16 @@ def test_unload_right_away_also_after_a_stop_before_the_first_word(gw, ollama) -
     _until(lambda: ollama.loaded == {})
 
 
-def test_a_slow_ollama_is_given_time_to_say_what_is_loaded(gw, ollama, monkeypatch) -> None:
+@pytest.mark.parametrize("takes", [0.1, 0.2, 0.3])
+def test_a_slow_ollama_is_given_time_to_say_what_is_loaded(gw, ollama, monkeypatch, takes) -> None:
     # Taken for one that never says, it was asked for the chat's name at once: that loads the
-    # model all the same, but nobody can see it or cancel it.
+    # model all the same, but nobody can see it or cancel it. And whatever time its answer takes,
+    # it is heard: when it came between two looks each time, the message waited for ever.
     monkeypatch.setattr("cagentic.model_memory.PATIENCE", 0.05)
     slowly = OllamaClient.loaded_models
 
     def loaded_models(self, *a, **kw):
-        time.sleep(0.3)
+        time.sleep(takes)
         return slowly(self, *a, **kw)
 
     monkeypatch.setattr(OllamaClient, "loaded_models", loaded_models)

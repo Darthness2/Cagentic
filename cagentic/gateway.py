@@ -6569,7 +6569,10 @@ class Gateway:
                 elif known is None and self.model_memory.is_silent():
                     tell("loading", "silent")
                 since = since or time.monotonic()
-                call.wait(1.0 if local_models.is_big(spec) else 0.25)
+                if known is not None:
+                    call.wait(1.0 if local_models.is_big(spec) else 0.25)
+                # Else that took a second already, and the answer may come any moment. One that
+                # always came during the pause was never heard, and the message waited for ever.
         finally:
             if chat is not None:
                 chat.waiting = False
