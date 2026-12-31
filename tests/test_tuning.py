@@ -204,6 +204,20 @@ def test_the_page_is_told_what_automatic_is(gw, monkeypatch, made_for: int, auto
     assert gw.tuning_status()["auto_context"] == automatic
 
 
+def test_a_model_ollama_does_not_run_is_told_with_its_own_context(gw, monkeypatch) -> None:
+    # The page showed Ollama's 64K for a model of Magnitude's, and the meter in the chat 128K.
+    from cagentic import magnitude_client
+
+    model = "hf:a/b/c.gguf"
+    monkeypatch.setitem(magnitude_client._contexts, model, 131072)
+    gw.update_settings({"tuning": {"num_ctx": 65536}})
+    # Chosen while the old model is still answering, and once its engine has it.
+    monkeypatch.setattr(gw, "_model_spec", f"magnitude:{model}")
+    assert gw.tuning_status()["context"] == 131072
+    gw.engine.state.update(active_model_spec=f"magnitude:{model}")
+    assert gw.tuning_status()["context"] == gw.engine.context_usage()["limit"] == 131072
+
+
 GB = hardware.GB
 
 

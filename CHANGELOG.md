@@ -4,6 +4,12 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## Unreleased
+
+- **Settings > Tuning shows the context length your model really has.** With a model that runs with
+  Magnitude, LM Studio or a cloud service it showed the number saved for Ollama, so it could say 64K
+  while the chat said 128K.
+
 ## 0.7.1.1 — 2026-12-31
 
 - **The Mac window has no grey bar above it any more.** The red, yellow and green buttons sit in the

@@ -856,8 +856,31 @@ def test_a_context_length_the_chosen_model_ignores_is_no_warning(gw, pg):
     pg.evaluate(show, [{"local": True, "model": "small:1b", "limits": {}}, 8192])
     assert "little room" in hint.inner_text()
     pg.evaluate(show, [{"local": False, "model": "hf:a/big.gguf"}, 8192])
-    assert hint.inner_text() == "Only for models that run with Ollama."
+    assert hint.inner_text().endswith("For models that run with Ollama you have 8K.")
     assert "pending" not in (hint.get_attribute("class") or "")
+
+
+def test_tuning_and_the_meter_name_the_same_context_length(gw, pg):
+    # Settings said 64K, the number saved for Ollama, and the meter under the chat "of 128K", about
+    # a model of Magnitude's. Both were right, and it looked like a mistake.
+    pg.evaluate("openSettings('tuning')")
+    until(lambda: pg.evaluate("_tuneStatus") is not None)
+    show = """([spec,status,saved])=>{
+      ++_tuneAsk; _tuneStatus=status; state.settings.model=spec; state.settings.tuning.num_ctx=saved; tnFill();
+      const other=document.querySelector('#tnCtxOther'), own=document.querySelector('#tnCtxOwn');
+      return {told:other.offsetParent?other.textContent:'', slider:!!own.offsetParent,
+        hint:document.querySelector('#tnCtxHint').textContent}; }"""
+    big, limit = "magnitude:hf:a/b/c.gguf", 131072
+    status = {"local": False, "model": big, "context": limit}
+    said = pg.evaluate(show, [big, status, 64000])
+    assert not said["slider"]
+    assert said["told"] == pg.evaluate("n=>ctxTokens(n,n)", limit) + " tokens" == "128K tokens"
+    assert said["hint"].startswith("Set by Magnitude for this model.")
+    assert said["hint"].endswith("For models that run with Ollama you have 64,000.")
+    # Back to one of Ollama's, and it is a setting again.
+    local = {"local": True, "model": "small:1b", "limits": {}}
+    said = pg.evaluate(show, ["small:1b", local, 65536])
+    assert said["slider"] and not said["told"]
 
 
 def test_tuning_says_once_which_rows_count_for_the_model_in_use(gw, pg):
@@ -884,7 +907,7 @@ def test_tuning_says_once_which_rows_count_for_the_model_in_use(gw, pg):
         ("openai:gpt-5.5", "This is a cloud model."),
     ):
         said = pg.evaluate(show, [spec, False])
-        assert said["rows"] == ["Context length", "Keep the model loaded"]
+        assert said["rows"] == ["Keep the model loaded"]
         assert said["card"].startswith(card) and not said["two"]
         assert said["note"].endswith("Memory and speed are only for models that run with Ollama.")
     said = pg.evaluate(show, ["small:1b", True])
