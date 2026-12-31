@@ -323,6 +323,14 @@ _ENDS = {
     # unsloth/Qwen3.5-0.8B-GGUF: does as it is told
     "qwen3.5": "{{- '<think>\\n' }}\n    {%- else %}\n        {{- '<think>\\n\\n</think>\\n\\n' }}\n"
     "    {%- endif %}\n{%- endif %}",
+    # SimeronAI/Marlin-9B: does as it is told too, the other way round
+    "marlin": "{%- if add_generation_prompt %}\n    {%- if enable_thinking is defined and "
+    "enable_thinking is false %}\n        {{- '<think>\\n\\n</think>\\n\\n' }}\n    {%- else %}\n"
+    "        {{- '<think>\\n' }}\n    {%- endif %}\n{%- endif %}",
+    # AtomicChat/Muse-Glimmer-1.5-30B-GGUF: always thinks, as hard as the instructions say
+    "glimmer": "{%- if 'reasoning strength:' not in ((ns.instructions if ns.instructions else '') "
+    "| lower) -%}{{- 'Reasoning strength: 512.' -}}{%- endif -%}"
+    "{%- if add_generation_prompt -%}{{- '<|start|>assistant' -}}{%- endif -%}",
 }
 
 
@@ -335,6 +343,8 @@ def templates(monkeypatch) -> list[tuple[str, dict]]:
         asked.append((url.rsplit("/", 1)[-1], json))
         if url.endswith("/api/show"):
             return _Reply({"template": _ENDS[json["model"]], "capabilities": ["thinking"]})
+        if url.endswith("/api/generate"):
+            return _Reply({"response": "Cat names"})
         return _Reply({"message": {"role": "assistant", "content": "ok"}})
 
     monkeypatch.setattr("cagentic.ollama_client.requests.post", post)
@@ -384,6 +394,44 @@ def test_tuning_says_when_a_model_leaves_no_choice(monkeypatch) -> None:
     told["template"] = "{%- if not enable_thinking -%}{{- '<|channel>thought\\n<channel|>' -}}"
     assert "thinks" not in OllamaClient().model_limits("gemma4")
     assert 'id="tnThinkHint"' in _HTML
+
+
+def test_thinking_off_is_not_turned_around_for_a_model_with_a_choice(templates) -> None:
+    """Marlin 9B was taken for one that always thinks, and told to: it wrote the name of the chat
+    into its thoughts, and the chat kept what the person had typed (Mete, Dec 2026)."""
+    client = OllamaClient(think=False)
+    client.short_answer("marlin", "Name this chat")
+    list(client.chat_stream("marlin", [{"role": "user", "content": "hi"}]))
+    assert [body["think"] for what, body in templates if what == "chat"] == [False, False]
+    assert "thinks" not in client.model_limits("marlin")
+
+
+def test_a_model_that_goes_by_a_strength_is_told_the_least(templates) -> None:
+    """Muse Glimmer 1.5 thought about the name of a chat first, at full strength, so that it came
+    after the first reply (Mete, Dec 2026)."""
+    client = OllamaClient(think=False)
+    chat = [{"role": "system", "content": "Be kind."}, {"role": "user", "content": "hi"}]
+    assert client.short_answer("glimmer", "Name <|eot|>this chat") == "Cat names"
+    list(client.chat_stream("glimmer", chat))
+    client.think = None
+    list(client.chat_stream("glimmer", chat))
+    [name] = [body for what, body in templates if what == "generate"]
+    assert name["raw"] and name["prompt"].endswith(
+        "user<|message|>Name this chat<|eot|><|start|>assistant to=user<|message|>"
+    )
+    off, on = [body for what, body in templates if what == "chat"]
+    assert name["options"]["num_ctx"] == off["options"]["num_ctx"]  # or it is loaded again
+    assert off["messages"][0]["content"] == "Be kind.\n\nReasoning strength: 8."
+    assert on["messages"] == chat
+
+
+@pytest.mark.parametrize(
+    "thoughts, name", [("Cat names", "Cat names"), ("Okay.\nThey ask about cats.", "")]
+)
+def test_an_answer_that_is_all_in_the_thoughts(monkeypatch, thoughts, name) -> None:
+    said = {"message": {"content": "", "thinking": thoughts}, "done_reason": "stop"}
+    monkeypatch.setattr("cagentic.ollama_client.hang_up.post", lambda *a, **k: _Reply(said))
+    assert OllamaClient().short_answer("marlin", "Name this chat") == name
 
 
 def test_a_model_that_thinks_whatever_it_is_told_still_names_a_chat(monkeypatch) -> None:

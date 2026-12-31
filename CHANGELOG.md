@@ -4,6 +4,19 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## Unreleased
+
+- **Fewer chats keep your first message as their title.** One unusable answer from the model, a
+  stopped first reply or closing the app was enough for a chat to stay without a name. Now it gets
+  one after a later reply, and so does an older chat you go on with. A copy of your message no longer
+  counts as a name, and a three-word message like "write a poem" is named after its reply.
+- **Marlin 9B names its chats.** It writes a short answer into its thoughts and stops there, and
+  Cagentic took that for no answer.
+- **Muse Glimmer 1.5 names a chat before its first reply in Ollama.** It thought about the name at
+  full strength first, so the name came after the reply.
+- **"Thinking off" is heeded by more models:** Marlin 9B no longer thinks then, and Muse Glimmer 1.5,
+  which can't stop thinking, keeps it as short as it can.
+
 ## 0.7.1.1 — 2026-12-31
 
 - **The Mac window has no grey bar above it any more.** The red, yellow and green buttons sit in the

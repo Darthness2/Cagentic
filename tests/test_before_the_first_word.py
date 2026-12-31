@@ -907,6 +907,45 @@ def test_a_stopped_reply_is_not_followed_by_a_request_for_a_name(gw, ollama) -> 
     _until(lambda: gw.session["title"] == "A short name")
 
 
+def test_an_echo_of_the_message_is_no_name(gw, ollama, monkeypatch) -> None:
+    # Muse Glimmer 1.5 called "look around my computer" "Look Around My Computer" (Dec 2026).
+    answers = iter(["Look Around My Computer.", "Files on the desktop"])
+    monkeypatch.setattr(gateway_module, "ask_briefly", lambda *a, **k: next(answers))
+    assert Turn(gw, "look around my computer").ends_within(5)
+    _until(lambda: gw.session["title"] == "Files on the desktop")
+
+
+def test_a_chat_without_a_name_gets_one_after_the_app_was_closed(gw, ollama) -> None:
+    # Which chats had none was forgotten with the app, and those kept the message for good.
+    gw._slow_to_name.add(gw._spec_of(gw.engine))
+    ollama.can_answer.clear()
+    turn = Turn(gw, "What is a comet?")
+    _until(lambda: ollama.chats())
+    gw.abort_generation()
+    assert turn.ends_within(5)
+    ollama.can_answer.set()
+    for chat in gw._all_chats():
+        chat.unnamed = ""
+    assert Turn(gw, "And how far away are they?").ends_within(5)
+    _until(lambda: gw.session["title"] == "A short name")
+
+
+def test_three_words_are_named_after_the_reply_and_again_after_a_longer_message(gw, ollama) -> None:
+    # "Write a poem" is too short to name a chat after, so it was called that for good.
+    turn = Turn(gw, "Write a poem")
+    assert turn.ends_within(5)
+    assert [d["title"] for k, d in turn.events if k == "chat_titled"] == ["Write a poem"]
+    _until(lambda: gw.session["title"] == "A short name")
+    assert _named(ollama) == 1 and "Hello there." in str(
+        next(b for _, b in ollama.asked if "short title" in str(b.get("messages")))
+    )
+    _until(lambda: not gw.beside(gw.session["id"])["naming"])
+    assert Turn(gw, "Now one about the sea in winter").ends_within(5)
+    assert _named(ollama) == 2 and gw.session["title"] == "A short name"
+    assert Turn(gw, "And one about the hills in summer").ends_within(5)
+    assert _named(ollama) == 2
+
+
 def test_an_attachment_is_in_the_name_without_its_path(gw, ollama) -> None:
     gw.session["id"] = "abc"
     asked = 'What is @.cagentic/uploads/abc/cat.png and @".cagentic/uploads/abc/dog.png"?'

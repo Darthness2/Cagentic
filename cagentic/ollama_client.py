@@ -22,7 +22,7 @@ import requests
 
 from . import hang_up, loopback, model_names
 from .hang_up import Call
-from .reasoning import split
+from .reasoning import answer_in, split
 from .tuning import BY_KEY, MEMORY_OPTIONS, frees_at_once, in_seconds, never_frees, problem
 
 _log = logging.getLogger(__name__)
@@ -193,10 +193,24 @@ _OPENS_THOUGHTS = re.compile(
     r"<think>(?:\s|\\n)*(?:['\"]\s*-?\}\}\s*)?"
     r"(?:\{\{-?\s*end\s*-?\}\}\s*|\{%-?\s*endif\s*-?%\}\s*)*$"
 )
+# Unless it leaves the choice, and only names the thoughts last. Then an empty thought stands there too.
+_LEAVES_THE_CHOICE = re.compile(r"\benable_thinking\b.*<think>(?:\s|\\n)*</think>", re.DOTALL)
 _WRITES_THOUGHTS = re.compile(r"<think>\s*\{\{-?\s*\.Thinking\s*-?\}\}\s*</think>")
 # Any chat template that knows thoughts, also where Ollama doesn't list "thinking" (Gemma 4).
 _KNOWS_THOUGHTS = re.compile(r"think|thought|reasoning", re.IGNORECASE)
 _NO_THOUGHTS = {"role": "assistant", "content": "", "thinking": "\n\n"}
+# Muse Glimmer 1.5 can't be kept from thinking, and Ollama has no way to say how much: its template
+# says "Reasoning strength: 512", the most there is, unless the instructions name one. A chat's name
+# took it more than 240 tokens like that and 80 with this line, the least it knows (Dec 2026).
+_STRENGTH = re.compile(r"""['"]reasoning strength:['"] not in""", re.IGNORECASE)
+_FEW_THOUGHTS = "Reasoning strength: 8."
+# What that template makes of one question, with the answer begun.
+_SPEAKS_AT_ONCE = (
+    "<|start|>system<|message|>You are an open source large language model trained by Meta "
+    f"Superintelligence Labs\n\n{_FEW_THOUGHTS}\n\n"
+    '# Valid recipients: "self", "user".<|eot|>'
+    "<|start|>user<|message|>{}<|eot|><|start|>assistant to=user<|message|>"
+)
 # What such a template does, and what it only says.
 _TEMPLATE_CODE = re.compile(r"\{\{.*?\}\}|\{%.*?%\}", re.DOTALL)
 _TEMPLATE_TEXT = re.compile(r"""'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*\"""", re.DOTALL)
@@ -207,6 +221,7 @@ class _Template(NamedTuple):
 
     skips_thoughts: bool | None
     shows_tools: bool
+    goes_by_strength: bool = False  # see `_FEW_THOUGHTS`
 
 
 # By server and file.
@@ -215,9 +230,14 @@ _TEMPLATES: dict[tuple[str, str], _Template] = {}
 
 def _skips_thoughts(shown: dict) -> bool | None:
     """For a model (from `/api/show`) that thinks whatever it is asked: whether it goes on after
-    `_NO_THOUGHTS`. None for all others."""
+    `_NO_THOUGHTS`. None for all others.
+
+    Marlin 9B's ends in "off: an empty thought, else: <think>". Taken for one without a choice, it
+    was told to think when the person had switched that off (Dec 2026).
+    """
     template = str(shown.get("template") or "")
-    if not _OPENS_THOUGHTS.search(template):
+    end = template[template.rfind("add_generation_prompt") :]
+    if not _OPENS_THOUGHTS.search(template) or _LEAVES_THE_CHOICE.search(end):
         return None
     return bool(_WRITES_THOUGHTS.search(template))
 
@@ -1126,6 +1146,11 @@ class OllamaClient:
             payload["think"] = True  # so that Ollama keeps them out of the answer at least
         elif template.skips_thoughts and messages and messages[-1].get("role") != "assistant":
             payload["messages"] = [*messages, _NO_THOUGHTS]
+        if template.goes_by_strength:
+            told, rest = "", messages
+            if messages and messages[0].get("role") == "system":
+                told, rest = f"{messages[0].get('content') or ''}\n\n", messages[1:]
+            payload["messages"] = [{"role": "system", "content": told + _FEW_THOUGHTS}, *rest]
 
     def _template(self, model: str) -> _Template | None:
         """Asked for once. None while Ollama says nothing about the model."""
@@ -1133,7 +1158,11 @@ class OllamaClient:
         if file not in _TEMPLATES:
             if not (shown := self._show(model)):
                 return None
-            _TEMPLATES[file] = _Template(_skips_thoughts(shown), _shows_tools(shown))
+            _TEMPLATES[file] = _Template(
+                _skips_thoughts(shown),
+                _shows_tools(shown),
+                bool(_STRENGTH.search(str(shown.get("template") or ""))),
+            )
         return _TEMPLATES[file]
 
     def shows_tools(self, model: str) -> bool:
@@ -1920,6 +1949,9 @@ class OllamaClient:
         used up by that, the answer was empty, and no chat with them ever got a name. They get room
         to think first.
         """
+        template = self._template(model)
+        if template is not None and template.goes_by_strength:
+            return self._without_a_thought(model, prompt, limit)
         thinks = (self.host, model) in _THINK_ANYWAY
         payload: dict[str, Any] = {
             "model": model,
@@ -1947,12 +1979,40 @@ class OllamaClient:
         data = r.json()
         message = data.get("message") or {}
         text = str(message.get("content") or "")
-        if not thinks and data.get("done_reason") == "length":
-            thoughts, answer = split(text)
-            if (message.get("thinking") or thoughts) and not answer.strip():
-                _THINK_ANYWAY.add((self.host, model))
-                return self.short_answer(model, prompt, limit)
-        return text
+        thoughts, answer = split(text, str(message.get("thinking") or ""))
+        if answer or not thoughts:
+            return text
+        if data.get("done_reason") != "length":
+            return answer_in(thoughts)
+        if thinks:
+            return ""
+        _THINK_ANYWAY.add((self.host, model))
+        return self.short_answer(model, prompt, limit)
+
+    def _without_a_thought(self, model: str, prompt: str, limit: int) -> str:
+        """`short_answer` of a model that `_STRENGTH` fits, which picks who it speaks to first: itself,
+        in thoughts, or the person. With that already written it has its answer in 6 tokens instead of
+        80, so a chat has its name before the reply and not after it (Mete, Dec 2026)."""
+        payload: dict[str, Any] = {
+            "model": model,
+            "prompt": _SPEAKS_AT_ONCE.format(re.sub(r"<\|\w+\|>", "", prompt)),
+            "raw": True,
+            "stream": False,
+            # Now and then it goes on after its answer, with the next message.
+            "options": {"temperature": 0.2, "num_predict": limit, "stop": ["<|"]},
+        }
+        self._apply_keep_alive(payload)
+        with self._noted(payload) as answered:
+            r = hang_up.post(
+                f"{self.host}/api/generate",
+                json=payload,
+                timeout=(self.connect_timeout, self.nonstream_read_timeout),
+            )
+            if r.status_code == 200:
+                answered()
+        if r.status_code != 200:
+            raise self._failed(r.status_code, r.text, model)
+        return str(r.json().get("response") or "")
 
     def chat_stream(
         self,
