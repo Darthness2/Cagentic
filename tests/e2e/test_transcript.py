@@ -1798,6 +1798,30 @@ def test_half_a_card_is_nothing_to_read(page) -> None:
         assert page.locator(".pn-card").count() == cards
 
 
+def test_a_card_that_a_model_marked_as_json_is_drawn(page) -> None:
+    """Muse Glimmer did, and a list stood there as one long line of code."""
+    card = '{"panel":"list","title":"At a glance","items":["AnyGear","Desktop"]}'
+    code = '{"panels":[1]}'
+    text = (
+        f"Here.\n\n```json\n{code}\n```\n\n```json\n{card}\n```\n\nAnd:\n\n```\n{card}\n```\nDone."
+    )
+    page.evaluate(
+        "text => { clearLog(); drawSaved([{role:'assistant',content:text}]); }",
+        text.replace("AnyGear", "One", 1),
+    )
+    assert page.locator(".pn-card").count() == 2
+    assert page.locator(".j-thread pre").all_inner_texts() == [code]
+    assert '"panel"' not in page.evaluate("replyText(document.querySelector('.msg-row.assistant'))")
+    # While it arrives, not a letter of it is shown as code.
+    seen = page.evaluate(
+        """text => { const out=new Set(); for(let n=1;n<text.length;n++)
+            for(const b of replyBlocks(text.slice(0,n),true)) if(b.includes('panel&quot;')||b.includes('"panel"')) out.add(b);
+            return [...out]; }""",
+        f"Here.\n\n```json\n{card}\n",
+    )
+    assert seen == []
+
+
 HOSTILE = [
     {
         "panel": "stats",

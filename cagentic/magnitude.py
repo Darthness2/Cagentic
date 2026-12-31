@@ -1033,7 +1033,16 @@ class Engine:
             last = before.get(m["id"]) or {}
             sees = last.get("vision") if m["vision"] is None else m["vision"]
             context = m["context"] or last.get("context") or 0
-            known.append({**{key: m[key] for key in keep}, "context": context, "vision": sees})
+            fits = last if m["fit"] == "checking" else m
+            known.append(
+                {
+                    **{key: m[key] for key in keep},
+                    "context": context,
+                    "vision": sees,
+                    "fit": fits.get("fit") or "checking",
+                    "streamed": bool(fits.get("streamed")),
+                }
+            )
         if known != self.known_models():
             self._known = known
             storage.put(_NAMESPACE, "models", known)

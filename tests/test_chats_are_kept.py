@@ -26,6 +26,7 @@ from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.engine import CLOSED, CLOSED_AT_ONCE
 from cagentic.gateway import Gateway
+from cagentic.services.compact import SUMMARY_MARKER, view
 from cagentic.tasks import TaskGraph
 
 
@@ -675,13 +676,14 @@ def test_search_finds_what_was_said_and_nothing_else(home, library, query, found
         assert results[0]["snippet"]
 
 
-def test_a_chart_is_found_by_its_words_and_not_by_its_json(home):
+@pytest.mark.parametrize("tag", ["hud", "json"])
+def test_a_chart_is_found_by_its_words_and_not_by_its_json(home, tag):
     """ "values" and "title" found every chat with a chart, and what was found stood between
     brackets and quotes."""
     chart = (
         '{"panel":"pie","title":"Where it went","labels":["Rent","K\\u00fcche"],"values":[40,35.5]}'
     )
-    chat_id = seed("where did it go", f"Look.\n\n```hud\n{chart}\n```\n\nMostly rent.")
+    chat_id = seed("where did it go", f"Look.\n\n```{tag}\n{chart}\n```\n\nMostly rent.")
     for word in ("values", "labels", "panel", "hud"):
         assert sessions.search(word) == [], word
     [found] = make_gateway(home).search_chats("k\u00fcche")["results"]
@@ -995,3 +997,75 @@ def test_a_project_or_a_task_whose_file_is_locked_is_not_half_deleted(home, monk
     assert "error" not in gw.delete_project(project) and graph.delete(task)
     storage._MIGRATED.clear()  # as after a restart
     assert not projects.list_all() and not TaskGraph().list()
+
+
+def _condensed_by_an_older_version(chat_id: str) -> None:
+    """0.7.0 put a summary in the place of the older messages, and had written each to a transcript."""
+    from cagentic.services import transcript
+
+    call = {"id": "c1", "function": {"name": "read_file", "arguments": {"path": "a.txt"}}}
+    for role, content, extra in (
+        ("user", "Part 1", {}),
+        ("assistant", "", {"tool_calls": [call, {**call, "id": "c2"}]}),
+        ("tool", "the file", {"name": "read_file"}),
+        ("assistant", "One.", {}),
+        ("user", "go on", {}),
+        ("assistant", "Two.", {}),
+        ("user", "go on", {}),
+        ("assistant", "Three.", {}),
+        ("user", "Part 4", {}),
+        ("assistant", "Four.", {}),
+    ):
+        transcript.record(chat_id, role, content, **extra)
+    with transcript.transcript_path(chat_id).open("a", encoding="utf-8") as f:
+        f.write('{"role": "user", "con')  # the computer was switched off just then
+    session = sessions.make("test-model", "")
+    session["id"] = chat_id
+    session["messages"] = [
+        {"role": "system", "content": f"{SUMMARY_MARKER}\n- user: Part 1"},
+        {"role": "user", "content": "go on"},
+        {"role": "assistant", "content": "Three."},
+        {"role": "user", "content": "Part 4"},
+        {"role": "assistant", "content": "Four."},
+    ]
+    sessions.save(session)
+
+
+def test_a_chat_that_an_older_version_had_shortened_is_whole_again(home):
+    _condensed_by_an_older_version("long-one")
+    gw = make_gateway(home)
+    messages = sessions.load("long-one")["messages"]
+    assert [m["content"] for m in messages if m["role"] in ("user", "assistant")] == [
+        *("Part 1", "", "One.", "go on", "Two.", "go on", "Three.", "Part 4", "Four."),
+    ]
+    # Each call has its one result, also the one that nothing is known of.
+    results = [(m["tool_call_id"], m["content"]) for m in messages if m["role"] == "tool"]
+    assert results == [("c1", "the file"), ("c2", "(not run)")]
+    # The model goes on with the summary, as in a chat that was condensed today.
+    assert [m["content"] for m in view(messages)][1:] == ["go on", "Three.", "Part 4", "Four."]
+    say(gw, "Part 5", "long-one")
+    stored = sessions.load("long-one")["messages"]
+    assert [m["content"] for m in stored].count("Part 1") == 1
+    assert [m["content"] for m in stored][-2:] == ["Part 5", "re: Part 5"]
+
+
+def test_two_that_have_a_shortened_chat_open_still_write_into_one(home):
+    _condensed_by_an_older_version("long-one")
+    ours, theirs = sessions.load("long-one"), sessions.load("long-one")
+    theirs["messages"].append({"role": "user", "content": "from the terminal"})
+    sessions.save(theirs)
+    ours["messages"].append({"role": "user", "content": "from the app"})
+    sessions.save(ours)
+    assert len(sessions.list_all()) == 1
+    said = [m["content"] for m in sessions.load("long-one")["messages"]]
+    assert said.count("Part 1") == 1 and said[-2:] == ["from the terminal", "from the app"]
+
+
+def test_a_transcript_that_does_not_fit_the_chat_changes_nothing(home):
+    _condensed_by_an_older_version("long-one")
+    session = sessions.load("long-one")
+    session["messages"] = [session["messages"][0], {"role": "user", "content": "Something else"}]
+    before = [m["content"] for m in session["messages"]]
+    session["messages"][0] = {"role": "system", "content": f"{SUMMARY_MARKER}\n- user: x"}
+    sessions.save(session)
+    assert [m["content"] for m in sessions.load("long-one")["messages"]][1:] == before[1:]

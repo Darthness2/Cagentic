@@ -85,6 +85,15 @@ def engine_for(
     return "magnitude" if fit == "no" or installed and fit != "unknown" else "ollama"
 
 
+def its_context(context: int, own: int = 0) -> int:
+    """How many tokens Magnitude loads a model with: *own* is what it says itself, if it has.
+
+    The context length in Settings (*context*) is Ollama's. Set to 1024K it made every one of
+    Magnitude's models "Too big for this computer", also those that had been answering (Dec 2026).
+    """
+    return own or min(context, magnitude.MAX_CONTEXT)
+
+
 # Of the formats that some version of Ollama can't open, those that Magnitude can (0.3.51 names
 # them). The usual ones, which every engine reads, are "".
 _READS = frozenset({"", "TQ1_0", "TQ2_0", "NVFP4", "FP8"})
@@ -122,6 +131,10 @@ def route_quants(
         ):
             swapped[q["model"]] = spec
             q = {**q, "model": spec}
+            if not q.get("unsupported"):
+                model = {"name": info["repo"], "architecture": architecture, **about}
+                model["context"] = its_context(model.get("context", hardware.DEFAULT_CONTEXT))
+                q |= hardware.verdict(hw, q["size"], **model)
         quants.append(q)
     recommended = info.get("recommended") or ""
     return {**info, "quants": quants, "recommended": swapped.get(recommended, recommended)}
@@ -167,6 +180,7 @@ def big_picks(
 
     *known* are names of models that are here or suggested already.
     """
+    context = its_context(context)
     seen = {model_hub.identity(name) for name in known}
     picks: list[dict] = []
     for rows in (magnitude.engine.picks(), _BIG):
@@ -207,6 +221,7 @@ def runs_better(model: str, hw: hardware.Hardware, context: int) -> dict | None:
     on the first tab and "Runs slowly, about 58 GB" in the library: two files of one model, which
     nobody could know.
     """
+    context = its_context(context)
     for m in _BIG:
         if model_hub.which_model(PREFIX + m["id"]) == model:
             about: dict[str, Any] = {"name": m["name"], "architecture": "moe", "context": context}
@@ -242,7 +257,31 @@ def facts(row: dict) -> dict:
         "found_in": row.get("found_in") or "",
         "external": bool(row.get("external")),
         "sees": row.get("vision"),
+        "context": int(row.get("context") or 0),
+        "runs": row.get("fit") or "",  # by Magnitude, which has tried: see `fit_here`
+        "streamed": bool(row.get("streamed")),
     }
+
+
+def fit_here(row: dict, reckoned: dict[str, str]) -> dict[str, str]:
+    """`fit` and `fit_note` of a model of Magnitude's that is here, where *reckoned* is what
+    `hardware.verdict` makes of its size.
+
+    That counts the graphics card and the memory. Magnitude can leave a part of a mixture of experts
+    on the disk as well, and it has tried the model out: one that had been answering was "Too big for
+    this computer" in the list (NemoChonk Nano 95B, Dec 2026).
+    """
+    if row.get("runs") == "no":
+        return {"fit": "no", "fit_note": "It needs more memory than this computer has"}
+    if reckoned["fit"] != "no":
+        return reckoned
+    if row.get("runs") != "yes":
+        return {"fit": "unknown", "fit_note": "Whether it fits is known once Magnitude has run it"}
+    if row.get("streamed"):
+        note = "Too large for this computer's memory, so part of it stays on the disk"
+        return {"fit": "slow", "fit_note": f"{note} and replies are slow"}
+    note = "Takes nearly all of this computer's memory, so replies are slow"
+    return {"fit": "slow", "fit_note": note}
 
 
 def installed(ollama_names: set[str] | None, patience: float = 60.0) -> list[dict]:
@@ -254,14 +293,17 @@ def installed(ollama_names: set[str] | None, patience: float = 60.0) -> list[dic
     what it has (None): offered as Magnitude's own, they were gone again once it answered.
     """
     listed = magnitude.engine.look(patience).value or []
-    rows = [m for m in listed if m["state"] in magnitude.HAVE] or magnitude.engine.known_models()
+    now = [m for m in listed if m["state"] in magnitude.HAVE]
+    rows = now or magnitude.engine.known_models()
     return [
         {
             **facts(m),
             "modified": "",
             "family": "",
             "format": "gguf",
-            "unsupported": _cannot_run(m),
+            # What it said last time refuses nothing: the computer may have more memory by now, and
+            # choosing the model is what has Magnitude look again.
+            "unsupported": _cannot_run(m) if now else "",
         }
         for m in rows
         if m.get("found_in") != "Ollama"

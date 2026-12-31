@@ -907,6 +907,19 @@ document.addEventListener('click',e=>{
 // ---- WHAT A REPLY CARRIES FOR THE APP ----------------------------------------
 // A card is written as a ```hud block (cagentic/gateway.py, _HUD_INSTRUCTIONS). A reply that was
 // stopped, or a model that forgot the last fence, ends inside one.
+// Models also mark the block `json`, or not at all, because that is what is in it (Muse Glimmer, Dec 2026):
+// a list stood there as a line of code. What is in it says that it is a card.
+const CARD_KINDS='stats|metric|list|table|image|web|alert|progress|map|bar|line|pie|actions|choices|form|checklist';
+const CARD_START_RX=new RegExp('^\\s*\\{\\s*"panel"\\s*:\\s*"(?:'+CARD_KINDS+')"','i'), FENCED_RX=/(^|\n)([ \t]*)(`{3,})([^\n`]*)\n([\s\S]*?)(\n[ \t]*\3[ \t]*(?=\n|$)|$)/g;
+// *arriving*: a block that may still turn out to be one isn't shown yet.
+function withCards(raw,arriving){
+  return String(raw||'').replace(FENCED_RX,(whole,before,indent,fence,tag,body,end)=>{
+    if(fence!=='```'||!/^\s*(?:json)?\s*$/i.test(tag)) return whole;
+    if(CARD_START_RX.test(body)) return before+indent+'```hud\n'+body+end;
+    const so=body.replace(/\s/g,'');
+    return arriving&&!end&&('{"panel":"'.startsWith(so)||/^\{"panel":"\w*$/.test(so))?before:whole;
+  });
+}
 const HUD_RX = /```hud\s*\n?([\s\S]*?)(```|$)/g;
 // What a reply carries for the app rather than for the reader: a chart's JSON, the plan, step
 // markers, a tool call written out by a model without tool support. The page draws each of them
@@ -917,7 +930,7 @@ const DIRECTIVES_RX=/```hud\s*\n?[\s\S]*?(?:```|$)|<plan>[\s\S]*?<\/plan>|<step\
 const OPEN_DIRECTIVE_RX=/(?:```hud|<plan>|<tool>|<step\s|<[\uFF5C|]tool\u2581)[\s\S]*$/i;
 const STARTED_DIRECTIVE_RX=/(?:<(?:p(?:l(?:an?)?)?|t(?:o(?:ol?)?)?|s(?:t(?:ep?)?)?)?|```h(?:ud?)?)$/i;
 function shownText(text,arriving){
-  let t=String(text||'').replace(DIRECTIVES_RX,'');
+  let t=withCards(text,arriving).replace(DIRECTIVES_RX,'');
   if(arriving) t=t.replace(OPEN_DIRECTIVE_RX,'').replace(STARTED_DIRECTIVE_RX,'').replace(/^\s*\n/,'');
   return arriving?t:t.trim();
 }
@@ -1060,7 +1073,7 @@ function addPlanBlock(steps,done){
 // while the text is read, so that a list, and the sources at the end, go on past it. *cut*: it ended in
 // the middle.
 function replyBlocks(raw,arriving,cut){
-  const found=[], text=String(raw||'').replace(HUD_RX,(whole,body,end)=>arriving&&!end?whole:'\n\n\uE000'+(found.push([body.trim(),!end])-1)+'\uE001\n\n');
+  const found=[], text=withCards(raw,arriving).replace(HUD_RX,(whole,body,end)=>arriving&&!end?whole:'\n\n\uE000'+(found.push([body.trim(),!end])-1)+'\uE001\n\n');
   const said=shownText(text,arriving);
   return mdBlocks(cut?cutOff(said):completeStreamingMarkdown(said,!arriving),arriving).map(b=>{
     const m=/^<p>\uE000(\d+)\uE001<\/p>$/.exec(b), card=m&&found[m[1]];
@@ -2246,7 +2259,7 @@ function replyText(row){
   // A card stands in the text, so its rows are copied from there, in its place.
   return [...row.querySelectorAll('.msg-body')].map(body=>{
     const slots=body.querySelectorAll('.card-slot'); let n=0;
-    return shownText((body._raw??'```hud```').replace(HUD_RX,()=>'\uE000'+(n++)+'\uE001')).replace(/\s*\uE000(\d+)\uE001\s*/g,(m,i)=>'\n\n'+slotText(slots[i])+'\n\n').trim();
+    return shownText(withCards(body._raw??'```hud```').replace(HUD_RX,()=>'\uE000'+(n++)+'\uE001')).replace(/\s*\uE000(\d+)\uE001\s*/g,(m,i)=>'\n\n'+slotText(slots[i])+'\n\n').trim();
   }).filter(Boolean).join('\n\n');
 }
 /* The line over steps that followed one another, where they happened, and it says what they were:
@@ -3195,13 +3208,13 @@ function paintLiveBody(final){
   if(!live.body||!live.body.isConnected) return;
   if(!final&&!live.planned) addPlanBlock(planSteps(live.raw));
   final=final===true;
-  const blocks=replyBlocks(live.raw,!final), card=final?-1:live.raw.lastIndexOf('```hud');
+  const raw=withCards(live.raw,!final), blocks=replyBlocks(raw,!final), card=final?-1:raw.lastIndexOf('```hud');
   paintBlocks(live.body,blocks); fillCards(live.body);
   // Copy and Regenerate belong to text; a reply that has only called tools has none yet.
   if(blocks.length) live.row.classList.remove('tool-only');
   // The numbers of a card take a while to arrive, and for that long nothing moved on the screen.
-  const drawing=card>=0&&!live.raw.includes('```',card+6);
-  if(drawing){ wait.what=/"(?:panel|type)"\s*:\s*"(?:bar|column|line|area|pie|donut|chart)/.test(live.raw.slice(card))?'Drawing a chart':'Making a card'; if(wait.phase!=='card') showStatus('card'); }
+  const drawing=card>=0&&!raw.includes('```',card+6);
+  if(drawing){ wait.what=/"(?:panel|type)"\s*:\s*"(?:bar|column|line|area|pie|donut|chart)/.test(raw.slice(card))?'Drawing a chart':'Making a card'; if(wait.phase!=='card') showStatus('card'); }
   else if(blocks.length) clearThinking();
   live.body.classList.toggle('cursor',!drawing); scrollDown();
   if(!final&&!drawing) quietSoon();
@@ -3249,7 +3262,7 @@ function dropStep(){
 }
 // The finished text of one step with its cards, live or saved.
 function showAnswer(text){
-  if(!live.body&&(shownText(text)||text.includes('```hud'))) ensureLiveBody();
+  if(!live.body&&(shownText(text)||withCards(text).includes('```hud'))) ensureLiveBody();
   if(live.body){ live.raw=text; settleLiveBody(); }
 }
 // ---- WAITING FOR THE MODEL ----------------------------------------------------
@@ -5443,9 +5456,10 @@ function modelFacts(m){
   if(mb.deleting.has(mbKey(m.spec))) return 'Deleting…';
   if(m.missing) return 'Not installed';
   if(m.unsupported&&mm.why===m.spec) return m.unsupported;
-  return [m.remote?'':fmtSize(m.size),m.unsupported?'Can’t run':fitWords(m.fit),m.sees&&(!m.remote||mm.sees)?'Sees pictures':''].filter(Boolean).join(' · ');
+  return [m.remote?'':fmtSize(m.size),m.unsupported?'Can’t run':fitWords(m.fit,m.fit_note),m.sees&&(!m.remote||mm.sees)?'Sees pictures':''].filter(Boolean).join(' · ');
 }
-function fitWords(fit){ return fit==='no'?'Too big for this computer':(FIT[fit]||[''])[0]; }
+// Where the setting is what makes it too big, a smaller one lets the same model run.
+function fitWords(fit,note){ return fit==='no'?(/^With a context length/.test(note||'')?'Too big with your context length':'Too big for this computer'):(FIT[fit]||[''])[0]; }
 // Every model that can be chosen: one list for the menu, the settings and the command palette.
 function mmModels(){ return (mm.catalog||fallbackCatalog()).groups.flatMap(g=>g.models); }
 // Those of them that can answer. The menu has the others too, with the reason.
@@ -9259,7 +9273,7 @@ function mbRenderInstalled(again){
         '<span class="mb-row-main"><span class="mb-row-title" title="'+esc(m.name)+'">'+esc(name)+'</span>'+
         (m.unsupported?'<span class="mb-row-sub is-bad">'+esc(m.unsupported)+'</span>'
           :(m.remote?'':'<span class="mb-row-sub mem-detail hidden" data-mem-detail="'+esc(m.name)+'"></span>')+
-           '<span class="mb-row-sub mm-facts">'+mbLine([m.remote||m.can_chat===false?'':fitWords(m.fit),m.modified?'Added '+mbAgo(m.modified):'',m.source==='found'?'From another app':'',owner])+'</span>')+'</span>'+
+           '<span class="mb-row-sub mm-facts">'+mbLine([m.remote||m.can_chat===false?'':fitWords(m.fit,m.fit_note),m.modified?'Added '+mbAgo(m.modified):'',m.source==='found'?'From another app':'',owner])+'</span>')+'</span>'+
         (m.remote||m.unsupported||going?'':'<button class="mb-btn quiet hidden" type="button" data-mem="'+esc(m.name)+'"></button>')+
         '<span class="mb-row-size">'+esc(m.remote?'Cloud':fmtSize(m.size))+'</span>'+
         '<span class="mb-row-actions">'+mbUseButton(m.name)+(going?'</span></div>':

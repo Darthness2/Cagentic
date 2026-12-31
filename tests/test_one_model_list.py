@@ -1633,3 +1633,71 @@ def test_magnitudes_refusals_do_not_quote_its_command_line():
     assert str(error) == (
         "This model needs 184.4 GB more memory than this computer has. Try a smaller one."
     )
+
+
+def test_a_model_that_magnitude_runs_partly_from_the_disk_is_not_too_big(
+    gateway, engine, monkeypatch
+):
+    """NemoChonk Nano 95B had been answering, and the list said "Too big for this computer"."""
+    monkeypatch.setattr(
+        gateway, "_computer", lambda: (hardware.Hardware(ram=64 * GB, vram=16 * GB), 32768)
+    )
+
+    def label(**said):
+        engine.shown = [row(size=105 * GB, **said)]
+        listed = next(m for m in gateway.installed_models()["models"] if m["name"] == BIG)
+        return listed["fit"], listed["unsupported"]
+
+    assert label(fit="yes", streamed=True) == ("slow", "")
+    assert label(fit="yes") == ("slow", "")
+    assert label(fit="checking") == ("unknown", "")
+    fit, why = label(fit="no")
+    assert fit == "no" and "more memory" in why
+
+
+def test_what_magnitude_said_of_a_model_is_remembered_while_it_is_off(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(magnitude, "executable", lambda: "magnitude")
+    real = magnitude.Engine()
+    real._remember([row(fit="yes", streamed=True), row("other", fit="no")])
+    real._remember([row(fit="checking"), row("other", fit="checking")])
+    monkeypatch.setattr(magnitude, "engine", real)
+    monkeypatch.setattr(real, "look", lambda *_a: magnitude_look([]))
+    big, other = local_models.installed(set())
+    too_big = {"fit": "no", "fit_note": ""}
+    assert local_models.fit_here(big, too_big)["fit"] == "slow"
+    # Said in the list, but choosing it has Magnitude look again: there may be more memory by now.
+    assert local_models.fit_here(other, too_big)["fit"] == "no" and other["unsupported"] == ""
+
+
+def magnitude_look(rows):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(value=rows)
+
+
+def test_the_context_length_of_ollama_makes_no_magnitude_model_too_big(gateway, engine):
+    """At 1024K, 52 GB for the conversation alone were added to models that Magnitude had loaded with
+    128K, and that had been answering (Mete's PC, Dec 2026)."""
+    gateway.config["ollama"] = {"num_ctx": 1024 * 1024}
+    engine.shown = [row(size=30 * GB, context=0)]
+    listed = {m["name"]: m for m in gateway.installed_models()["models"]}
+    assert listed[BIG]["fit"] in ("good", "slow")
+    # Ollama does load its own with it, and the note says what is in the way.
+    assert listed["qwen3:8b"]["fit"] == "no"
+    assert listed["qwen3:8b"]["fit_note"].startswith("With a context length of 1024K")
+    assert local_models.big_picks(CARD, context=1024 * 1024), "nor any that it suggests"
+
+
+def test_a_file_that_magnitude_will_run_is_measured_with_its_context():
+    file = f"{BIG_ID.split('/', 3)[-1]}"
+    listing = {"repo": REPO, "quants": [_quant(30 * GB, file)], "recommended": ""}
+    routed = local_models.route_quants(
+        listing, "qwen4exp", CARD, set(), set(), context=1024 * 1024, longest=0
+    )
+    [q] = routed["quants"]
+    assert q["model"].startswith("magnitude:") and q["fit"] != "no"
+
+
+def _quant(size, file):
+    return {"model": f"hf.co/{REPO}:Q4_K_M", "files": [file], "size": size, "fit": "no"}

@@ -908,7 +908,8 @@ def _written_call(messages: list[dict], start: int, content: str) -> tuple[list[
 _HUD_INSTRUCTIONS = """=== Cards in your reply ===
 Besides your normal reply, you MAY draw cards by writing one or more
 fenced code blocks with the language tag `hud`, each containing a single JSON
-object. A card appears in your reply at the place where you write its block.
+object. Begin each with ```hud, not with ```json.
+A card appears in your reply at the place where you write its block.
 Use them when a visual would help — comparisons, status, search hits,
 images, locations, key numbers, charts. Keep prose short when you show a card.
 
@@ -4157,6 +4158,14 @@ class Gateway:
                 hw, size, name=name, architecture=architecture, context=context, longest=longest
             )
 
+        def fits_magnitude(m: dict) -> dict[str, str]:
+            kind = "" if m.get("external") else "moe"
+            room = local_models.its_context(context, m.get("context") or 0)
+            reckoned = hardware.verdict(
+                hw, m["size"], name=m["title"], architecture=kind, context=room
+            )
+            return local_models.fit_here(m, reckoned)
+
         # What was downloaded for Magnitude is a mixture of experts, though not every name says so
         # (Inkling 2 Mini, "Runs well" in the search and slow once it was here). Magnitude doesn't
         # say what kind it is. A file of another program's it only found can be of any kind.
@@ -4165,7 +4174,7 @@ class Gateway:
                 **m,
                 "also": [],
                 "can_chat": can_chat(m),
-                **fits(m["size"], m["title"], "" if m.get("external") else "moe"),
+                **fits_magnitude(m),
             }
             for m in found.magnitude
         ]
