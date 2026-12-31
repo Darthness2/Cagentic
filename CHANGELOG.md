@@ -26,6 +26,8 @@ publishes a release.
   while the chat said 128K.
 - **The context length of a model that runs with Magnitude can be changed** in Settings > Tuning. It
   goes for that model alone, and the slider has the sizes Magnitude offers for it on your computer.
+- On a Mac, the button for the sidebar can no longer end up under the window's own three buttons after
+  a change of the page's size.
 
 ## 0.7.1.1 — 2026-12-31
 

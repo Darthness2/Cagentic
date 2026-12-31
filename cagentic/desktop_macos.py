@@ -552,7 +552,9 @@ class _TitleBar:
             place.origin.x = LIGHTS_LEFT + at * apart
             place.origin.y = (height - place.size.height) / 2
             button.setFrameOrigin_(place.origin)
-            self.ends = place.origin.x + place.size.width
+        # Once, at the end: another thread reads it to tell the page (`title_bar_room`). Half-way
+        # through the three it got the end of the first, and the page's button lay under the others.
+        self.ends = place.origin.x + place.size.width
 
 
 def install_title_bar(window: Any, on_change: Callable[[], None]) -> bool:
