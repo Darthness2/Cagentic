@@ -147,6 +147,23 @@ def test_a_dial_changed_during_a_reply_waits_for_its_end(gw, sent) -> None:
     assert sent[-1]["options"]["num_ctx"] == 4096
 
 
+def test_a_model_chosen_during_a_reply_gets_what_is_set_before_its_end(gw, sent) -> None:
+    # Its client was made when it was chosen. A dial set after that went to the one still answering,
+    # and to the open chat's.
+    chat = gw._open
+    with chat.lock:  # as `run_turn` holds it
+        gw._begin_reply(lambda *_: None)
+        assert "error" not in gw.set_model("another")
+        gw.new_chat()
+        assert "error" not in gw.set_model("a-third-one")
+        gw.update_settings({"tuning": {"num_predict": 300, "keep_alive": "1h", "num_ctx": 8192}})
+        gw._end_reply(chat)
+    chat.engine._chat_once(yield_deltas=False)
+    asked = sent[-1]
+    assert (asked["model"], asked["keep_alive"]) == ("another", "1h")
+    assert (asked["options"]["num_predict"], asked["options"]["num_ctx"]) == (300, 8192)
+
+
 def test_a_dial_goes_back_to_automatic(gw, sent) -> None:
     gw.update_settings({"tuning": {"num_gpu": 12, "top_p": 0.5}})
     result = gw.update_settings({"tuning": {"num_gpu": None, "top_p": None}})

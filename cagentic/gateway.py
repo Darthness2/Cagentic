@@ -1806,7 +1806,15 @@ class Gateway:
         kept = [c.engine.client for c in chats if c.emit is not None]
         kept = kept if name in tuning.MEMORY_OPTIONS else []
         # The app's own engine answers nobody. It keeps what the next chat starts with.
-        for engine in (self.agent.engine, *(chat.engine for chat in chats)):
+        engines: list[Any] = [self.agent.engine, *(chat.engine for chat in chats)]
+        if key.startswith("ollama."):
+            # And a model that was chosen during a reply is only waiting for its end.
+            engines += [
+                SimpleNamespace(client=chat.client)
+                for chat in chats
+                if chat.client is not chat.engine.client
+            ]
+        for engine in engines:
             if any(engine.client is client for client in kept):
                 self._late_dials.add(name)
                 continue
@@ -6595,7 +6603,7 @@ class Gateway:
             theirs = self._spec_of(other.engine)
             if not 0 < other.place < chat.place or other.rests or not self._runs_here(other.engine):
                 continue
-            if self._model_id(theirs) == self._model_id(mine):
+            if self._model_id(theirs) in self._ids(mine):
                 if self._loaded_with(engine) != self._loaded_with(other.engine):
                     return other
             elif not all(
@@ -6659,7 +6667,8 @@ class Gateway:
     def _tell_the_line(self) -> None:
         first: dict[str, _Chat] = {}
         for chat in self._line:
-            ahead = first.setdefault(self._model_id(self._spec_of(chat.engine)), chat)
+            # Two names of one file are one model in memory, with one line of requests.
+            ahead = first.setdefault(min(self._ids(self._spec_of(chat.engine))), chat)
             now = ahead if ahead is not chat else None
             if now is not chat.behind:
                 self._tell_whose_turn(chat, now)

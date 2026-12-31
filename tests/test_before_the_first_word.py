@@ -1476,6 +1476,25 @@ def _elsewhere(gw: Gateway, message: str, model: str = "") -> Turn:
     return Turn(gw, message)
 
 
+def test_two_names_of_one_model_stand_in_one_line(gw, ollama) -> None:
+    # "gemma4" and "gemma4:12b" are one file, and one model in memory. The second chat said
+    # "Reading your message" for as long as the first one's answer took.
+    ollama.models["also-big"], ollama.copy_of["also-big"] = ollama.models["big"], "big"
+    assert Turn(gw, "Is a heat pump loud?").ends_within(5)
+    ollama.one_at_a_time = True
+    ollama.can_answer.clear()
+    first, asked_in = Turn(gw, "And in winter?"), gw.session["id"]
+    _until(lambda: ollama.line)
+    second = _elsewhere(gw, "What is a comet made of?", model="also-big")
+    _until(second.told)
+
+    ollama.can_answer.set()
+
+    assert first.ends_within(5) and second.ends_within(5)
+    assert second.told()[0] == ("queued", asked_in)
+    assert ollama.loads == ["big"]
+
+
 def test_a_second_chat_says_whose_reply_comes_first(gw, ollama, monkeypatch) -> None:
     # Ollama answers one request after the other. The second chat said "Reading your message" for
     # as long as the first reply took. Its name counted as too slow, and no chat got one any more.
