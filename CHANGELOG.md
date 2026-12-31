@@ -27,6 +27,7 @@ publishes a release.
 - "Get one that can", for pictures, lists the models that see them, and more of those are marked in
   the search on Hugging Face.
 - A project that is deleted right after it was renamed stays deleted.
+- A reminder for today's date that names last year is no longer kept in the past.
 - A server that only speaks http isn't called a certificate problem any more, and a picture that is
   too large for the terminal says what the limit is.
 - After an update, Cagentic says once that "Act without asking" now ends when you quit, and that an

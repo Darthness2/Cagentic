@@ -156,7 +156,9 @@ def test_a_command_is_not_lost_on_a_poll_that_hung_up(bridge):
     time.sleep(0.2)
     chrome = _Chrome(bridge, "one")  # the worker, started again
     waiting.join(10)
-    assert box == {"ok": True, "result": "one did read"}
+    # Failed once on a Mac of GitHub's, with nothing to tell where the command was (Dec 2026).
+    where = (bridge._queue, bridge._handed, bridge._polls, bridge._seen, time.monotonic())
+    assert box == {"ok": True, "result": "one did read"}, (chrome.ids, *where)
     chrome.close()
 
 
