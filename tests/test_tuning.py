@@ -91,7 +91,9 @@ def test_a_box_offers_no_number_that_is_refused() -> None:
 def test_automatic_sends_nothing_new(sent) -> None:
     client = build_client({}, "ollama")
     client.chat("m", [], options={"temperature": 0.4})
-    assert set(sent[0]["options"]) == {"temperature", "num_ctx"}
+    # How long a reply may get is the context, and Ollama wouldn't end it there by itself.
+    assert set(sent[0]["options"]) == {"temperature", "num_ctx", "num_predict"}
+    assert sent[0]["options"]["num_predict"] == sent[0]["options"]["num_ctx"]
     assert "think" not in sent[0]
 
 

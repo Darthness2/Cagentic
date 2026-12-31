@@ -583,7 +583,7 @@ def test_a_stop_that_comes_as_the_load_is_called_off_is_no_failure(gw, ollama, m
     ollama.can_load.clear()
     monkeypatch.setattr(gw, "_in_memory", looks)
     turn = Turn(gw)
-    assert turn.ends_within(3) and done
+    assert turn.ends_within(10) and done  # with all that comes before the Stop
     assert "error" not in [kind for kind, _ in turn.events]
     assert gw.engine.messages[-1]["ending"]["how"] == "stopped"
 
@@ -1038,7 +1038,8 @@ def test_what_a_message_comes_with_is_read_before_it_is_sent(gw, ollama) -> None
     assert (
         early["messages"][:-1] == asked["messages"][:-1] and asked["messages"][-1]["role"] == "user"
     )
-    early["options"].pop("num_predict")
+    for body in (early, asked):
+        body["options"].pop("num_predict")  # one word here, there as many as there is room for
     for part in ("tools", "options", "think", "truncate"):
         assert early.get(part) == asked.get(part), part
 

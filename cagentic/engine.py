@@ -47,6 +47,7 @@ from .ollama_client import (
     OllamaClient,
     OllamaError,
     ToolsUnsupportedError,
+    passes_on,
 )
 from .openai_client import CloudError
 from .permissions import (
@@ -1188,8 +1189,7 @@ def fetch_system_prompt_parts(
     chosen = active_groups(state.tool_groups)
     groups = chosen if groups is None else groups
     provider, model_name = parse_model(model or str(state.active_model_spec or ""))
-    # Ollama can also pass a request on to its own servers ("gpt-oss:120b-cloud").
-    local = provider in ("ollama", "magnitude") and not model_name.endswith("cloud")
+    local = provider in ("ollama", "magnitude") and not passes_on(model_name)
     privacy = f" Nothing leaves it unless {user_name} asks you to reach out." if local else ""
     chatting = here = ask_back = ""
     if not state.unattended:
@@ -3122,9 +3122,10 @@ class QueryEngine:
         """What to say under a reply that ended before the model was done. It just stopped, in
         the middle of a sentence, and nothing said why or how to get the rest."""
         if reply.end == "length":
-            # Only Ollama lets a reply run until its context is full.
+            # Where nobody set a limit, a reply from Ollama may be as long as the model's context. For
+            # a model that it only passes on, the other side has one of its own.
             capped = tuning.read(self.config, "num_predict") > 0
-            full = hasattr(self.client, "num_ctx") and not capped
+            full = hasattr(self.client, "num_ctx") and not capped and not passes_on(self.model)
             if not answered:
                 if getattr(self.client, "takes_effort", False) and not hasattr(
                     self.client, "num_predict"

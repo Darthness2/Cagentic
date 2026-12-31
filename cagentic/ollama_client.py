@@ -246,6 +246,11 @@ def known_facts(host: str, model: str) -> dict[str, Any]:
     return _FACTS.get((host, model_key(model))) or {"can": None, "context": 0}
 
 
+def passes_on(model: str) -> bool:
+    """Whether Ollama only passes *model* on to its own servers ("gpt-oss:120b-cloud")."""
+    return model.lower().endswith("cloud")
+
+
 def has_answered(host: str) -> bool:
     """Whether the Ollama at *host* has listed a model in this run."""
     return any(at == host for at, _ in list(_FACTS))
@@ -971,10 +976,11 @@ class OllamaClient:
 
     def _apply_keep_alive(self, payload: dict) -> None:
         """Everything a request needs beside its words. Every one of them comes through here."""
+        model = str(payload.get("model"))
         if "messages" in payload:
             self._fit_to_model(payload)
         if self.keep_alive is not None and "keep_alive" not in payload:
-            payload["keep_alive"] = self._stay(str(payload.get("model")))
+            payload["keep_alive"] = self._stay(model)
         opts = (
             payload.setdefault("options", {})
             if (self.num_ctx or self.num_predict is not None or self.load_options)
@@ -988,19 +994,27 @@ class OllamaClient:
         # num_predict: only ever send a POSITIVE cap.
         #
         # Ollama uses -1 ("generate until stop") and -2 ("fill context") as
-        # sentinels. Those are fine for a local Ollama model, but cloud
-        # models — including ones routed THROUGH Ollama — forward num_predict
-        # as the provider's `max_tokens`, which must be positive (a -1 is
-        # rejected with HTTP 400). Omitting it instead lets every backend
-        # apply its own sensible default: unlimited on local Ollama, a
-        # reasonable cap on cloud providers.
+        # sentinels. Cloud models that are routed THROUGH Ollama forward it as
+        # the provider's `max_tokens`, which must be positive (a -1 is rejected
+        # with HTTP 400), so without a limit of the person's they get none, and
+        # the provider applies its own.
+        #
+        # A model that runs here gets its context. Ollama doesn't end a reply that fills it: it
+        # throws away the older half of what the model has read, the question with it, and has
+        # it write on. One that had lost its way never came to an end ("Hello, Hello, Hello", Dec
+        # 2026: `cagentic -p` was at it for 400 s). A reply longer than the whole context can't
+        # know its question any more. One that only goes over the edge may: thoughts often do, and
+        # the answer behind them is a good one, so Ollama isn't told to end it right there.
         if isinstance(self.num_predict, int) and self.num_predict > 0 and opts is not None:
             opts.setdefault("num_predict", self.num_predict)
+        elif opts and opts.get("num_ctx") and "messages" in payload and not passes_on(model):
+            whole = known_facts(self.host, model)["context"] or opts["num_ctx"]
+            opts.setdefault("num_predict", min(whole, opts["num_ctx"]))
         if payload.get("keep_alive") == _PASSING:
             return
         asked, used = (
             payload.get("options") or {},
-            (self.host, memory_key(self.host, str(payload.get("model")))),
+            (self.host, memory_key(self.host, model)),
         )
         _LAST_ASKED[used] = {name: asked[name] for name in MEMORY_OPTIONS if name in asked}
         if "keep_alive" in payload:  # else it stays as long as it would have (see `read_ahead`)

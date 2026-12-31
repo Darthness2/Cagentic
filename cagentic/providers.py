@@ -590,6 +590,8 @@ def sent_to(model_spec: str) -> str:
 
     A cloud model in Ollama's list ("gpt-oss:120b-cloud") counts: Ollama only passes it on.
     """
+    from .ollama_client import passes_on
+
     provider, name = parse_model(model_spec)
     if provider == "magnitude":
         return ""
@@ -597,7 +599,7 @@ def sent_to(model_spec: str) -> str:
         asked = _OLLAMA_LIST[1]
         rows = asked.last().value if asked else None
         listed = next((m for m in rows or [] if m["name"] == name), None)
-        away = listed.get("remote_host") if listed else name.lower().endswith("cloud")
+        away = listed.get("remote_host") if listed else passes_on(name)
         return provider if away else ""
     return provider
 

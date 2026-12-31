@@ -274,12 +274,15 @@ def test_a_reply_cut_at_a_limit_says_so(make) -> None:
     assert engine.messages[-1]["ending"] == done.data["ending"]
 
 
-@pytest.mark.parametrize("longest, full", [(-1, True), (200, False)])
-def test_a_full_context_is_named_where_that_is_the_limit(make, longest, full) -> None:
+@pytest.mark.parametrize(
+    "model, longest, full",
+    [("m", -1, True), ("m", 200, False), ("glm:cloud", -1, False)],  # Ollama passes that one on
+)
+def test_a_full_context_is_named_where_that_is_the_limit(make, model, longest, full) -> None:
     """Nobody had set a limit, and "continue" only gets a little further each time."""
     config = {"ollama": {"num_predict": longest}}
     engine = make([("delta", "This stops in the mid"), {"stop_reason": "length"}], config=config)
-    engine.client.num_ctx = 4096
+    engine.model, engine.client.num_ctx = model, 4096
     [done] = [e for e in engine.submit_message("hi") if e.kind == "done"]
     text = done.data["ending"]["text"]
     assert ("context length in Settings > Tuning" in text) is full and "continue" in text
