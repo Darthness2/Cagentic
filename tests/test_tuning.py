@@ -386,6 +386,27 @@ def test_tuning_says_when_a_model_leaves_no_choice(monkeypatch) -> None:
     assert 'id="tnThinkHint"' in _HTML
 
 
+def test_a_model_that_thinks_whatever_it_is_told_still_names_a_chat(monkeypatch) -> None:
+    """DeepSeek R1 and LFM2.5 Thinking (Ollama 0.40.25, Dec 2026): the 32 tokens for the name were
+    over in the middle of their thoughts, and every chat was called what the person had typed."""
+    bodies: list[dict] = []
+
+    def post(url, json=None, **kwargs):
+        if url.endswith("/api/show"):
+            return _Reply({"capabilities": ["completion", "thinking"]})
+        bodies.append(json)
+        message = {"role": "assistant", "content": "", "thinking": "Okay, so I need to"}
+        if json["options"]["num_predict"] < 400:
+            return _Reply({"message": message, "done_reason": "length"})
+        return _Reply({"message": {**message, "content": "Cat names"}, "done_reason": "stop"})
+
+    monkeypatch.setattr("cagentic.ollama_client.requests.post", post)
+    monkeypatch.setattr("cagentic.ollama_client._THINK_ANYWAY", set())
+    assert OllamaClient().short_answer("r1", "Name it") == "Cat names"
+    assert OllamaClient().short_answer("r1", "Name it") == "Cat names"
+    assert len(bodies) == 3  # it isn't asked for the impossible twice
+
+
 def test_thinking_off_reaches_a_model_that_is_not_listed_as_thinking(monkeypatch) -> None:
     """Gemma 4 from Hugging Face isn't, and thinks unless it is told not to. "Ollama refuses the
     field" was only true of the yes: with thinking off it went on, and its chats got no name."""

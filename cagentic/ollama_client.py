@@ -22,6 +22,7 @@ import requests
 
 from . import hang_up, loopback, model_names
 from .hang_up import Call
+from .reasoning import split
 from .tuning import BY_KEY, MEMORY_OPTIONS, frees_at_once, in_seconds, never_frees, problem
 
 _log = logging.getLogger(__name__)
@@ -62,6 +63,11 @@ class _Use:
 
 
 _USES: dict[tuple[str, str], _Use] = {}
+# (server, model) that were asked for a short answer without thoughts and thought all the same.
+_THINK_ANYWAY: set[tuple[str, str]] = set()
+# How many tokens such a model may think before a short answer, whose own limit is for a few words.
+# One of 1.2B took 1,500 for the name of a chat (LFM2.5 Thinking, Dec 2026).
+SHORT_THOUGHTS = 2048
 _uses = threading.Lock()
 # Ollama's clock and ours, and the way of the answer between them.
 _SAME_TIME = 5.0
@@ -1909,13 +1915,18 @@ class OllamaClient:
 
         With the options of a chat, because Ollama loads the model again for any others, and
         without reasoning, which would come first. Unlike `chat` it can be hung up on.
+
+        Some models reason all the same (DeepSeek R1, LFM2.5 Thinking, Dec 2026). A few words were
+        used up by that, the answer was empty, and no chat with them ever got a name. They get room
+        to think first.
         """
+        thinks = (self.host, model) in _THINK_ANYWAY
         payload: dict[str, Any] = {
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
             "stream": False,
             "think": False,
-            "options": {"temperature": 0.2, "num_predict": limit},
+            "options": {"temperature": 0.2, "num_predict": limit + SHORT_THOUGHTS * thinks},
         }
         self._apply_keep_alive(payload)
         while True:
@@ -1933,7 +1944,15 @@ class OllamaClient:
             del payload["think"]  # a model with no reasoning switch can refuse the field itself
         if r.status_code != 200:
             raise self._failed(r.status_code, r.text, model)
-        return str((r.json().get("message") or {}).get("content") or "")
+        data = r.json()
+        message = data.get("message") or {}
+        text = str(message.get("content") or "")
+        if not thinks and data.get("done_reason") == "length":
+            thoughts, answer = split(text)
+            if (message.get("thinking") or thoughts) and not answer.strip():
+                _THINK_ANYWAY.add((self.host, model))
+                return self.short_answer(model, prompt, limit)
+        return text
 
     def chat_stream(
         self,

@@ -5887,7 +5887,7 @@ window.addEventListener('focus',()=>{ if(state.bootReady) lookAtNotices(); });
 /* What this chat has running beside the conversation: a helper, or a command such as a server. It was
    nowhere to be seen, so nobody knew why the computer was busy, or could end it. And what a helper had
    found was only there after the next message. */
-const beside={timer:0,seq:0,chat:'',busy:false,jobs:'',told:new Set()};
+const beside={timer:0,seq:0,chat:'',busy:false,jobs:'',told:new Set(),named:-1};
 // It is also how the gateway knows that somebody looks at this chat, and the system needn't say that a
 // reply is done or waits for them. In a frame it is Chrome's side panel, in view beside a web page.
 async function lookBeside(answer){
@@ -5902,7 +5902,9 @@ async function lookBeside(answer){
   catch(e){ if(answer) toast(e.message||'That didn\u2019t work. Try again.',true); r=null; }
   if(seq!==beside.seq||chat!==state.currentId) return;
   if(r){
-    paintBeside(r.running); beside.busy=!!r.running.length||r.more;
+    paintBeside(r.running); beside.busy=!!r.running.length||r.more||r.naming;
+    // A slow model names a new chat after its reply, and no event of a reply says so any more.
+    if(!state.busy&&r.named!==beside.named){ if(beside.named>=0) refreshChats(); beside.named=r.named; }
     // The bell has nothing to say any more about what is on the screen now.
     if(looking&&(notices.items||[]).some(n=>n.kind==='background'&&n.chat===chat)) lookAtNotices();
     // Not into the middle of a reply: its end looks again.

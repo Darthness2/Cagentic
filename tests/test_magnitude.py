@@ -382,6 +382,25 @@ def test_a_model_that_always_thinks_answers_with_thinking_switched_off(server):
     assert server.bodies[4]["enable_thinking"] is False and server.bodies[4]["max_tokens"] == 32
 
 
+def test_a_model_that_thinks_without_saying_so_still_names_a_chat(server, monkeypatch):
+    monkeypatch.setattr("cagentic.magnitude_client._think_anyway", set())
+
+    def reply(body):
+        message = {"content": None, "reasoning_content": "Okay, so I need to"}
+        enough = body["max_tokens"] > 400
+        if enough:
+            message["content"] = "Colour of lemons"
+        choice = {"message": message, "finish_reason": "stop" if enough else "length"}
+        return 200, json.dumps({"choices": [choice]}).encode()
+
+    server.reply = reply
+    client = _client(server)
+    for _ in range(2):
+        assert client.short_answer(MODEL, "Name this chat") == "Colour of lemons"
+    assert len(server.bodies) == 3
+    assert all(body["enable_thinking"] is False for body in server.bodies)
+
+
 def test_whether_a_model_always_thinks_is_known_from_its_listing(server):
     server.models = [{"id": MODEL, "context_length": 131072, "reasoning": {"mandatory": True}}]
     server.reply = _always_thinks

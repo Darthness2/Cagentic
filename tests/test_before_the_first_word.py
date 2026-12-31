@@ -829,11 +829,80 @@ def test_a_slow_model_does_not_hold_the_reply_up_with_a_name(gw, ollama, monkeyp
     assert turn.text("delta") == "Hello there."
     assert dict(turn.events)["chat_titled"]["title"] == "What is a comet?"
 
-    # It would only be the same again: the next chat doesn't wait for one at all.
+    # It got none for good, and neither did any later chat with that model.
+    _until(lambda: gw.session["title"] == "A short name")
+    assert sessions.load(gw.session["id"])["title"] == "A short name"
+    assert "Hello there." in str(ollama.asked[-1]), "named after what it is about by now"
+
+    # It would only be the same again: the next chat doesn't wait for one before its reply.
     gw.new_chat()
-    assert Turn(gw, "And a star?").ends_within(5)
-    assert gw.session["title"] == "And a star?"
+    ollama.asked.clear()
+    turn = Turn(gw, "How does a star begin?")
+    assert turn.ends_within(5)
+    titles = [d["title"] for k, d in turn.events if k == "chat_titled"]
+    assert titles == ["How does a star begin?"]
+    _until(lambda: gw.session["title"] == "A short name")
     assert _named(ollama) == 1
+    assert "short title" not in str(ollama.chats()[0]) and "short title" in str(ollama.asked[-1])
+
+
+@pytest.fixture
+def named_late(gw, ollama):
+    """A chat with a slow model. Its reply is there, and its name is being thought of."""
+    gw._slow_to_name.add(gw._spec_of(gw.engine))
+    ask = gw._ask_title
+
+    def slowly(*args):
+        gw._ask_title = ask
+        ollama.can_answer.clear()
+        return ask(*args)
+
+    gw._ask_title = slowly
+    assert Turn(gw, "What is a comet?").ends_within(5)
+    _until(lambda: _named(ollama) == 1)
+    return gw.session["id"]
+
+
+def test_the_page_is_told_that_a_name_is_on_its_way_and_when_it_has_come(
+    gw, ollama, named_late
+) -> None:
+    told = gw.beside(named_late)
+    assert told["naming"] and told["named"] == 0
+    gw.new_chat()  # also when the chat has been left meanwhile
+    ollama.can_answer.set()
+    _until(lambda: not gw.beside(named_late)["naming"])
+    assert gw.beside(named_late)["named"] == 1
+    assert {c["id"]: c["title"] for c in gw.list_chats()}[named_late] == "A short name"
+
+
+def test_a_message_goes_before_the_name_of_its_chat(gw, ollama, named_late) -> None:
+    following = Turn(gw, "And a star?")
+    _until(lambda: ollama.hung_up == ["/api/chat"])
+    ollama.can_answer.set()
+    assert following.ends_within(5) and following.text("delta") == "Hello there."
+    _until(lambda: gw.session["title"] == "A short name")
+    assert _named(ollama) == 2  # asked again, once the reply was there
+
+
+def test_a_name_that_comes_late_does_not_replace_the_persons_own(gw, ollama, named_late) -> None:
+    gw.rename_chat(named_late, "Mine")
+    ollama.can_answer.set()
+    _until(lambda: not gw.beside(named_late)["naming"])
+    assert gw.session["title"] == sessions.load(named_late)["title"] == "Mine"
+
+
+def test_a_stopped_reply_is_not_followed_by_a_request_for_a_name(gw, ollama) -> None:
+    gw._slow_to_name.add(gw._spec_of(gw.engine))
+    ollama.can_answer.clear()
+    turn = Turn(gw, "What is a comet?")
+    _until(lambda: ollama.chats())
+    gw.abort_generation()
+    assert turn.ends_within(5)
+    ollama.can_answer.set()
+    assert not gw.beside(gw.session["id"])["naming"] and _named(ollama) == 0
+    # The next reply that comes to its end is another chance.
+    assert Turn(gw, "And a star?").ends_within(5)
+    _until(lambda: gw.session["title"] == "A short name")
 
 
 def test_an_attachment_is_in_the_name_without_its_path(gw, ollama) -> None:
@@ -909,8 +978,12 @@ def test_a_name_that_takes_long_does_not_hold_the_end_of_the_reply_up(
     began = time.monotonic()
     turn = Turn(gw, "What is a comet?")
     assert turn.ends_within(3) and time.monotonic() - began < 2
-    thought.set()
     assert gw.session["title"] == "What is a comet?"
+    # What it thinks of is paid for, so it is used when it comes. It was thrown away.
+    thought.set()
+    _until(lambda: gw.session["title"] == "About comets")
+    assert sessions.load(gw.session["id"])["title"] == "About comets"
+    assert sum("short title" in str(b["messages"]) for b in cloud.asked) == 1
 
 
 # -- what the model learns from a chat ---------------------------------------------------------
