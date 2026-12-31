@@ -117,6 +117,8 @@ The tests can't show these, so don't call them working, and say so if you get to
 - When Ollama's address changes between two tries of a download, the half file stays at the first.
 - Quitting can free a model that another program is getting an answer from at that moment.
 - "Thought for 8 h" after the computer slept during a thought.
+- On a Mac, a browser command given in the same few milliseconds in which Chrome ends the extension's
+  worker is lost, and fails after 30 seconds: the connection doesn't look closed yet.
 - The audit in `ci.yml` skips one Pillow advisory, CVE-2026-137940. Remove the flag, and the
   excludes in the two `.spec` files, once a fixed Pillow is pinned.
 

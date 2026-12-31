@@ -843,7 +843,9 @@ def test_a_slow_model_does_not_hold_the_reply_up_with_a_name(gw, ollama, monkeyp
     assert titles == ["How does a star begin?"]
     _until(lambda: gw.session["title"] == "A short name")
     assert _named(ollama) == 1
-    assert "short title" not in str(ollama.chats()[0]) and "short title" in str(ollama.asked[-1])
+    # What the model reads ahead once the name is there can be the last thing it was asked.
+    first = next(body for path, body in ollama.asked if path == "/api/chat")
+    assert "short title" not in str(first["messages"]), "the name was asked for before the reply"
 
 
 @pytest.fixture
