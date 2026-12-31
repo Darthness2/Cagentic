@@ -33,6 +33,7 @@ from . import (
     hardware,
     local_models,
     magnitude,
+    magnitude_builds,
     model_hub,
     model_memory,
     model_names,
@@ -545,7 +546,24 @@ class Engines:
         if offer.cant:
             ui.warn(f"{display_name(offer.model, ())} can't be used here. {offer.cant}")
             return not ask and _yes("Download it anyway?")
-        if local_models.is_big(offer.model) and magnitude.missing():
+        needs = (
+            magnitude.needs(local_models.bare(offer.model))
+            if local_models.is_big(offer.model)
+            else ""
+        )
+        if needs == "update":
+            ui.info(
+                "Only a newer Magnitude can open this file. Cagentic updates it first, and the "
+                "models you have stay."
+            )
+            return _yes(f"Update it and download {offer}?")
+        if needs and magnitude_builds.is_ours(local_models.hub_parts(offer.model)[0]):
+            ui.info(
+                "This version is made for Magnitude, a free, open source program from "
+                "magnitude.dev. Cagentic installs it once, for your account only."
+            )
+            return _yes(f"Install it and download {offer}?")
+        if needs:
             ui.info(
                 "This model is too big to run the usual way, so it needs one more free program: "
                 "Magnitude, open source, from magnitude.dev. Cagentic installs it once, for your "

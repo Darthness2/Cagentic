@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from cagentic import gateway as gateway_module
-from cagentic import sessions
+from cagentic import projects, sessions
 from cagentic.agent import Agent
 from cagentic.engine import Message
 from cagentic.gateway import Gateway
@@ -407,7 +407,7 @@ def test_a_chat_that_begins_with_hi_is_named_when_it_is_about_something(tmp_path
     small model it was called "3-6 plain words", because that is what it had been asked for."""
     gw = make_gateway(tmp_path, monkeypatch, 19013)
     asked, titled = [], []
-    answers = iter(["3-6 plain words", "Loud laptop fan"])
+    answers = iter(["3-6 plain words", "3-6 plain words", "Loud laptop fan"])
 
     def short_answer(_model, prompt):
         asked.append(prompt)
@@ -431,8 +431,14 @@ def test_a_chat_that_begins_with_hi_is_named_when_it_is_about_something(tmp_path
     # "3-6 plain words" isn't a name, so it keeps the first words of what it is about.
     words = "my laptop fan is loud since yesterday, what can I do?"
     assert "laptop fan" in asked[0] and titled == ["hi", words]
+    # A second try after the reply, with that to go by, and no more: no later reply waits for a name.
+    until = time.monotonic() + 5
+    while gw.beside(gw.session["id"])["naming"]:
+        assert time.monotonic() < until
+        time.sleep(0.01)
+    assert len(asked) == 2 and "Hello there." in asked[1].partition("laptop fan")[2]
     say("it got louder since I opened this window")
-    assert len(asked) == 1  # one try, so no reply after this one waits for a name
+    assert len(asked) == 2 and not gw.beside(gw.session["id"])["naming"]
 
     gw.new_chat()
     say("hello")
@@ -444,7 +450,7 @@ def test_a_chat_that_begins_with_hi_is_named_when_it_is_about_something(tmp_path
     say("hey")
     gw.rename_chat(gw.session["id"], "Mine")
     say("how do heat pumps work when it is cold outside?")
-    assert len(asked) == 2 and gw.session["title"] == "Mine"
+    assert len(asked) == 3 and gw.session["title"] == "Mine"
 
 
 def test_a_chat_that_begins_with_a_file_is_not_called_by_its_path(tmp_path, monkeypatch):
@@ -691,3 +697,29 @@ def test_a_chat_that_is_gone_is_neither_renamed_nor_moved(tmp_path, monkeypatch)
     assert gw.rename_chat(chat["id"], "Another") == gone
     assert gw.add_chat_to_project(thesis, chat["id"]) == gone
     assert [p["chats"] for p in gw.list_projects()] == [[]]
+
+
+def test_a_project_deleted_while_its_new_name_is_saved_stays_deleted(tmp_path, monkeypatch):
+    # The rename had read it before, wrote it after, and it was back in the list.
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    project = projects.create("House")["id"]
+    reads, go_on = threading.Event(), threading.Event()
+    load = projects.load
+
+    def slow_load(project_id):
+        found = load(project_id)
+        reads.set()
+        go_on.wait(5)
+        return found
+
+    monkeypatch.setattr(projects, "load", slow_load)
+    renames = threading.Thread(target=projects.rename, args=(project, "Garden"))
+    renames.start()
+    assert reads.wait(5)
+    deletes = threading.Thread(target=projects.delete, args=(project,))
+    deletes.start()
+    deletes.join(0.3)
+    go_on.set()
+    renames.join(5)
+    deletes.join(5)
+    assert projects.list_all() == []

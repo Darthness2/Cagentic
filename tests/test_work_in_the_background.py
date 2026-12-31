@@ -464,7 +464,13 @@ def test_what_a_helper_found_goes_to_the_version_that_sent_it(gw, ollama, monkey
 
     ollama.can_answer.clear()
     ollama.tool_calls = [{"function": {"name": "list_dir", "arguments": {}}}]
-    turn = Turn(gw, "And now?")  # it ends while a reply is written here
+    # It ends while a reply is written here. A message that reaches the model first has the helper
+    # ask again after that reply, which waits for the helper in this test: on a slow Mac that was
+    # the order now and then. So this model answers both at once, and the message is there first.
+    monkeypatch.setattr(gw, "_go_first", lambda _spec: None)
+    before = len(ollama.chats())
+    turn = Turn(gw, "And now?")
+    _until(lambda: len(ollama.chats()) > before)
     ollama.can_work.set()
     _until(lambda: not background.running())
     ollama.can_answer.set()

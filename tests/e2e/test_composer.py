@@ -969,6 +969,8 @@ def test_after_a_restart_the_page_says_to_reload(page, app):
     # Kept with the chat it was written in.
     page.evaluate(f"loadChat('{gw.session['id']}')")
     assert until(lambda: "still there?" in page.evaluate("localStorage.getItem('cagentic_drafts')"))
+    # Bare words, as 0.7.0 kept them: it showed "[object Object]" to whoever went back to it.
+    assert page.evaluate("Object.values(_drafts())") == ["still there?"]
 
 
 def test_a_refused_message_is_not_lost_with_the_page(page, app):

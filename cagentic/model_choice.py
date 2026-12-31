@@ -135,10 +135,13 @@ class _Here:
 
     def notes(self, spec: str, family: str = "", size: int = 0) -> tuple[str, ...]:
         """*size* 0 is for one this computer doesn't size: a cloud model, or Magnitude's."""
-        fit = hardware.verdict(
+        fit, note = hardware.verdict(
             self._machine, size, name=spec, architecture=family, context=self._context
-        )["fit"]
-        said = (self.FIT.get(fit), self.MEMORY.get(self._inside.get(model_key(spec), "")))
+        ).values()
+        words = self.FIT.get(fit)
+        if fit == "no" and note.startswith("With a context length"):
+            words = "too big with your context length"
+        said = (words, self.MEMORY.get(self._inside.get(model_key(spec), "")))
         return tuple(filter(None, said))
 
 

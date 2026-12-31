@@ -6,6 +6,7 @@ Each project is JSON at ~/.config/cagentic/projects/<id>.json with:
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
@@ -16,7 +17,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, TypeVar, cast
 
 from . import storage
 from .config import _patiently, config_dir
@@ -26,6 +27,21 @@ logger = logging.getLogger(__name__)
 # Serializes concurrent saves so the write-temp-then-replace dance can't
 # interleave and corrupt a project file.
 _SAVE_LOCK = threading.Lock()
+# Held from reading a project to saving or deleting it. A new name that was still being saved brought
+# the project back that had been deleted meanwhile, and of two changes at once one was lost.
+_CHANGES = threading.RLock()
+
+
+_Change = TypeVar("_Change", bound=Callable[..., Any])
+
+
+def _one_at_a_time(change: _Change) -> _Change:
+    @functools.wraps(change)
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+        with _CHANGES:
+            return change(*args, **kwargs)
+
+    return cast(_Change, wrapped)
 
 
 def projects_dir() -> Path:
@@ -108,6 +124,7 @@ def load(project_id: str) -> dict | None:
         return None
 
 
+@_one_at_a_time
 def delete(project_id: str) -> bool:
     try:
         p = _path(project_id)
@@ -146,6 +163,7 @@ def list_all() -> list[dict]:
     return out
 
 
+@_one_at_a_time
 def add_chat(project_id: str, chat_id: str) -> dict | None:
     proj = load(project_id)
     if proj is None:
@@ -156,6 +174,7 @@ def add_chat(project_id: str, chat_id: str) -> dict | None:
     return proj
 
 
+@_one_at_a_time
 def remove_chat(project_id: str, chat_id: str) -> dict | None:
     proj = load(project_id)
     if proj is None:
@@ -166,6 +185,7 @@ def remove_chat(project_id: str, chat_id: str) -> dict | None:
     return proj
 
 
+@_one_at_a_time
 def rename(project_id: str, name: str) -> dict | None:
     proj = load(project_id)
     if proj is None:
@@ -175,6 +195,7 @@ def rename(project_id: str, name: str) -> dict | None:
     return proj
 
 
+@_one_at_a_time
 def update_config(
     project_id: str, system_prompt: str = "", context: str = "", name: str = ""
 ) -> dict | None:

@@ -249,6 +249,11 @@ def describe_request_error(exc: Exception, url: str) -> str:
     except ValueError:
         host = ""
 
+    if isinstance(exc, requests.exceptions.SSLError) and speaks_no_https(exc):
+        return (
+            f"ERROR: {host or url} takes no secure connection there. If the page is meant to be "
+            "open to everyone on this network, its address begins with http:// and not https://."
+        )
     if isinstance(exc, requests.exceptions.SSLError):
         # Overwhelmingly a corporate/school TLS-inspecting proxy, not a real
         # attack — and there is a supported switch for it, so say so.
@@ -283,6 +288,17 @@ def describe_request_error(exc: Exception, url: str) -> str:
     # Anything else: one line of the underlying message, never the traceback.
     first = text.splitlines()[0] if text else exc.__class__.__name__
     return f"ERROR: fetch failed for {host or url}: {_one_line(first)}"
+
+
+def speaks_no_https(exc: Exception) -> bool:
+    """Did the other side answer in plain http? No certificate is the matter then.
+
+    "An antivirus program is intercepting HTTPS" was said for a router's own page.
+    """
+    text = str(exc).lower().replace("_", " ")
+    return any(
+        sign in text for sign in ("wrong version number", "unknown protocol", "http request")
+    )
 
 
 def _was_refused(exc: BaseException | None) -> bool:

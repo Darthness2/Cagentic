@@ -239,6 +239,23 @@ def test_a_chart_in_an_answer_is_drawn(window):
         )
 
 
+def test_a_card_marked_as_json_is_a_card_and_other_json_is_code(window):
+    """Muse Glimmer wrote its cards that way, and they stood there as a line of JSON."""
+    window(60)
+    card = '{"panel": "list", "title": "At a glance", "items": ["AnyGear", "Desktop"]}'
+    for tag in ("json", ""):
+        text = f"Here:\n\n```{tag}\n{card}\n```\n\nThat is all."
+        whole = streamed(text)
+        assert "panel" not in whole and "AnyGear" in whole and whole.endswith("That is all.")
+        for size in (1, 7, 30):
+            assert streamed(text, chunks=size) == whole
+        for code in ('{"panel": "grafana"}', '{"panel', "[1, 2]", ""):
+            text = f"Here:\n\n```{tag}\n{code}\n```\n\nThat is all."
+            whole = streamed(text)
+            assert code in whole and whole.endswith("That is all.")
+            assert streamed(text, chunks=1) == whole
+
+
 def test_a_step_that_shows_a_chart_shows_it(window, tmp_path, monkeypatch, capsys):
     """Its line said "Showed a card", and there was none."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))

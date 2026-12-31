@@ -61,6 +61,7 @@ _FORMATS = {
     "Q4_0_4_4": 31, "Q4_0_4_8": 32, "Q4_0_8_8": 33, "TQ1_0": 34, "TQ2_0": 35, "NVFP4": 40,
     "Q1_0": 41, "Q2_0": 42, "FP8": 43, "MXFP8": 63, "IQ1_XS": 64, "ROCMFP": 101, "PQ2_0": 142,
     "PTQ1_0": 143, "PTQ1_S": 146, "TQ3_0": 149,
+    **{f"EQ{bits}": 10100 + bits for bits in range(1, 9)},  # Magnitude's own
 }  # fmt: skip
 # The first one in the name counts, as what follows is about a part ("PQ2_0-MTP-Q8_0"). "FP8" and
 # more after it only says what the file was made from, and unsloth's "UD-TQ1_0" isn't a TQ1_0.

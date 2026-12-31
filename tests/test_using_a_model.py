@@ -689,7 +689,7 @@ def test_the_corner_only_speaks_up_when_something_is_wrong() -> None:
 _CHOOSE = r"""
 const asked=[], said=[], input={value:TYPED,focus(){}};
 const state={settings:{model:'gemma3:12b',models:[]},currentId:'a',bootReady:true,busy:BUSY};
-const mm={catalog:null,changes:0,switching:false,wish:'',chosenAt:0}, wait={phase:'',spec:'',since:0};
+const mm={catalog:null,changes:0,switching:false,others:[],wish:'',chosenAt:0}, wait={phase:'',spec:'',since:0};
 const mem={known:true,available:true,big:false,rows:new Map(ROWS),also:new Map(),since:new Map()};
 let _warmed='', _readFor='', _openingId='';
 const shownChat=()=>({chat:state.currentId,empty:false});

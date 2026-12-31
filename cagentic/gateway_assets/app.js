@@ -907,6 +907,19 @@ document.addEventListener('click',e=>{
 // ---- WHAT A REPLY CARRIES FOR THE APP ----------------------------------------
 // A card is written as a ```hud block (cagentic/gateway.py, _HUD_INSTRUCTIONS). A reply that was
 // stopped, or a model that forgot the last fence, ends inside one.
+// Models also mark the block `json`, or not at all, because that is what is in it (Muse Glimmer, Dec 2026):
+// a list stood there as a line of code. What is in it says that it is a card.
+const CARD_KINDS='stats|metric|list|table|image|web|alert|progress|map|bar|line|pie|actions|choices|form|checklist';
+const CARD_START_RX=new RegExp('^\\s*\\{\\s*"panel"\\s*:\\s*"(?:'+CARD_KINDS+')"','i'), FENCED_RX=/(^|\n)([ \t]*)(`{3,})([^\n`]*)\n([\s\S]*?)(\n[ \t]*\3[ \t]*(?=\n|$)|$)/g;
+// *arriving*: a block that may still turn out to be one isn't shown yet.
+function withCards(raw,arriving){
+  return String(raw||'').replace(FENCED_RX,(whole,before,indent,fence,tag,body,end)=>{
+    if(fence!=='```'||!/^\s*(?:json)?\s*$/i.test(tag)) return whole;
+    if(CARD_START_RX.test(body)) return before+indent+'```hud\n'+body+end;
+    const so=body.replace(/\s/g,'');
+    return arriving&&!end&&('{"panel":"'.startsWith(so)||/^\{"panel":"\w*$/.test(so))?before:whole;
+  });
+}
 const HUD_RX = /```hud\s*\n?([\s\S]*?)(```|$)/g;
 // What a reply carries for the app rather than for the reader: a chart's JSON, the plan, step
 // markers, a tool call written out by a model without tool support. The page draws each of them
@@ -917,7 +930,7 @@ const DIRECTIVES_RX=/```hud\s*\n?[\s\S]*?(?:```|$)|<plan>[\s\S]*?<\/plan>|<step\
 const OPEN_DIRECTIVE_RX=/(?:```hud|<plan>|<tool>|<step\s|<[\uFF5C|]tool\u2581)[\s\S]*$/i;
 const STARTED_DIRECTIVE_RX=/(?:<(?:p(?:l(?:an?)?)?|t(?:o(?:ol?)?)?|s(?:t(?:ep?)?)?)?|```h(?:ud?)?)$/i;
 function shownText(text,arriving){
-  let t=String(text||'').replace(DIRECTIVES_RX,'');
+  let t=withCards(text,arriving).replace(DIRECTIVES_RX,'');
   if(arriving) t=t.replace(OPEN_DIRECTIVE_RX,'').replace(STARTED_DIRECTIVE_RX,'').replace(/^\s*\n/,'');
   return arriving?t:t.trim();
 }
@@ -1060,7 +1073,7 @@ function addPlanBlock(steps,done){
 // while the text is read, so that a list, and the sources at the end, go on past it. *cut*: it ended in
 // the middle.
 function replyBlocks(raw,arriving,cut){
-  const found=[], text=String(raw||'').replace(HUD_RX,(whole,body,end)=>arriving&&!end?whole:'\n\n\uE000'+(found.push([body.trim(),!end])-1)+'\uE001\n\n');
+  const found=[], text=withCards(raw,arriving).replace(HUD_RX,(whole,body,end)=>arriving&&!end?whole:'\n\n\uE000'+(found.push([body.trim(),!end])-1)+'\uE001\n\n');
   const said=shownText(text,arriving);
   return mdBlocks(cut?cutOff(said):completeStreamingMarkdown(said,!arriving),arriving).map(b=>{
     const m=/^<p>\uE000(\d+)\uE001<\/p>$/.exec(b), card=m&&found[m[1]];
@@ -2246,7 +2259,7 @@ function replyText(row){
   // A card stands in the text, so its rows are copied from there, in its place.
   return [...row.querySelectorAll('.msg-body')].map(body=>{
     const slots=body.querySelectorAll('.card-slot'); let n=0;
-    return shownText((body._raw??'```hud```').replace(HUD_RX,()=>'\uE000'+(n++)+'\uE001')).replace(/\s*\uE000(\d+)\uE001\s*/g,(m,i)=>'\n\n'+slotText(slots[i])+'\n\n').trim();
+    return shownText(withCards(body._raw??'```hud```').replace(HUD_RX,()=>'\uE000'+(n++)+'\uE001')).replace(/\s*\uE000(\d+)\uE001\s*/g,(m,i)=>'\n\n'+slotText(slots[i])+'\n\n').trim();
   }).filter(Boolean).join('\n\n');
 }
 /* The line over steps that followed one another, where they happened, and it says what they were:
@@ -3112,7 +3125,7 @@ async function notSent(shown,text,presentation,why){
 // final; `seen` counts its events, and the first `old` of them were there before this page was.
 // `sending`: the message is on its way, and the gateway hasn't said yet that it has it. `writing`
 // and `quiet`: see `quietSoon`.
-const newLive=()=>({chat:'',id:'',writing:null,quiet:0,word:0,paused:null,sending:false,stopping:false,began:0,old:0,seen:0,row:null,body:null,raw:'',toolRows:new Map(),planBox:null,planned:false,thinking:null,thinkBox:null,stepThoughts:null,retrying:false,tokensIn:0,tokensOut:0});
+const newLive=()=>({chat:'',id:'',writing:null,quiet:0,word:0,heard:0,paused:null,sending:false,stopping:false,began:0,old:0,seen:0,row:null,body:null,raw:'',toolRows:new Map(),planBox:null,planned:false,thinking:null,thinkBox:null,stepThoughts:null,retrying:false,tokensIn:0,tokensOut:0});
 let live=newLive();
 let _liveRenderFrame=0;
 let _liveLastPaint=0;
@@ -3195,13 +3208,13 @@ function paintLiveBody(final){
   if(!live.body||!live.body.isConnected) return;
   if(!final&&!live.planned) addPlanBlock(planSteps(live.raw));
   final=final===true;
-  const blocks=replyBlocks(live.raw,!final), card=final?-1:live.raw.lastIndexOf('```hud');
+  const raw=withCards(live.raw,!final), blocks=replyBlocks(raw,!final), card=final?-1:raw.lastIndexOf('```hud');
   paintBlocks(live.body,blocks); fillCards(live.body);
   // Copy and Regenerate belong to text; a reply that has only called tools has none yet.
   if(blocks.length) live.row.classList.remove('tool-only');
   // The numbers of a card take a while to arrive, and for that long nothing moved on the screen.
-  const drawing=card>=0&&!live.raw.includes('```',card+6);
-  if(drawing){ wait.what=/"(?:panel|type)"\s*:\s*"(?:bar|column|line|area|pie|donut|chart)/.test(live.raw.slice(card))?'Drawing a chart':'Making a card'; if(wait.phase!=='card') showStatus('card'); }
+  const drawing=card>=0&&!raw.includes('```',card+6);
+  if(drawing){ wait.what=/"(?:panel|type)"\s*:\s*"(?:bar|column|line|area|pie|donut|chart)/.test(raw.slice(card))?'Drawing a chart':'Making a card'; if(wait.phase!=='card') showStatus('card'); }
   else if(blocks.length) clearThinking();
   live.body.classList.toggle('cursor',!drawing); scrollDown();
   if(!final&&!drawing) quietSoon();
@@ -3249,7 +3262,7 @@ function dropStep(){
 }
 // The finished text of one step with its cards, live or saved.
 function showAnswer(text){
-  if(!live.body&&(shownText(text)||text.includes('```hud'))) ensureLiveBody();
+  if(!live.body&&(shownText(text)||withCards(text).includes('```hud'))) ensureLiveBody();
   if(live.body){ live.raw=text; settleLiveBody(); }
 }
 // ---- WAITING FOR THE MODEL ----------------------------------------------------
@@ -3319,6 +3332,9 @@ function waitHint(seconds){
   if(phase==='loading'&&why==='silent') return 'It is open but doesn’t react. If it stays like this, quit Ollama and start it again.';
   if(phase==='line'&&seconds>=4) return 'Models on this computer answer one chat after the other.';
   if(/^(?:pause|again)$/.test(phase)) return wait.why;
+  // Its connection can stay open with nothing behind it, for ten minutes. Ollama is asked by the gateway.
+  if(/^(?:thinking|writing)$/.test(phase)&&live.heard&&isCloudModel(modelNamed())&&clock()-live.heard>=SILENT_MS)
+    return 'Nothing has arrived for a while. It may still be thinking, or the connection was lost. You can stop it and try again.';
   if(phase==='writing'&&!live.writing&&seconds>=8) return 'If it’s writing a file, you’ll see it when it’s done.';
   if(phase==='loading'&&why==='load') return seconds>=4?'Models are loaded one after the other.':'';
   if(phase==='loading'&&why==='program') return 'This model is loaded as soon as that is done.';
@@ -3405,10 +3421,13 @@ function showStatus(phase,since){ statusLine(); wait.again=true; setWaitPhase(ph
 // more: there was one sentence with a dot behind it, or "Thinking 12s" that didn't count on, as if
 // it were stuck. Magnitude and the services say what is coming (`live.writing`). Ollama says
 // nothing until it is complete, so there a silence means that.
-const QUIET_MS=3000;
+const QUIET_MS=3000, SILENT_MS=45000;
 function callsAreSilent(){ const spec=modelNamed(); return !!spec&&!isCloudModel(spec)&&!isBig(spec); }
 function quietSoon(){
-  clearTimeout(live.quiet); if(!live.writing&&!callsAreSilent()&&live.thinkBox) return;
+  clearTimeout(live.quiet);
+  // The line of its thoughts counts on by itself, until a service is silent for too long to be a pause.
+  const thinks=!live.writing&&!callsAreSilent()&&live.thinkBox;
+  if(thinks&&!isCloudModel(modelNamed())) return;
   // Not at every breath of a model that takes seconds for a word.
   const from=clock(), mine=live, slow=Math.min(5000,from-(live.word||from)); live.word=from;
   live.quiet=setTimeout(()=>{
@@ -3417,7 +3436,7 @@ function quietSoon(){
     if(live.body) live.body.classList.remove('cursor');
     // A service that would have said so has gone back to thinking.
     showStatus(live.writing||callsAreSilent()?'writing':'thinking',from);
-  },live.writing?600:Math.max(QUIET_MS,slow*3));
+  },thinks?SILENT_MS:live.writing?600:Math.max(QUIET_MS,slow*3));
 }
 function showThinking(again){
   statusLine(); scrollDown();
@@ -3476,6 +3495,7 @@ function handle(ev){
     else if(wait.phase==='tool'){ wait.since=clock(); paintWait(); }
     return;
   }
+  live.heard=clock();
   if(!_drawing&&/^(?:delta|assistant|narration|thinking|tool_call)$/.test(k)) memHeard();
   // The waiting line ends with the first word that can be seen (`paintLiveBody`), a card, or the
   // reply. Everything else happens above it.
@@ -4367,7 +4387,7 @@ function changeWaiting({chat,id},change){
   if(chat===_draftKey){ _queue=_queue.filter(q=>q.id!==id||change(q)); saveDraft(); renderQueue(); syncHint(); return; }
   const all=_drafts(), draft=_draftOf(all[chat]);
   draft.queue=draft.queue.map(q=>q.id===id?change(q):q).filter(Boolean);
-  if(draft.text||draft.files.length||draft.queue.length) all[chat]=draft; else delete all[chat];
+  if(draft.text||draft.files.length||draft.queue.length) all[chat]=_draftKept(draft); else delete all[chat];
   _keepDrafts(all);
 }
 async function lookAtChats(){
@@ -4455,19 +4475,21 @@ function saveDraft(){
     // A message waiting for the reply to end has not been sent either: closing the window lost it.
     queue:_queue.map(q=>({id:q.id,text:q.presentation.displayText||'',files:files(q.presentation.attachments)})),
   };
-  if(draft.text.trim()||draft.files.length||draft.queue.length) all[_draftKey]=draft; else delete all[_draftKey];
+  if(draft.text.trim()||draft.files.length||draft.queue.length) all[_draftKey]=_draftKept(draft); else delete all[_draftKey];
   // Bounded: drafts for chats long gone must not pile up for ever.
   const keys=Object.keys(all); if(keys.length>40) keys.slice(0,keys.length-40).forEach(k=>delete all[k]);
   _keepDrafts(all);
 }
 function _draftFile({name,path,size,kind,chars}){ return {name,path,size,kind,chars}; }
 // Up to 0.7.0 a draft was its text.
+// Words alone are kept as 0.7.0 kept them: it wrote "[object Object]" into the box of whoever went back to it.
+function _draftKept(draft){ return draft.files.length||draft.queue.length?draft:draft.text; }
 function _draftOf(kept){ return {text:'',files:[],queue:[],...(typeof kept==='string'?{text:kept}:kept)}; }
 // Something for the box of a chat that has been left: a file that was still being added, a message
 // that could not be sent.
 function addToDraft(key,{text='',files=[]}){
   const all=_drafts(), draft=_draftOf(all[key]);
-  draft.text=[text,draft.text].filter(t=>t.trim()).join('\n\n'); draft.files.push(...files.map(_draftFile)); all[key]=draft;
+  draft.text=[text,draft.text].filter(t=>t.trim()).join('\n\n'); draft.files.push(...files.map(_draftFile)); all[key]=_draftKept(draft);
   _keepDrafts(all);
 }
 function forgetDraft(key){ const all=_drafts(); delete all[key]; _keepDrafts(all); }
@@ -4866,7 +4888,7 @@ async function boot(){
     // "Use ChatGPT or Claude instead", said the button on the start screen. The page asked for Ollama
     // again, with that as its last line.
     if(IS_DESKTOP&&new URLSearchParams(location.search).get('open')==='keys'){
-      history.replaceState(null,'',location.pathname+'?shell=desktop'); NO_MODEL[1].run();
+      history.replaceState(null,'',location.href.replace('&open=keys','')); NO_MODEL[1].run();
     }
   }catch(e){
     console.error('Opening failed:',e);
@@ -4992,7 +5014,7 @@ window.addEventListener('focus',()=>{
 // ---- MODEL SWITCHER ---------------------------------------------------------
 // The menu is drawn from the gateway's catalog (groups, sizes, short names). Until that answers,
 // and if it ever fails, it is drawn from the plain list in settings, so it never opens empty.
-const mm={catalog:null,html:'',seq:0,at:0,rows:[],changes:0,switching:false,chat:'',whose:{},taken:{},settled:null,wish:'',effort:'',why:'',sees:false};
+const mm={catalog:null,html:'',seq:0,at:0,rows:[],changes:0,switching:false,chat:'',whose:{},sent:false,others:[],taken:{},settled:null,wish:'',effort:'',why:'',sees:false};
 const MM_GROUPS=['local','openai','anthropic'];
 function fallbackCatalog(){
   const by={local:[],openai:[],anthropic:[]};
@@ -5443,9 +5465,10 @@ function modelFacts(m){
   if(mb.deleting.has(mbKey(m.spec))) return 'Deleting…';
   if(m.missing) return 'Not installed';
   if(m.unsupported&&mm.why===m.spec) return m.unsupported;
-  return [m.remote?'':fmtSize(m.size),m.unsupported?'Can’t run':fitWords(m.fit),m.sees&&(!m.remote||mm.sees)?'Sees pictures':''].filter(Boolean).join(' · ');
+  return [m.remote?'':fmtSize(m.size),m.unsupported?'Can’t run':fitWords(m.fit,m.fit_note),m.sees&&(!m.remote||mm.sees)?'Sees pictures':''].filter(Boolean).join(' · ');
 }
-function fitWords(fit){ return fit==='no'?'Too big for this computer':(FIT[fit]||[''])[0]; }
+// Where the setting is what makes it too big, a smaller one lets the same model run.
+function fitWords(fit,note){ return fit==='no'?(/^With a context length/.test(note||'')?'Too big with your context length':'Too big for this computer'):(FIT[fit]||[''])[0]; }
 // Every model that can be chosen: one list for the menu, the settings and the command palette.
 function mmModels(){ return (mm.catalog||fallbackCatalog()).groups.flatMap(g=>g.models); }
 // Those of them that can answer. The menu has the others too, with the reason.
@@ -5533,14 +5556,19 @@ function refreshModelMenu(){
 // header shows the choice at once. One made while another is on its way is sent after it, never
 // beside it, so that the last choice is the one that stands.
 async function chooseModel(spec){
-  const under=mm.switching; mm.wish=spec; mm.switching=true;
+  const under=mm.switching, before={model:mm.wish,...mm.whose};
   // It is for the chat that was clicked last, else for the one on screen, whichever is there when it is sent.
-  mm.whose=state.creatingChat?{}:_openingId?{chat:_openingId}:shownChat(); mm.chat=mm.whose.chat||''; setModelBadge();
+  mm.whose=state.creatingChat?{}:_openingId?{chat:_openingId}:shownChat(); mm.chat=mm.whose.chat||'';
+  // One for another chat that hasn't gone out yet stands as well. With both chats still opening it was lost.
+  mm.others=mm.others.filter(o=>o.chat!==mm.chat);
+  if(under&&!mm.sent&&before.chat&&before.chat!==mm.chat) mm.others.push(before);
+  mm.wish=spec; mm.switching=true; mm.sent=false; setModelBadge();
   if(under) return null;
   let sent, model, error, later, done, here; mm.settled=new Promise(r=>{ done=r; });
   do{
     while(state.creatingChat||_openingId) await new Promise(r=>setTimeout(r,30));
-    sent=mm.wish; error=null; here=mm.whose.chat?mm.whose:shownChat(); mm.chat=here.chat;
+    while(mm.others.length) try{ await api('/api/model',mm.others.shift()); }catch(e){ toast(e.message||'Couldn’t switch the model. Try again.',true); }
+    mm.sent=true; sent=mm.wish; error=null; here=mm.whose.chat?mm.whose:shownChat(); mm.chat=here.chat;
     // What somebody chooses is also what their new chats begin with.
     try{ const r=await api('/api/model',{model:sent,...here}); model=state.settings.default_model=r.model; later=!!r.after_reply; setConnectionState('online'); }
     catch(e){ error=e; if(e.isNetworkError) setConnectionState('offline'); }
@@ -5738,7 +5766,8 @@ $('#mmList').addEventListener('click',e=>{
   if(!get&&!first&&!find) return;
   const query=$('#mmSearch').value.trim();
   closeModelMenu();
-  if(first) openModels('recommended'); else findModel(get?get.dataset.mmGet:query,!!get);
+  // The recommendations are for everything. Only some of them see pictures.
+  if(first&&!mm.sees) openModels('recommended'); else if(first) findModel('vision'); else findModel(get?get.dataset.mmGet:query,!!get);
 });
 $('#mmBrowse').onclick=()=>{ closeModelMenu(); openModels('recommended'); };
 $('#mmTuning').onclick=()=>{ closeModelMenu(); openSettings('tuning'); };
@@ -5858,7 +5887,7 @@ window.addEventListener('focus',()=>{ if(state.bootReady) lookAtNotices(); });
 /* What this chat has running beside the conversation: a helper, or a command such as a server. It was
    nowhere to be seen, so nobody knew why the computer was busy, or could end it. And what a helper had
    found was only there after the next message. */
-const beside={timer:0,seq:0,chat:'',busy:false,jobs:'',told:new Set()};
+const beside={timer:0,seq:0,chat:'',busy:false,jobs:'',told:new Set(),named:-1};
 // It is also how the gateway knows that somebody looks at this chat, and the system needn't say that a
 // reply is done or waits for them. In a frame it is Chrome's side panel, in view beside a web page.
 async function lookBeside(answer){
@@ -5873,7 +5902,9 @@ async function lookBeside(answer){
   catch(e){ if(answer) toast(e.message||'That didn\u2019t work. Try again.',true); r=null; }
   if(seq!==beside.seq||chat!==state.currentId) return;
   if(r){
-    paintBeside(r.running); beside.busy=!!r.running.length||r.more;
+    paintBeside(r.running); beside.busy=!!r.running.length||r.more||r.naming;
+    // A slow model names a new chat after its reply, and no event of a reply says so any more.
+    if(!state.busy&&r.named!==beside.named){ if(beside.named>=0) refreshChats(); beside.named=r.named; }
     // The bell has nothing to say any more about what is on the screen now.
     if(looking&&(notices.items||[]).some(n=>n.kind==='background'&&n.chat===chat)) lookAtNotices();
     // Not into the middle of a reply: its end looks again.
@@ -6418,6 +6449,8 @@ function syncThemeChrome(t){
 // and open the next launch in the same theme. A no-op in a browser tab.
 const IS_DESKTOP=new URLSearchParams(location.search).get('shell')==='desktop';
 if(IS_DESKTOP) document.documentElement.classList.add('shell-desktop');
+// On a Mac the window has no bar of its own: its three buttons sit in the top row (desktop_assets/mac_bar.js).
+if(IS_DESKTOP&&new URLSearchParams(location.search).get('bar')==='mac') document.documentElement.classList.add('mac-bar');
 let _desktopDark=null;
 function desktopThemeChanged(dark){
   if(!IS_DESKTOP) return;
@@ -8773,7 +8806,7 @@ function mbRenderRecommended(){
   const best=mbInstalledSet().has(mbKey(r.best_installed))?r.best_installed:'', mine=best&&mbInstalledRow(best);
   const cards=(best?'<div class="mb-pick lead" data-row="'+esc(best)+'"><div class="mb-pick-head"><span class="mb-eyebrow">'+role.best+'</span></div>'+
       '<h4 title="'+esc(best)+'">'+esc(modelTitle(best))+'</h4><p>You already have the model that suits this computer best.</p>'+
-      '<div class="mb-pick-foot"><span class="mb-line">'+mbLine([mine&&mine.size?fmtSize(mine.size):''])+'</span>'+mbUseButton(best,true)+'</div></div>':'')+picks.map((p,i)=>{
+      '<div class="mb-pick-foot"><span class="mb-line">'+mbLine([mine&&mine.size?fmtSize(mine.size):'',(catalogRow(best)||{}).sees?'Sees pictures':''])+'</span>'+mbUseButton(best,true)+'</div></div>':'')+picks.map((p,i)=>{
     // Two cards under one heading left it open what tells them apart.
     const says=!had.has(p.role)?role[p.role]||'':p.role==='big'?'Another big one':'Another choice'; had.add(p.role);
     // For the others the heading has said it: "For writing code. Trained for writing and fixing code."
@@ -8854,10 +8887,10 @@ function mbShowFiles(repo){
   const info=mb.files[repo], box=$('#mbQuants'); if(!info||!box) return;
   const mine=mbMine((mb.group||{}).identity), isMine=q=>!!mine&&mbKey(q.model)===mbKey(mine.name);
   const rows=(info.quants||[]).map(q=>({model:q.model,name:q.label,size:q.size,fit:info.unsupported?'':q.fit,note:q.fit_note,
-    wanted:mbIsWanted(q),best:q.model===info.recommended&&!info.unsupported,mine:isMine(q),cant:q.downloadable===false&&!mbInstalledSet().has(mbKey(q.model))}));
+    hint:q.hint,wanted:mbIsWanted(q),best:q.model===info.recommended&&!info.unsupported,mine:isMine(q),cant:q.downloadable===false&&!mbInstalledSet().has(mbKey(q.model))}));
   if(mine&&!rows.some(r=>r.mine)) rows.push({model:mine.name,name:(modelParts(mine.name).owner&&modelParts(mine.name).build)||mine.name,size:mine.size,fit:mine.fit,note:mine.fit_note,mine:true,from:mbFrom(mine)});
   mbRenderChoices(box,rows,
-    {warn:info.unsupported,sizes:'Smaller files are quicker and less exact. Bigger ones answer more like the original.',
+    {warn:info.unsupported,why:info.unsupported?'':mbReasons(info.why),sizes:'Smaller files are quicker and less exact. Bigger ones answer more like the original.',
      none:'Nothing here can be downloaded: there is no complete GGUF file.'+(mbGroupRepos(mb.group).length>1?' Try the same model from others, below.':'')});
 }
 // What there is to download of one model. The choice made for this computer stands on top with the
@@ -8872,7 +8905,7 @@ function mbRenderChoices(box,rows,o){
   const size=r=>r.size?(r.about?'about ':'')+fmtSize(r.size):'';
   const row=(r,lead)=>'<div class="mb-quant'+(lead?' lead':'')+'" data-row="'+esc(r.model)+'"><div class="mb-quant-text">'+
       (lead?'<span class="mb-eyebrow">'+(r===wanted?'The one you asked for':r.from?'You have it from '+esc(r.from):r.mine?'On this computer':r.fit==='slow'?'The smallest that keeps its quality':'Recommended for this computer')+'</span>':'')+
-      '<span class="mb-quant-name"><code>'+esc(r.name)+'</code></span></div>'+
+      '<span class="mb-quant-name"><code>'+esc(r.name)+'</code>'+(r.hint?'<span class="mb-quant-hint">'+esc(r.hint)+'</span>':'')+'</span></div>'+
       '<span class="mb-quant-fit">'+mbFit(r.fit,r.note)+'</span><span class="mb-quant-size">'+esc(size(r))+'</span>'+
       '<span class="mb-quant-action">'+(r.cant?'<span class="mb-state-pill" title="These files don’t add up to one model.">Incomplete</span>'
         :mbActionButton(r.model,{primary:lead&&r===top[0]&&(r===wanted||r.fit!=='slow'),fit:r.fit,blocked:!!o.warn,size:size(r),note:r.note}))+'</span></div>';
@@ -8883,6 +8916,7 @@ function mbRenderChoices(box,rows,o){
   // Why the best there is isn't good was only in a tooltip.
   const slow=top.length&&top[0].fit==='slow'&&top[0].note;
   if(top.length) html+='<div class="mb-quants">'+top.map(r=>row(r,true)).join('')+'</div>'+(slow?'<p class="mb-footnote">'+esc(slow)+'.</p>':'');
+  html+=o.why||'';
   if(rest.length&&can.length) html+=(top.length?'<button class="mb-fold" type="button" data-fold aria-expanded="'+!!open+'"><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg>'+(rest.length===1?'One other size':rest.length+' other sizes')+'</button>':'')+
     '<div class="mb-others'+(open?'':' hidden')+'"><div class="mb-quants">'+rest.map(r=>row(r,false)).join('')+'</div>'+(o.sizes&&rows.length>1?'<p class="mb-footnote">'+esc(o.sizes)+'</p>':'')+'</div>';
   mbDraw(box,html);
@@ -8901,7 +8935,34 @@ function mbFindRepo(rows,id){
   return null;
 }
 function mbHfIntro(){
-  return '<p class="mb-intro">Choose a model to see what it needs. Cagentic picks the file that suits this computer.</p>';
+  return '<p class="mb-intro">Choose a model to see what it needs. Cagentic picks the file that suits this computer.</p>'+
+    '<p class="mb-intro">Magnitude makes its own versions of some models, built to be quicker on a computer like yours. <button class="mb-linkbtn" type="button" data-magnitude>Show Magnitude’s versions</button></p>';
+}
+// -- Magnitude's own versions --
+// They looked like any other upload in the list, and why one would take them stood nowhere. The
+// reasons come with the files (`magnitude_builds.reasons`), so they are about this computer.
+const MB_REASON_ICONS={fits:'cube',helper:'gauge',quality:'check'};
+function mbReasons(why){
+  if(!(why||[]).length) return '';
+  return '<section class="mb-why"><h4 class="mb-section">Why Magnitude’s version</h4><ul>'+why.map(r=>
+    '<li><svg class="ico" aria-hidden="true"><use href="#i-'+(MB_REASON_ICONS[r.kind]||'check')+'"/></svg><div><strong>'+esc(r.title)+'</strong><span>'+esc(r.text)+'</span></div></li>').join('')+'</ul></section>';
+}
+// The one of a group to show: in its own format if there is one, which is the newer kind.
+function mbMagnitudes(group){
+  const own=mbGroupRepos(group).filter(m=>m.for_magnitude&&!m.cannot_chat&&m.fit!=='no'&&m.fit!=='none');
+  return own.find(m=>/-magnitude$/i.test(m.name))||own[0]||null;
+}
+// On the page of anybody else's upload of the same model: that there is this one, and what it is
+// better at. Its files are asked for, because a promise that isn't true here is worse than none.
+async function mbOfferMagnitude(group,shown){
+  const own=mbMagnitudes(group); if(!own||shown.for_magnitude) return;
+  const info=mb.files[own.id]||await api('/api/models/hf/files?repo='+encodeURIComponent(own.id)).catch(()=>null);
+  const box=$('#mbMagnitude'), best=info&&(info.quants||[]).find(q=>q.model===info.recommended);
+  if(!box||mb.selected!==shown.id||!best||info.unsupported||!(info.why||[]).length) return;
+  if(!mb.files[own.id]) mb.files[own.id]={...info,raw:JSON.stringify(info)};
+  box.innerHTML='<h4 class="mb-section">Magnitude’s version</h4><button class="mb-magnitude" type="button"><span class="mb-magnitude-text"><strong>'+esc(info.why.map(r=>r.title).join(' · '))+'</strong>'+
+    '<span>'+esc(info.why[0].text)+'</span></span><span class="mb-row-side">'+mbFit(best.fit,best.fit_note)+'<span>'+esc(best.label)+', '+fmtSize(best.size)+'</span></span><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg></button>';
+  box.firstElementChild.nextElementSibling.onclick=e=>mbOpenRepo(own,group,'',!e.detail);
 }
 // One row of the two search lists.
 function mbRow(r){
@@ -8921,7 +8982,7 @@ function mbRenderHfList(){
   if(mb.error){ mbFail(list,'Hugging Face couldn’t be searched',mb.error,mbSearchHf); return; }
   if(!mb.results.length){ list.innerHTML=mbEmpty('Nothing found','Try a shorter name, such as qwen, gemma or llama.'); return; }
   mbDraw(list,mb.results.map((m,i)=>mbRow({i,raw:m.id,title:mbRepoTitle(m),on:mbGroupHas(m,mb.selected),have:mbHaveRepo(m)||!!mbMine(m.identity),
-    line:[m.author,...mbCaps([m.vision?'vision':'',m.gated?'gated':''].filter(Boolean)),m.updated?'updated '+mbAgo(m.updated):''],
+    line:[m.author,!m.for_magnitude&&mbMagnitudes(m)?'also from Magnitude':'',...mbCaps([m.vision?'vision':'',m.gated?'gated':''].filter(Boolean)),m.updated?'updated '+mbAgo(m.updated):''],
     side:mbAgainst(m)+'<span title="'+mbCount(m.downloads)+' downloads"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>'+mbCount(m.downloads)+'</span>'})).join(''));
   list.querySelectorAll('.mb-row').forEach(b=>b.onclick=e=>mbOpenRepo(mb.results[+b.dataset.i],null,'',!e.detail));
 }
@@ -8930,7 +8991,7 @@ function mbGroupRepos(group){ return group?[group,...(group.variants||[])]:[]; }
 // A search row stands for every upload of one model. The others are listed under the files of
 // whichever one is open, so a particular quantizer's build is still two clicks away.
 function mbVariantsHtml(group,currentId){
-  const all=group?[group,...(group.variants||[])].filter(v=>v.id!==currentId):[], few=mb.more.has('uploads')?all.length:4;
+  const all=group?[group,...(group.variants||[])].filter(v=>v.id!==currentId).sort((a,b)=>!!b.for_magnitude-!!a.for_magnitude):[], few=mb.more.has('uploads')?all.length:4;
   if(!all.length) return '';
   return '<h4 class="mb-section">The same model from others</h4><div class="mb-variants">'+all.map((v,i)=>
     '<button class="mb-variant'+(i<few?'':' hidden')+'" type="button" data-variant="'+esc(v.id)+'" title="'+esc(v.id)+'"><span class="mb-variant-main"><span class="mb-variant-author">'+esc(v.author)+'</span><span class="mb-variant-name">'+esc(v.name.replace(/[-_.]gguf$/i,''))+'</span></span>'+
@@ -8954,14 +9015,14 @@ async function mbOpenRepo(m,group,want,byKey){
   const line=[m.author,m.downloads?mbCount(m.downloads)+' downloads':'',m.vision?'Sees pictures':'',ctx?(ctx>=1e6?Math.round(ctx/1048576)+'M':Math.round(ctx/1024)+'K')+' context':'',m.updated?'updated '+mbAgo(m.updated):''];
   box.innerHTML=mbHead(mbRepoTitle(m),m.id,mbLine(line),'https://huggingface.co/'+m.id,'Model page')+
     (m.gated?'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-lock"/></svg><span>Its makers ask you to accept their licence first. Do that on its page, and add this computer’s Ollama key to your Hugging Face account.</span></div>':'')+
-    '<div id="mbQuants">'+mbSkeleton(2)+'</div>'+mbVariantsHtml(group,m.id);
+    '<div id="mbQuants">'+mbSkeleton(2)+'</div><div id="mbMagnitude"></div>'+mbVariantsHtml(group,m.id);
   box.scrollTop=0;
   box.querySelector('.mb-back').onclick=mbBack;
   box.querySelectorAll('[data-variant]').forEach(b=>b.onclick=e=>mbOpenRepo(mbGroupRepos(group).find(x=>x.id===b.dataset.variant),group,'',!e.detail));
   box.querySelectorAll('[data-all]').forEach(b=>b.onclick=()=>{
     mb.more.add('uploads'); b.remove(); const more=box.querySelectorAll('.mb-variant.hidden'); more.forEach(v=>v.classList.remove('hidden')); more[0]?.focus();
   });
-  mbIfSlow($('#mbQuants')); mbLoadFiles(m.id);
+  mbIfSlow($('#mbQuants')); mbLoadFiles(m.id); mbOfferMagnitude(group,m);
 }
 // The files known from last time are shown at once and asked for again. Which engine a file goes to
 // and whether this Ollama can run it change with Ollama's version, with what is installed and with
@@ -9259,7 +9320,7 @@ function mbRenderInstalled(again){
         '<span class="mb-row-main"><span class="mb-row-title" title="'+esc(m.name)+'">'+esc(name)+'</span>'+
         (m.unsupported?'<span class="mb-row-sub is-bad">'+esc(m.unsupported)+'</span>'
           :(m.remote?'':'<span class="mb-row-sub mem-detail hidden" data-mem-detail="'+esc(m.name)+'"></span>')+
-           '<span class="mb-row-sub mm-facts">'+mbLine([m.remote||m.can_chat===false?'':fitWords(m.fit),m.modified?'Added '+mbAgo(m.modified):'',m.source==='found'?'From another app':'',owner])+'</span>')+'</span>'+
+           '<span class="mb-row-sub mm-facts">'+mbLine([m.remote||m.can_chat===false?'':fitWords(m.fit,m.fit_note),m.modified?'Added '+mbAgo(m.modified):'',m.source==='found'?'From another app':'',owner])+'</span>')+'</span>'+
         (m.remote||m.unsupported||going?'':'<button class="mb-btn quiet hidden" type="button" data-mem="'+esc(m.name)+'"></button>')+
         '<span class="mb-row-size">'+esc(m.remote?'Cloud':fmtSize(m.size))+'</span>'+
         '<span class="mb-row-actions">'+mbUseButton(m.name)+(going?'</span></div>':
@@ -9305,7 +9366,11 @@ async function mbStartPull(model,label,anyway,setup){
   const had=mbPull(model), kept=had&&had.waiting?{completed:had.completed,total:had.total,status:'Trying again…'}:{};
   const row={model,label:label||'',state:'running',status:'Starting download…',completed:0,total:0,error:'',warning:'',...kept};
   const r=await mbPress(model,{row},'/api/models/pull',{model,label,anyway:!!anyway,setup:!!setup});
-  if(r&&r.needs_setup) showConfirm('This model is too big to run the usual way, so it needs one more free program: Magnitude, open source, from magnitude.dev. Cagentic installs it once, for your account only, then downloads the model.',
+  if(r&&r.needs_setup&&r.update) showConfirm('Only a newer Magnitude can open this file. Cagentic updates it first, which takes a few minutes. The models you have stay.',
+    ()=>mbStartPull(model,label,anyway,true),{title:'Download '+(label||modelTitle(model))+'?',ok:'Update and download',danger:false});
+  else if(r&&r.needs_setup&&/^magnitude:hf:magnitudedev\//i.test(model)) showConfirm('This version is made for Magnitude, a free, open source program from magnitude.dev. Cagentic installs it once, for your account only, then downloads the model.',
+    ()=>mbStartPull(model,label,anyway,true),{title:'Download '+(label||modelTitle(model))+'?',ok:'Install and download',danger:false});
+  else if(r&&r.needs_setup) showConfirm('This model is too big to run the usual way, so it needs one more free program: Magnitude, open source, from magnitude.dev. Cagentic installs it once, for your account only, then downloads the model.',
     ()=>mbStartPull(model,label,anyway,true),{title:'Download '+(label||modelTitle(model))+'?',ok:'Install and download',danger:false});
 }
 // After choosing a model comes a message, so the dialog makes way for the composer, as the model menu
@@ -9370,6 +9435,10 @@ function mbToast(text,isErr){
 
 // The field's own clear button, in place of the browser's (which was the one
 // native-looking control in the dialog). It fires the same input event typing does.
+$('#mbDetail').addEventListener('click',e=>{
+  if(!e.target.closest('[data-magnitude]')) return;
+  const field=$('#mbSearch'); field.value='magnitudedev'; field.dispatchEvent(new Event('input',{bubbles:true})); field.focus();
+});
 $('#mbSearch').addEventListener('input',e=>$('#mbSearchClear').classList.toggle('hidden',!e.target.value));
 $('#mbSearchClear').onclick=()=>{
   const field=$('#mbSearch'); field.value=''; field.dispatchEvent(new Event('input',{bubbles:true})); field.focus();

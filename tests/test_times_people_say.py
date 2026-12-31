@@ -538,8 +538,9 @@ def test_an_event_moved_by_an_hour():
 
 
 def test_a_goal_says_what_is_wrong_with_it():
-    assert "by Monday 1 March 2027" in _call(
-        "goal_create", title="Learn Spanish", deadline="2027-03-01", progress="20%"
+    far = datetime(datetime.now().year + 1, 3, 1)  # only a day of another year is told with it
+    assert f"by {far:%A} 1 March {far.year}" in _call(
+        "goal_create", title="Learn Spanish", deadline=f"{far:%Y-%m-%d}", progress="20%"
     )
     assert _call("goal_create", title="Run", target="someday").startswith(
         "ERROR: nothing was saved"
@@ -583,9 +584,13 @@ def test_the_card_shows_what_is_agreed_to():
     assert "when: tomorrow at 10:00" in card("reminder_update", id=kept.id, when="an hour later")
     assert "when: in 20 minutes" in card("reminder_update", id=kept.id, when="in 20 minutes")
     assert "without a time" in card("reminder_update", id=kept.id, when="")
-    # As it will be kept, with the year of the next one.
-    tidied = card("reminder_add", text="Remind me to pay.", when="31 dec 2025")
-    assert tidied.startswith("text: Pay\nwhen: ") and "2025" not in tidied
+    # As it will be kept, with the year of the next one. In a month, whenever this runs: with a date
+    # written down it failed from nine o'clock on that day on.
+    soon = datetime.now() + timedelta(days=30)
+    day = min(soon.day, 28)
+    said = f"{day} {soon:%b} {soon.year - 1}"
+    tidied = card("reminder_add", text="Remind me to pay.", when=said)
+    assert tidied.startswith("text: Pay\nwhen: ") and str(soon.year - 1) not in tidied
     assert "on Monday 4 January at 15:00 to 16:00" in card(
         "calendar_event_add", title="Meeting", start="2027-01-04 15:00"
     )
@@ -649,11 +654,27 @@ def test_january_said_in_december_is_the_next_one():
         ("2026-09-01", "2026-09-01 09:00"),  # nearer than the next one
         ("2027-01-05", "2027-01-05 09:00"),
         ("2024-12-26", "2024-12-26 09:00"),
+        # Today, in the afternoon. A reminder for it was refused as long over, and on the last day
+        # of the year the test of the card failed from nine o'clock on.
+        ("25 dec 2025", "2026-12-25 18:27"),
+        ("2025-12-25 15:00", "2025-12-25 15:00"),
     ):
         moment = when.parse(said, NOW)
         assert moment is not None
         at = datetime.fromtimestamp(when.coming(moment, NOW).at)
         assert f"{at:%Y-%m-%d %H:%M}" == meant, said
+
+
+def test_today_with_last_years_year_is_today_also_after_nine():
+    for clock, meant in ((8, "09:00"), (15, "16:00"), (23, "23:59")):
+        now = datetime(2026, 12, 31, clock).timestamp()
+        moment = when.parse("31 dec 2025", now)
+        assert moment is not None
+        at = datetime.fromtimestamp(when.coming(moment, now).at)
+        assert f"{at:%Y-%m-%d %H:%M}" == f"2026-12-31 {meant}"
+        # One that was named with its time is over.
+        timed = when.parse("31 dec 2025 at 7:15", now)
+        assert timed is not None and when.coming(timed, now) == timed
 
 
 def test_an_appointment_with_the_wrong_year_is_still_announced():

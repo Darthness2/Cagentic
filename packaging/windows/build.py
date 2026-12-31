@@ -48,7 +48,7 @@ def version() -> str:
 
 def write_version_info(ver: str) -> Path:
     """The Details tab of the exe's Properties, and what SmartScreen and Task Manager show."""
-    parts = [int(p) if p.isdigit() else 0 for p in ver.split(".")[:3]]
+    parts = [int(p) if p.isdigit() else 0 for p in ver.split(".")[:4]]
     while len(parts) < 4:
         parts.append(0)
     numbers = tuple(parts[:4])

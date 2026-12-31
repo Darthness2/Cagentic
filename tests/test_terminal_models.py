@@ -865,6 +865,20 @@ def test_pull_asks_before_it_installs_another_program(chat, hub, ollama, answers
     assert "Starting download" not in said
 
 
+@pytest.mark.parametrize("needs", ["install", "update"])
+def test_pull_says_what_magnitudes_own_version_needs(
+    chat, hub, ollama, answers, monkeypatch, needs
+) -> None:
+    repo = "magnitudedev/Muse-Glimmer-1.5-30B-Magnitude"
+    hub[repo] = repository(repo, ("EQ3", 1), architecture="museglimmer")
+    monkeypatch.setattr(magnitude, "needs", lambda _model: needs)
+    asked = answers("")
+    said, _ = chat(f"/pull hf.co/{repo}:EQ3")
+    assert ("made for Magnitude" if needs == "install" else "newer Magnitude") in said
+    assert asked[0][0].startswith("Install it" if needs == "install" else "Update it")
+    assert "too big" not in said and "Starting download" not in said
+
+
 def found(repo: str, **more) -> dict:
     """What `model_hub.find` answers: this repository."""
     row = {"id": repo, "author": repo.partition("/")[0], "downloads": 1234, "cannot_chat": ""}

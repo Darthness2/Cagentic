@@ -27,11 +27,11 @@ import uuid
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from . import processes, projects, reasoning, storage
+from . import cards, processes, projects, reasoning, storage
 from .config import _patiently, config_dir
 from .fmt import fmt_ago
 from .services import transcript
-from .services.compact import is_turn_start
+from .services.compact import is_summary, is_turn_start
 
 logger = logging.getLogger(__name__)
 
@@ -348,13 +348,78 @@ def _read(session_id: str, stored: str) -> dict | None:
         data["updated_at"] = _as_time(data.get("updated_at"))
     data.setdefault("project", None)
     data[_BASE] = stored
-    return data
+    return _whole_again(data)
 
 
 def _flat(parts: list) -> str:
     """The text of a message stored as a list of parts, the way the cloud APIs shape it."""
     texts = [p.get("text") if isinstance(p, dict) else p for p in parts]
     return "\n".join(t for t in texts if isinstance(t, str))
+
+
+def _whole_again(session: dict) -> dict:
+    """*session* with the messages that 0.7.0 and older took out of it to make it shorter.
+
+    They put a summary in their place, so a long chat opened in the middle of it, without a word.
+    Every message was written to the chat's transcript as well. It goes back above the summary,
+    which is what a chat condensed today looks like: shown whole, and the model reads the summary.
+    """
+    messages = session["messages"]
+    if not messages or not is_summary(messages[0]):
+        return session
+    lines = transcript.read(session["id"])
+    kept = [str(m.get("_display_content") or m["content"]) for m in messages if is_turn_start(m)]
+    asked = [i for i, line in enumerate(lines) if line.get("role") == "user"]
+    # The last place from where on everything was asked that the chat still has. "Go on" may have
+    # been said ten times before, and a message that was edited is in the transcript twice.
+    for start in reversed(asked if kept else []):
+        rest = iter(lines[i]["content"] for i in asked if i >= start)
+        if lines[start]["content"] == kept[0] and all(text in rest for text in kept):
+            session["messages"] = _from_transcript(lines[:start]) + messages
+            break
+    return session
+
+
+def _from_transcript(lines: list[dict]) -> list[dict]:
+    """Recorded lines as messages. Every call gets one result, or a provider refuses the chat."""
+    out: list[dict] = []
+    waiting: list[dict] = []  # calls whose result hasn't come
+
+    def close() -> None:
+        while waiting:
+            out.append(_result(waiting.pop(0), "(not run)"))
+
+    for line in lines:
+        role, content = line.get("role"), line["content"]
+        if role == "tool":
+            name = str(line.get("name") or "")
+            if waiting:
+                out.append(_result(waiting.pop(0), content))
+            else:  # of a model that calls tools in words
+                out.append({"role": "user", "content": f"Tool result for {name}:\n{content}"})
+            continue
+        if role not in ("user", "assistant"):
+            continue
+        close()
+        if role == "assistant":
+            calls = line.get("tool_calls")
+            waiting = [c for c in calls if isinstance(c, dict)] if isinstance(calls, list) else []
+            if content or waiting:
+                out.append({"role": role, "content": content})
+                if waiting:
+                    out[-1]["tool_calls"] = list(waiting)
+            continue
+        # Also what Regenerate had replaced: that looks the same as "go on", said twice.
+        out.append({"role": role, "content": content})
+    close()
+    return out
+
+
+def _result(call: dict, content: str) -> dict:
+    function = call.get("function")
+    name = function.get("name") if isinstance(function, dict) else call.get("name")
+    result = {"role": "tool", "name": str(name or ""), "content": content}
+    return {**result, "tool_call_id": call["id"]} if call.get("id") else result
 
 
 def load(session_id: str) -> dict | None:
@@ -474,6 +539,7 @@ def spoken(messages: list[dict]) -> list[tuple[str, str]]:
             text = _display_user_content(m)
         elif m.get("role") == "assistant":
             text = reasoning.answer_of(str(m.get("content") or ""))
+            text = cards.MARKED_RX.sub("```hud\n", text)
             text = _PANEL_RX.sub(_panel_words, text).strip()
         else:
             continue

@@ -314,6 +314,7 @@ class TestOneLook(unittest.TestCase):
         scripts = {
             "app.js": _JS,
             "update.js": (shell / "update.js").read_text(encoding="utf-8"),
+            "mac_bar.js": (shell / "mac_bar.js").read_text(encoding="utf-8"),
             "splash.html": (shell / "splash.html").read_text(encoding="utf-8"),
         }
         for name, script in scripts.items():

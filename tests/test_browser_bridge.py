@@ -150,13 +150,15 @@ def test_a_command_is_not_lost_on_a_poll_that_hung_up(bridge):
     """Chrome had ended the worker, and the bridge handed the command to its dead connection."""
     gone = _Chrome(bridge, "one")
     gone.close()
+    time.sleep(0.1)  # a Mac tells the other end a moment later, and nobody can know before that
     box: dict = {}
     waiting = threading.Thread(target=lambda: box.update(bridge.send("read")), daemon=True)
     waiting.start()
     time.sleep(0.2)
     chrome = _Chrome(bridge, "one")  # the worker, started again
     waiting.join(10)
-    assert box == {"ok": True, "result": "one did read"}
+    where = (bridge._queue, bridge._handed, bridge._polls, bridge._seen, time.monotonic())
+    assert box == {"ok": True, "result": "one did read"}, (chrome.ids, *where)
     chrome.close()
 
 

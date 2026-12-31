@@ -264,6 +264,7 @@ class _Reader(_Ollama):
     "tag,number",
     [
         ("PTQ1_0", 143),
+        ("Muse-Glimmer-1.5-30B-EQ3.gguf", 10103),  # Magnitude's own
         ("Ternary-Bonsai-2-9B-PQ2_0-MTP-Q8_0.gguf", 142),  # its draft head is what has 8 bits
         ("maple-preview-TQ2_0-head-Q4_K.gguf", 35),
         ("phi-4-Q4_0_4_8", 32),

@@ -1252,3 +1252,59 @@ def test_one_damaged_certificate_does_not_cut_the_connection_to_everybody(monkey
         assert hang_up.trusted().verify_mode.name == "CERT_REQUIRED"
     finally:
         hang_up.trusted.cache_clear()
+
+
+def test_an_ollama_that_freezes_in_the_middle_of_a_reply_is_not_waited_for_half_an_hour(
+    monkeypatch,
+):
+    import socket
+    import threading
+    import time
+
+    from cagentic import hang_up
+    from cagentic.ollama_client import OllamaClient, OllamaError
+
+    for name, value in {"ANSWERS_WITHIN": 0.1, "QUIET_FOR": 0.1, "LOOKS_EVERY": 0.05}.items():
+        monkeypatch.setattr(OllamaClient, name, value)
+    with socket.create_server(("127.0.0.1", 0)) as server:
+
+        def one_word_and_then_nothing() -> None:
+            while True:
+                try:
+                    asked, _ = server.accept()
+                except OSError:
+                    return
+                kept.append(asked)
+                if b"/api/chat" in asked.recv(65536):
+                    word = b'{"message": {"role": "assistant", "content": "Well"}}\n'
+                    asked.sendall(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n"
+                        % (len(word), word)
+                    )
+
+        kept: list[socket.socket] = []
+        threading.Thread(target=one_word_and_then_nothing, daemon=True).start()
+        client = OllamaClient(f"http://127.0.0.1:{server.getsockname()[1]}")
+        began, call = time.monotonic(), hang_up.Call()
+        with hang_up.on(call), pytest.raises(OllamaError, match="has stopped responding"):
+            list(client.chat_stream("qwen3:8b", [{"role": "user", "content": "hi"}]))
+        assert time.monotonic() - began < 10
+        assert not call.ended, "the turn goes on over the same call"
+
+
+@pytest.mark.parametrize("where", ["a page", "a calendar"])
+def test_a_server_that_speaks_only_http_has_no_trouble_with_its_certificate(where):
+    from cagentic import web
+
+    exc = _pool_error(
+        "SSLError(SSLError(1, '[SSL: WRONG_VERSION_NUMBER] wrong version number (_ssl.c:1032)'))",
+        requests.exceptions.SSLError,
+    )
+    if where == "a page":
+        said = web.describe_request_error(exc, "https://192.168.1.1/status")
+    else:
+        from cagentic import integrations
+
+        said = integrations._why(exc, {"url": "https://192.168.1.1/cal"})
+    assert "192.168.1.1 takes no secure connection" in said and "begins with http://" in said
+    assert "certificate" not in said and "insecure_ssl" not in said

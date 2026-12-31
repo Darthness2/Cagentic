@@ -45,6 +45,23 @@ def record(session_id: str, role: str, content: Any, **extra) -> None:
         logger.warning("transcript append failed for session %s", session_id, exc_info=True)
 
 
+def read(session_id: str) -> list[dict]:
+    """What was recorded of one chat, in order. Lines that can't be read are left out."""
+    lines: list[dict] = []
+    try:
+        with transcript_path(session_id).open(encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    said = json.loads(line)
+                except ValueError:
+                    continue  # the program ended in the middle of it
+                if isinstance(said, dict) and isinstance(said.get("content"), str):
+                    lines.append(said)
+    except OSError:
+        pass
+    return lines
+
+
 def forget(session_id: str) -> None:
     """Remove what was said in one chat, once that chat is deleted.
 

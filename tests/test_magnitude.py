@@ -382,6 +382,25 @@ def test_a_model_that_always_thinks_answers_with_thinking_switched_off(server):
     assert server.bodies[4]["enable_thinking"] is False and server.bodies[4]["max_tokens"] == 32
 
 
+def test_a_model_that_thinks_without_saying_so_still_names_a_chat(server, monkeypatch):
+    monkeypatch.setattr("cagentic.magnitude_client._think_anyway", set())
+
+    def reply(body):
+        message = {"content": None, "reasoning_content": "Okay, so I need to"}
+        enough = body["max_tokens"] > 400
+        if enough:
+            message["content"] = "Colour of lemons"
+        choice = {"message": message, "finish_reason": "stop" if enough else "length"}
+        return 200, json.dumps({"choices": [choice]}).encode()
+
+    server.reply = reply
+    client = _client(server)
+    for _ in range(2):
+        assert client.short_answer(MODEL, "Name this chat") == "Colour of lemons"
+    assert len(server.bodies) == 3
+    assert all(body["enable_thinking"] is False for body in server.bodies)
+
+
 def test_whether_a_model_always_thinks_is_known_from_its_listing(server):
     server.models = [{"id": MODEL, "context_length": 131072, "reasoning": {"mandatory": True}}]
     server.reply = _always_thinks
@@ -1411,8 +1430,12 @@ def test_the_installer_goes_on_for_another_model_that_waits_for_it(monkeypatch, 
     downloads.start(first)
     _until(lambda: works.exists() and works.stat().st_size)
     downloads.start(second)
-    time.sleep(0.3)
-    assert downloads.cancel(first) and _at_work(works)
+    # Not after a time: on GitHub's Windows the second one came later than 0.3 s.
+    _until(lambda: len(magnitude.engine._awaited) == 2)
+    assert downloads.cancel(first)
+    before = works.read_text()
+    _until(lambda: len(works.read_text()) > len(before) + 8)
+    assert works.read_text().startswith(before), "the same installer, not one begun anew"
     assert downloads.cancel(second)
     _until(lambda: downloads.over(first) and downloads.over(second), 5.0)
     assert not _at_work(works)
@@ -1478,3 +1501,73 @@ def test_only_a_reply_in_progress_stops_a_model_from_being_deleted(gateway, cli,
     assert status == 200 and result["switched"] and result["model"] == ""
     acted = [call[1] for call in cli.calls if call[1] in ("stop", "rm")]
     assert acted == ["stop", "rm"]
+
+
+# ------------------------------------------------------------- an older one ----
+
+
+@pytest.fixture()
+def older(monkeypatch):
+    """Magnitude 0.3.51 is installed; its installer brings the tested version."""
+    here = SimpleNamespace(version=(0, 3, 51), installs=0, theirs=False)
+
+    def install(_self):
+        here.installs += 1
+        here.version = magnitude._numbers(magnitude.TESTED_VERSION)
+
+    monkeypatch.setattr(magnitude, "executable", lambda: sys.executable)
+    monkeypatch.setattr(magnitude, "_version", lambda *_a: here.version)
+    monkeypatch.setattr(magnitude, "alive", lambda _url: here.theirs)
+    monkeypatch.setattr(magnitude.Engine, "_install", install)
+    monkeypatch.setattr(magnitude.Engine, "ensure", lambda _self: True)
+    return here
+
+
+OWN = "hf:magnitudedev/Muse-Glimmer-1.5-30B-Magnitude/EQ3/Muse-Glimmer-1.5-30B-EQ3.gguf"
+
+
+def test_only_a_file_in_its_own_format_needs_the_newer_magnitude(older):
+    assert magnitude.needs(OWN) == "update"
+    assert magnitude.needs(MODEL) == ""
+    for version in ((0, 3, 60), (0, 4, 0), ()):  # and one that doesn't say is left alone
+        older.version = version
+        assert magnitude.needs(OWN) == ""
+
+
+def test_an_update_waits_until_a_reply_has_ended(older, monkeypatch):
+    # Windows can't replace a program that runs, and ending it would cut the reply off.
+    engine = magnitude.Engine()
+    busy = [True]
+    monkeypatch.setattr(magnitude.Engine, "_in_use", lambda _self: busy[0])
+    updating = threading.Thread(target=engine.install, kwargs={"update": True})
+    updating.start()
+    time.sleep(0.2)
+    assert older.installs == 0
+    busy[0] = False
+    updating.join(5)
+    assert older.installs == 1 and not magnitude.outdated()
+
+
+def test_somebody_elses_magnitude_is_never_ended_for_an_update(older):
+    older.theirs = True
+    with pytest.raises(magnitude.MagnitudeError, match="close it and try again"):
+        magnitude.Engine().install(update=True)
+    assert older.installs == 0
+
+
+def test_an_update_nobody_asked_for_does_not_happen(older):
+    magnitude.Engine().install()
+    assert older.installs == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in is a shell script")
+def test_an_update_is_seen_though_the_programs_date_stays_the_same(monkeypatch, tmp_path):
+    # All of Magnitude's programs are dated 1970. The version was remembered by that date, so on a
+    # real Windows and a real Mac "updating it changed nothing" ended every update (Dec 2026).
+    program = tmp_path / "magnitude"
+    monkeypatch.setattr(magnitude, "executable", lambda: str(program))
+    for version, old in (("0.3.51", True), (magnitude.TESTED_VERSION, False)):
+        program.write_text(f"#!/bin/sh\necho {version}\n")
+        program.chmod(0o755)
+        os.utime(program, (0, 0))
+        assert magnitude.outdated() is old

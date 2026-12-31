@@ -23,6 +23,26 @@ _NAMES = ("label", "name", "category", "x", "title", "key", "day", "date", "mont
 _HEADS = ("title", "label", "name", "home", "day", "date", "text", "item")
 
 
+# The kinds that `gateway._HUD_INSTRUCTIONS` names.
+_BEGINS = re.compile(
+    r"\s*\{\s*\"panel\"\s*:\s*\"(?:stats|metric|list|table|image|web|alert|progress|map|bar|line|pie"
+    r"|actions|choices|form|checklist)\"",
+    re.IGNORECASE,
+)
+# A block that is marked as JSON, or not at all, up to where one of those would begin.
+MARKED_RX = re.compile(r"```(?:json)?[ \t]*\n(?=" + _BEGINS.pattern + ")", re.IGNORECASE)
+
+
+def begins_card(text: str) -> bool | None:
+    """Whether what stands in a block marked `json`, or not marked, is a card after all: models write
+    it there as well. None when *text*, the beginning of it, doesn't say yet."""
+    if _BEGINS.match(text):
+        return True
+    so_far = re.sub(r"\s", "", text)
+    begun = '{"panel":"'.startswith(so_far) or re.fullmatch(r'\{"panel":"\w*', so_far)
+    return None if begun else False
+
+
 def from_block(source: str) -> str:
     """What a ```hud block shows, or "" when it can't be read."""
     from .written_calls import arguments

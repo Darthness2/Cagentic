@@ -24,7 +24,7 @@ import re
 import unicodedata
 from typing import Callable, NamedTuple
 
-from .cards import from_block
+from .cards import begins_card, from_block
 
 Style = tuple[str, ...]  # names, the outermost first; ui.py knows the colour of each
 Piece = tuple[Style, str]
@@ -727,6 +727,7 @@ class Markdown:
         self.maths: list[str] | None = None
         self.plan: str | None = None  # what stands in a <plan>, as long as it is open
         self.card: str | None = None  # and in a ```hud block, which the app draws as a chart
+        self.maybe: _Code | None = None  # the code that it is if it turns out to be no card
         self.header: str | None = None  # a line that is a table's first, if the next one says so
         self.table: _Grid | None = None
         self.drawn: list[str] = []
@@ -785,6 +786,15 @@ class Markdown:
     def _past_card(self, final: bool = False) -> bool:
         """Put a card in words. It stood here as the JSON it is written in. False until it is over."""
         self.card, self.src = (self.card or "") + self.src, ""
+        if self.maybe is not None:
+            is_card = begins_card(self.card)
+            if is_card is None and not final:
+                return False
+            if not is_card:
+                self._begin_code(self.maybe)
+                self.src, self.card, self.maybe = self.card, None, None
+                return True
+            self.maybe = None
         end = re.search(r"\n?[ \t]*```[ \t]*(?:\n|$)", self.card)
         if end is None or (end[0][-1:] != "\n" and not final):
             if not final:
@@ -792,9 +802,13 @@ class Markdown:
             source, behind = self.card, ""
         else:
             source, behind = self.card[: end.start()], self.card[end.end() :]
+        shown = from_block(source)
+        if shown:
+            self.src, self.card = f"{shown}\n\n{behind}", None
+            return True
         # What can't be read is shown as it was written.
-        shown = from_block(source) or f"```json\n{source}\n```"
-        self.src, self.card = f"{shown}\n\n{behind}", None
+        self._begin_code(_Code(0, "```", "json", self.quotes))
+        self.src, self.card = f"{source}\n```\n\n{behind}", None
         return True
 
     def _took(self, count: int) -> None:
@@ -995,7 +1009,14 @@ class Markdown:
         if fence.group(3).lower() == "hud":
             self.card, self.behind = "", ""
             return
-        self.code = _Code(len(fence.group(1)), fence.group(2), fence.group(3), self.quotes)
+        code = _Code(len(fence.group(1)), fence.group(2), fence.group(3), self.quotes)
+        if fence.group(2) == "```" and fence.group(3).lower() in ("", "json"):
+            self.card, self.maybe, self.behind = "", code, ""
+            return
+        self._begin_code(code)
+
+    def _begin_code(self, code: _Code) -> None:
+        self.code = code
         self.code_lines, self.code_col, self.nested = [], 0, 1
         self.behind = ""
 

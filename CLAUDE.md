@@ -2,6 +2,9 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+**New here? Read [HANDOFF.md](HANDOFF.md) first**: where the project stands, what is decided, what is
+open. It is updated with every release, in the same pull request as the version.
+
 ## What this is
 
 Cagentic is a local-first personal assistant: a terminal REPL and a desktop app,
@@ -124,7 +127,9 @@ front end is a renderer of that stream:
   `--background`. On macOS the icon is in the menu bar and must share pywebview's
   Cocoa loop (pystray `run_detached`; never `icon.stop()` there, it stops that
   loop). Everything else Mac-only — Cmd+Q vs the close button, Dock reopen, the
-  Dock icon while hidden, the `/usr/local/bin/cagentic` link — is in
+  Dock icon while hidden, the `/usr/local/bin/cagentic` link, the window without a bar of its own (its
+  three buttons sit in the page's top row: `install_title_bar`, `mac_bar.js`, `.mac-bar` in `app.css`,
+  and `tests/test_mac_real_window.py` tries it on a real Mac in the Desktop workflow) — is in
   `desktop_macos.py`, the only module allowed to import PyObjC. Its Windows counterpart is
   `desktop_windows.py` (where the window opens, the page's right click and zoom, the tray icon after
   sign-in, no sleep in the middle of work).
@@ -157,6 +162,8 @@ of a turn must be in an event or in the saved chat (`versions` for the arrows, f
 Thinking and answer are two channels from the client to the screen (`thinking` and `delta`, saved
 as `thinking` beside `content`). `reasoning.py` is the only place that reads `<think>` tags, for
 models that write them into their answer and for old chats; nothing else may cut them out again.
+A chat's name is asked for before its first reply, for at most `TITLE_PATIENCE`; a model that needs longer
+names it after the reply (`Gateway._name_later`), and the page hears of it from `/api/background`.
 Thoughts that go round (`reasoning.in_circles`: one passage, letter by letter, again and again) end
 the request, and the rest of that turn goes without. An answer is never judged that way.
 A tool call on its way is a third channel: clients hand on its pieces (`("call", (number, name,
@@ -471,7 +478,10 @@ Windows for `localhost`.
 (`/api/models/pull`, `/pulls`, `/load`, `/unload`, `/delete`), one download bar, one menu group.
 A name starting with `magnitude:` is what tells them apart; there are no `/api/magnitude` routes and
 no tab of its own, and none should come back. `engine_for()` picks the engine when a download is
-offered: Magnitude only for mixture-of-experts models Ollama would run badly. `Downloads` and
+offered: Magnitude only for mixture-of-experts models Ollama would run badly, and for everything its
+makers put out themselves (`magnitudedev` on Hugging Face, and any file in their EQ1 to EQ8 formats,
+which nothing else opens). `magnitude_builds.py` knows those versions and why one would take them
+(`reasons`); it may only say what is true on this computer or was measured, with the source. `Downloads` and
 `Memory` give Magnitude the same surface as `PullManager` and `ModelMemory`. Magnitude is installed
 as the first step of the first download that needs it, after a yes (`needs_setup`). A model it
 refuses goes to Ollama if that can run it. It also lists the files in Ollama's folder; those copies
@@ -485,6 +495,8 @@ Ollama stays the default for everything else. Chat uses its OpenAI-style HTTP AP
 `127.0.0.1:10100`; downloads, loads and the model list go through `magnitude models … --json`,
 because the HTTP API has no public route for them. Rules that matter:
 
+- Only a file in its own format asks for an update of an older Magnitude (`needs`, after a yes);
+  `Engine._update` waits until ours is idle and never ends somebody else's.
 - Nothing is installed without a click, and the version is pinned (`TESTED_VERSION`): it is 0.3.x
   with near-daily releases. Retest chat, a tool call and `simplify()` before raising it.
 - We stop only the `magnitude serve` this process started. Listing models never starts it;

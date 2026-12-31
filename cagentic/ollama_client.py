@@ -22,6 +22,7 @@ import requests
 
 from . import hang_up, loopback, model_names
 from .hang_up import Call
+from .reasoning import split
 from .tuning import BY_KEY, MEMORY_OPTIONS, frees_at_once, in_seconds, never_frees, problem
 
 _log = logging.getLogger(__name__)
@@ -62,6 +63,11 @@ class _Use:
 
 
 _USES: dict[tuple[str, str], _Use] = {}
+# (server, model) that were asked for a short answer without thoughts and thought all the same.
+_THINK_ANYWAY: set[tuple[str, str]] = set()
+# How many tokens such a model may think before a short answer, whose own limit is for a few words.
+# One of 1.2B took 1,500 for the name of a chat (LFM2.5 Thinking, Dec 2026).
+SHORT_THOUGHTS = 2048
 _uses = threading.Lock()
 # Ollama's clock and ours, and the way of the answer between them.
 _SAME_TIME = 5.0
@@ -901,6 +907,14 @@ class ToolsUnsupportedError(OllamaError):
     """Raised when the chosen model rejects tool calls (e.g. deepseek-coder)."""
 
 
+class _Signs:
+    """When Ollama last said something in a request, and whether it was given up on."""
+
+    def __init__(self) -> None:
+        self.last = time.monotonic()
+        self.frozen = False
+
+
 class OllamaClient:
     # Ollama reads a model's tool calls for us and hands on each as a whole. While one is written,
     # for a file that is a minute or more, nothing arrives. The other services say what is coming.
@@ -1573,6 +1587,38 @@ class OllamaClient:
     # How long an Ollama has to say something before what is asked of it is left to later.
     ANSWERS_WITHIN = 5.0
 
+    # After this long without a word from it, Ollama is asked whether it is still there, this often,
+    # and given up on after so many times without an answer: four minutes together.
+    QUIET_FOR = 60.0
+    LOOKS_EVERY = 30.0
+    LOOKS = 5
+
+    @contextlib.contextmanager
+    def _unless_frozen(self) -> Iterator[_Signs]:
+        """End the request made in here once Ollama has frozen. A slow model is waited for.
+
+        A model may take half an hour for its first word, so that is how long a request waits. An
+        Ollama that hung in the middle of a reply was waited for as long, and nothing said so.
+        """
+        signs, call, over = _Signs(), hang_up.current(), threading.Event()
+
+        def look() -> None:
+            looks = 0
+            while not over.wait(self.LOOKS_EVERY):
+                quiet = time.monotonic() - signs.last >= self.QUIET_FOR
+                looks = looks + 1 if quiet and self.is_frozen() else 0
+                if looks >= self.LOOKS and call is not None and not over.is_set():
+                    signs.frozen = True
+                    call.cut()
+                    return
+
+        if call is not None:
+            threading.Thread(target=look, name="ollama-signs", daemon=True).start()
+        try:
+            yield signs
+        finally:
+            over.set()
+
     def is_frozen(self) -> bool:
         """Is something there that says nothing at all? Its version it tells at once, whatever it
         is busy with. Nobody being there isn't frozen: that is known at once as well."""
@@ -1869,13 +1915,18 @@ class OllamaClient:
 
         With the options of a chat, because Ollama loads the model again for any others, and
         without reasoning, which would come first. Unlike `chat` it can be hung up on.
+
+        Some models reason all the same (DeepSeek R1, LFM2.5 Thinking, Dec 2026). A few words were
+        used up by that, the answer was empty, and no chat with them ever got a name. They get room
+        to think first.
         """
+        thinks = (self.host, model) in _THINK_ANYWAY
         payload: dict[str, Any] = {
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
             "stream": False,
             "think": False,
-            "options": {"temperature": 0.2, "num_predict": limit},
+            "options": {"temperature": 0.2, "num_predict": limit + SHORT_THOUGHTS * thinks},
         }
         self._apply_keep_alive(payload)
         while True:
@@ -1893,7 +1944,15 @@ class OllamaClient:
             del payload["think"]  # a model with no reasoning switch can refuse the field itself
         if r.status_code != 200:
             raise self._failed(r.status_code, r.text, model)
-        return str((r.json().get("message") or {}).get("content") or "")
+        data = r.json()
+        message = data.get("message") or {}
+        text = str(message.get("content") or "")
+        if not thinks and data.get("done_reason") == "length":
+            thoughts, answer = split(text)
+            if (message.get("thinking") or thoughts) and not answer.strip():
+                _THINK_ANYWAY.add((self.host, model))
+                return self.short_answer(model, prompt, limit)
+        return text
 
     def chat_stream(
         self,
@@ -1929,8 +1988,10 @@ class OllamaClient:
             payload["think"] = wanted
         self._apply_keep_alive(payload)
         began = answering = False
+        signs = _Signs()
         try:
             with (
+                self._unless_frozen() as signs,
                 self._noted(payload) as answered,
                 hang_up.post(
                     f"{self.host}/api/chat",
@@ -1953,6 +2014,7 @@ class OllamaClient:
                     raise self._failed(r.status_code, body, model)
                 began = True
                 for raw in r.iter_lines():
+                    signs.last = time.monotonic()
                     # Ollama's stream names no charset, so requests hands over bytes whatever it
                     # is asked. The error below was cut out of the line as text: a model that
                     # crashed in the middle of a reply was reported as "TypeError: a bytes-like
@@ -1978,6 +2040,12 @@ class OllamaClient:
         except requests.RequestException as e:
             if hang_up.stopped():
                 return  # Stop: nothing broke, the reply just ends here
+            if signs.frozen:
+                raise OllamaError(
+                    "Ollama is open but has stopped responding. Quit Ollama and start it again, "
+                    "then send your message again.",
+                    retry=False,
+                ) from e
             raise _chat_connection_error(self.host, e, began) from e
 
     def read_ahead(

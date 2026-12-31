@@ -60,6 +60,7 @@ from . import (
     local_models,
     loopback,
     magnitude,
+    magnitude_builds,
     mcp_config,
     model_hub,
     model_memory,
@@ -204,6 +205,8 @@ ROUTINE_QUIET = 180.0
 NO_MODEL = "No model is selected. Choose or download one first."
 # How many seconds a new chat's first reply waits for the chat's name.
 TITLE_PATIENCE = 5.0
+# And how many a cloud model may go on thinking of one when its reply has ended.
+LATE_NAME = 60.0
 # A page that shows a chat asks every two seconds while something runs beside it. When none has
 # asked for so many after that has ended, the bell says it.
 LOOKING = 4.0
@@ -478,6 +481,9 @@ class _Chat:
         self.missing_folder = ""
         self.deleted = False
         self.naming: _Naming | None = None  # beside its reply
+        # What it is called while no model has named it: its first words. "" when it needs no name,
+        # has one, or the model had its second try after the reply (see `_name_later`).
+        self.unnamed = ""
 
     @property
     def id(self) -> str:
@@ -487,7 +493,11 @@ class _Chat:
 class _Naming(threading.Thread):
     """A model on its way to a name for a new chat. *give* is handed it as soon as it is there."""
 
-    def __init__(self, ask: Callable[[], str], give: Callable[[str], None] | None = None) -> None:
+    late = False  # the reply has ended: whoever took this over gives the name (`_name_later`)
+
+    def __init__(
+        self, ask: Callable[[], str], give: Callable[[str, _Naming], None] | None = None
+    ) -> None:
         super().__init__(name="cagentic-chat-title", daemon=True)
         self._ask, self._give = ask, give
         self.title = ""
@@ -499,7 +509,7 @@ class _Naming(threading.Thread):
         with hang_up.on(self.call):
             self.title = self._ask()
         if self._give is not None:
-            self._give(self.title)
+            self._give(self.title, self)
 
 
 class _Stream:
@@ -908,7 +918,8 @@ def _written_call(messages: list[dict], start: int, content: str) -> tuple[list[
 _HUD_INSTRUCTIONS = """=== Cards in your reply ===
 Besides your normal reply, you MAY draw cards by writing one or more
 fenced code blocks with the language tag `hud`, each containing a single JSON
-object. A card appears in your reply at the place where you write its block.
+object. Begin each with ```hud, not with ```json.
+A card appears in your reply at the place where you write its block.
 Use them when a visual would help — comparisons, status, search hits,
 images, locations, key numbers, charts. Keep prose short when you show a card.
 
@@ -1104,7 +1115,10 @@ class Gateway:
         # The chats that have asked a model on this computer and wait for all of its answer.
         self._line: list[_Chat] = []
         self._line_lock = threading.Lock()
-        self._slow_to_name: set[str] = set()  # models that aren't asked for a chat's name
+        # Models that aren't asked for a chat's name before the reply, but after it.
+        self._slow_to_name: set[str] = set()
+        self._naming_late: set[str] = set()  # the chats that are being named after their reply
+        self._named_late = 0  # how many have been, for the page: see `beside`
         self._last_reply = 0.0  # when one ended, whichever chat it was in
         self._quitting = False
         # Held while a scheduled routine runs; separate from the turn lock so a
@@ -2705,7 +2719,17 @@ class Gateway:
                 self._looked_at.add(chat)
                 self._seen(chat)
                 proactive.dismiss_about("background", chat)
-        return {"running": running, "ended": ended, "more": more}
+            # A chat gets its name after the reply when its model is slow (`_name_later`): whether
+            # one is on its way, in whichever chat, and how many have come.
+            waits = any(c.unnamed and c.lock.locked() for c in self._chats.values())
+            naming = waits or bool(self._naming_late)
+        return {
+            "running": running,
+            "ended": ended,
+            "more": more,
+            "naming": naming,
+            "named": self._named_late,
+        }
 
     def _end_beside(self, unwanted: Callable[[background.BackgroundJob], bool]) -> None:
         """End work in the background whose chat, or the message that asked for it, goes away."""
@@ -3391,7 +3415,8 @@ class Gateway:
         before the stream ended, so on a large local model a finished reply kept
         Stop up for minutes. Now it comes first, from the user's message alone.
         It is no reason to wait long for an answer, though: a model that needs more than
-        TITLE_PATIENCE is hung up on, and its chats are named by their first words from then on.
+        TITLE_PATIENCE is hung up on, and from then on names its chats after the reply, when
+        nobody waits for it (`_name_later`).
         Not every client's request can be hung up on, so it runs on its own thread while
         this waits for Stop: New chat still answers at once.
 
@@ -3402,6 +3427,7 @@ class Gateway:
 
         engine, client, spec = chat.engine, chat.engine.client, self._spec_of(chat.engine)
         model = engine.model
+        chat.unnamed = words
         if spec in self._slow_to_name:
             return
         # An attachment by its name. Its whole path ended up in the sidebar.
@@ -3413,11 +3439,11 @@ class Gateway:
         def ask() -> str:
             return self._ask_title(client, model, said, engine.count_cost)
 
-        def give(title: str) -> None:
+        def give(title: str, naming: _Naming) -> None:
             with self._chat_lock:
-                if not title or self._named_by_hand(chat.session, words):
+                if not title or naming.late or self._named_by_hand(chat.session, words):
                     return
-                chat.session["title"] = title
+                chat.session["title"], chat.unnamed = title, ""
             self._show_title(chat.session, emit, save)
 
         if is_paid(spec, engine.config or {}) or re.search(r"[:-]cloud$", model):
@@ -3436,7 +3462,7 @@ class Gateway:
             naming.join(0.1)
         naming.call.hang_up()
         if not call.ended:
-            give(naming.title)
+            give(naming.title, naming)
 
     @staticmethod
     def _wait_for_name(chat: _Chat, call) -> None:
@@ -3445,6 +3471,73 @@ class Gateway:
         naming = chat.naming
         while naming and naming.is_alive() and not call.ended and time.monotonic() < naming.until:
             naming.join(0.1)
+
+    def _name_later(self, chat: _Chat, naming: _Naming | None) -> None:
+        """A reply has ended, and its chat still goes by its first words: have the model name it now.
+
+        Only a model that was quick enough before the reply ever named a chat. With one that is
+        larger than the graphics card, or that thinks before every answer, each of them was called
+        what the person had typed (Mete, Dec 2026). Nobody waits for this one, so it takes as
+        long as it takes, and a message goes first. A model that has left the memory isn't loaded
+        for it; the next reply is another chance.
+
+        *naming* is a cloud model's that is still thinking: it is paid for already.
+        """
+        from . import subagent
+
+        engine, chat_id = chat.engine, chat.id
+        with self._chat_lock:
+            if naming is not None:
+                naming.late = True
+            words = chat.unnamed
+            if not words or self._quitting or chat_id in self._naming_late:
+                return
+            self._naming_late.add(chat_id)
+
+        def ask() -> str:
+            if naming is not None:
+                naming.join(LATE_NAME)
+                naming.call.hang_up()
+                return naming.title
+            client, model = subagent.own_client(engine), engine.model
+            # With the reply: what a chat is about is often only clear from that.
+            said = [
+                {"role": role, "content": sessions.plain_words(text)}
+                for role, text in sessions.spoken(engine.messages)[-4:]
+            ]
+            with self._errand(engine, self._replying) as call:
+                self._ahead.stop()  # it would only have to wait for that
+                title = self._ask_title(client, model, said, engine.count_cost)
+                if not call.ended:
+                    chat.unnamed = ""  # it wouldn't find a better one the next time
+                return title
+
+        def work() -> None:
+            try:
+                title = ask()
+                if title and self._give_late(chat, words, title) and chat is self._open:
+                    # The model has just read something else than this chat.
+                    self.read_ahead(chat)
+            except Exception:
+                _log.warning("could not name chat %s after its reply", chat_id, exc_info=True)
+            finally:
+                self._naming_late.discard(chat_id)
+
+        threading.Thread(target=work, name="cagentic-late-title", daemon=True).start()
+
+    def _give_late(self, chat: _Chat, words: str, title: str) -> bool:
+        with self._chat_lock:
+            # It can have been put away and opened again meanwhile.
+            known = self._known(chat.id)
+            session = known.session if known is not None else sessions.load(chat.id)
+            if chat.deleted or session is None or self._named_by_hand(session, words):
+                return False
+            sessions.note(session, title=title)
+            chat.unnamed = ""
+            if known is not None:
+                known.unnamed = ""
+            self._named_late += 1
+        return True
 
     @staticmethod
     def _named_by_hand(session: dict, given: str) -> bool:
@@ -4157,6 +4250,14 @@ class Gateway:
                 hw, size, name=name, architecture=architecture, context=context, longest=longest
             )
 
+        def fits_magnitude(m: dict) -> dict[str, str]:
+            kind = "" if m.get("external") else "moe"
+            room = local_models.its_context(context, m.get("context") or 0)
+            reckoned = hardware.verdict(
+                hw, m["size"], name=m["title"], architecture=kind, context=room
+            )
+            return local_models.fit_here(m, reckoned)
+
         # What was downloaded for Magnitude is a mixture of experts, though not every name says so
         # (Inkling 2 Mini, "Runs well" in the search and slow once it was here). Magnitude doesn't
         # say what kind it is. A file of another program's it only found can be of any kind.
@@ -4165,7 +4266,7 @@ class Gateway:
                 **m,
                 "also": [],
                 "can_chat": can_chat(m),
-                **fits(m["size"], m["title"], "" if m.get("external") else "moe"),
+                **fits_magnitude(m),
             }
             for m in found.magnitude
         ]
@@ -4363,7 +4464,7 @@ class Gateway:
 
         def for_ollama(architecture: str, repo: str) -> bool:
             # What Ollama can't run says nothing about the files Magnitude would.
-            return not magnitude.suits(architecture, repo)
+            return not (magnitude.suits(architecture, repo) or magnitude_builds.is_ours(repo))
 
         @functools.cache
         def here() -> model_hub.Here:
@@ -4413,6 +4514,7 @@ class Gateway:
             self.big_pulls.refused,
             **about,
         )
+        info["why"] = local_models.why_magnitude(info, architecture, hw, **about)
         if info["cannot_chat"]:
             return {**info, "unsupported": info["cannot_chat"], "recommended": "", "asking": False}
         # What Ollama can't run says nothing about the files Magnitude would.
@@ -4467,13 +4569,14 @@ class Gateway:
 
         `needs_setup` in the answer means nothing was started: this model needs Magnitude, which
         isn't here yet or can't start as it is, and a second program is only installed after
-        somebody said yes (`setup`).
+        somebody said yes (`setup`). With `update` it is here, but too old for this file.
         """
         try:
             if not local_models.is_big(model):
                 entry = self.pulls.start(model, label, anyway)
-            elif magnitude.missing() and not setup:
-                return {"needs_setup": True, "pulls": self.list_pulls()}, 200
+            elif not setup and (needs := magnitude.needs(local_models.bare(model))):
+                asks = {"needs_setup": True, "update": needs == "update"}
+                return {**asks, "pulls": self.list_pulls()}, 200
             else:
                 entry = self.big_pulls.start(model, label)
         except ValueError as exc:
@@ -4535,8 +4638,8 @@ class Gateway:
     def _pull_with_ollama(self, spec: str, label: str) -> bool:
         """Magnitude won't take this model. Let Ollama have it, if it could run it at all."""
         repo, path = local_models.hub_parts(spec)
-        if not repo:
-            return False
+        if not repo or magnitude_builds.elastic_bits(path):
+            return False  # nobody else opens that format
         hw, context = self._computer()
         # What Magnitude is asked for is a mixture of experts, though not every name says so.
         about = {"architecture": "moe", "context": context}
@@ -6822,9 +6925,13 @@ class Gateway:
                 emit("error", {"text": f"{type(e).__name__}: {e}", "code": "other"})
             finally:
                 engine.get_ready = None
-                if chat.naming is not None:
-                    chat.naming.call.hang_up()
-                    chat.naming = None
+                naming, chat.naming = chat.naming, None
+                ending = (engine.messages[-1].get("ending") if engine.messages else None) or {}
+                if call.ended or ending.get("how") in ("stopped", "failed"):
+                    if naming is not None:
+                        naming.call.hang_up()
+                else:
+                    self._name_later(chat, naming if naming and naming.is_alive() else None)
                 record.close()
                 self._step_out(chat)
                 if call.ended:  # Stop is for everything the model does

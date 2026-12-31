@@ -516,11 +516,10 @@ def test_a_look_chosen_in_one_tab_counts_in_the_other(gw, pg):
 def test_the_look_stays_when_the_app_comes_up_on_another_port(gw, pg):
     # A browser keeps localStorage per port: after "Port" was changed, or when another program had
     # it, theme, text size and voice were back to how they came.
-    pg.evaluate("openSettings('appearance')")
-    pg.click('.theme-tiles [data-value="light"]')
-    pg.click('[data-pref="textSize"] [data-value="large"]')
-    look = "[document.documentElement.dataset.theme, document.documentElement.dataset.text]"
-    assert pg.evaluate(look) == ["light", "large"]
+    # Ports of its own: another test of a parallel run takes PORT as soon as it is given up.
+    with ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler) as a:
+        with ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler) as b:
+            first, second = a.server_address[1], b.server_address[1]
 
     def come_up_on(port):
         gw.stop()
@@ -529,11 +528,18 @@ def test_the_look_stays_when_the_app_comes_up_on_another_port(gw, pg):
         pg.goto(f"http://127.0.0.1:{port}/")
         until(lambda: pg.evaluate("state.bootReady"))
 
-    come_up_on(PORT + 1)
+    come_up_on(first)
+    pg.evaluate("openSettings('appearance')")
+    pg.click('.theme-tiles [data-value="light"]')
+    pg.click('[data-pref="textSize"] [data-value="large"]')
+    look = "[document.documentElement.dataset.theme, document.documentElement.dataset.text]"
+    assert pg.evaluate(look) == ["light", "large"]
+
+    come_up_on(second)
     assert pg.evaluate(look) == ["light", "large"]
     # What was chosen last counts, not what the first port still remembers.
     pg.evaluate("setPref('textSize','small')")
-    come_up_on(PORT)
+    come_up_on(first)
     assert pg.evaluate(look) == ["light", "small"]
 
 

@@ -41,7 +41,15 @@ from urllib.parse import parse_qsl, quote, unquote
 
 import requests
 
-from . import hang_up, hardware, pull_cleanup, pull_progress, pull_records, pull_repair
+from . import (
+    hang_up,
+    hardware,
+    magnitude_builds,
+    pull_cleanup,
+    pull_progress,
+    pull_records,
+    pull_repair,
+)
 from .fmt import fmt_bytes
 from .ollama_client import model_key
 
@@ -478,8 +486,14 @@ def _repo_summary(item: dict) -> dict | None:
         "context_length": int(gguf.get("context_length") or 0),
         "completes": _only_completes(name, gguf, files, "conversational" in tags),
         "vision": "image-text-to-text" == item.get("pipeline_tag")
-        or any(t in ("vision", "image-text-to-text", "multimodal") for t in tags),
+        or any(t in ("vision", "image-text-to-text", "multimodal") for t in tags)
+        # SmolVLM's own page says nothing of it, and has the part that sees among its files.
+        or "audio" not in f"{item.get('pipeline_tag')} {' '.join(tags)}"
+        and any(map(_is_projector, files or [])),
         "cannot_chat": cannot_chat(item, files),
+        # Magnitude's own, and whether a second model guesses ahead for it.
+        "for_magnitude": magnitude_builds.is_ours(repo),
+        "helper": magnitude_builds.has_helper(tags),
         # What Hugging Face read of a split model can be its first part, which holds next to nothing,
         # and without a size in the name nothing tells: Kimi K3 "ran well" here, with 541 GB.
         "read_whole": not any(map(_SHARD_RX.search, files or [])) or bool(_sizes_in(name)),
@@ -517,11 +531,12 @@ def _gguf_names(listing: Any, key: str) -> list[str] | None:
 
 
 def search_hf(
-    query: str = "", sort: str = "trending", limit: int = 100, tag: str = ""
+    query: str = "", sort: str = "trending", limit: int = 100, tag: str = "", author: str = ""
 ) -> list[dict]:
     """The GGUF repositories Hugging Face finds for *query*, as it orders and understands them.
 
-    With *tag* only those that have it. `find` makes of it what a person is shown.
+    With *tag* only those that have it, with *author* only theirs. `find` makes of it what a person
+    is shown.
     """
     query = query.strip()
     sort_key = SORTS.get(sort, "trendingScore")
@@ -535,6 +550,8 @@ def search_hf(
         ]
         if tag:
             params.append(("filter", tag))
+        if author:
+            params.append(("author", author))
         if query:
             params.append(("search", query))
         try:
@@ -549,7 +566,7 @@ def search_hf(
             raise HubError("Hugging Face returned an unexpected response.")
         return [s for s in (_repo_summary(i) for i in data if isinstance(i, dict)) if s]
 
-    return _cached(f"search\0{query.lower()}\0{sort_key}\0{limit}\0{tag}", fetch)
+    return _cached(f"search\0{query.lower()}\0{sort_key}\0{limit}\0{tag}\0{author}", fetch)
 
 
 # Who puts out models of their own, and who packs everybody's. Their builds come before a
@@ -591,7 +608,7 @@ _MAKER_WORDS = frozenset({"nvidia", "meta", "google", "microsoft", "openai", "mi
 _PACKING = frozenset(
     {"gguf", "ggufs", "ggml", "hf", "imatrix", "imat", "i1", "ud", "mtp", "qat", "qad", "gsq"}
     | {"rco", "apex", "bnb", "gptq", "awq", "4bit", "8bit", "16bit", "int4", "int8", "dflash"}
-    | {"dflash2", "dspark", "eagle3", "unpacked", "quant", "quants"}
+    | {"dflash2", "dspark", "eagle3", "magnitude", "unpacked", "quant", "quants"}
     | {"quantized", "unquantized", "quantization", "quantizations"}
 )
 # Which release of the build it is, and what memory or context it was made for.
@@ -759,7 +776,8 @@ _ALSO_CALLED = {
     **dict.fromkeys(("gwen", "kwen", "quen"), ["qwen"]),
 }
 # Words that everybody means and no model has in its name.
-_NO_HELP = _PACKING | {"model", "models", "ollama", "latest", "download"}
+# Who types "magnitude" wants what Magnitude's makers put out.
+_NO_HELP = _PACKING - {"magnitude"} | {"model", "models", "ollama", "latest", "download"}
 # And the ones around it: "the best model for my laptop that can code".
 _AROUND = _NO_HELP | {"a", "an", "and", "any", "best", "can", "for", "good", "i", "in", "is"}
 _AROUND |= {"me", "my", "of", "on", "or", "some", "that", "the", "to", "which", "with"}
@@ -936,6 +954,21 @@ def _look_for(words: list[str], sort: str) -> list[partial[list[dict]]]:
     return asks
 
 
+def _from_magnitude(words: Sequence[str] = ()) -> list[dict]:
+    """Magnitude's own builds of what the *words* mean, or all of them.
+
+    A search brings what is downloaded most, and its newest had 1,600 downloads where the builds
+    of the same model had 2.5 million: "Muse Glimmer 1.5" never showed it (Dec 2026).
+    """
+    try:
+        rows = search_hf("", "downloads", author=magnitude_builds.OWNER)
+    except HubError as exc:
+        _log.info("could not look for Magnitude's builds: %s", exc)
+        return []
+    ours = [row for row in rows if row["for_magnitude"] and not row["cannot_chat"]]
+    return [row for row in ours if not words or _relevance(row, list(words))]
+
+
 def _summary_of(repo: str) -> list[dict]:
     """The row for one repository, whether it holds GGUF files or not."""
     row = _repo_summary({"id": repo, **_described(repo)})
@@ -1104,6 +1137,8 @@ def _judged(rows: list[dict], here: Here) -> list[dict]:
         model = {"name": row["id"], "architecture": kind, "longest": row["context_length"]}
         # The kinds differ in the room that a conversation takes, so without one that is left out.
         model["context"] = here.context if kind else 0
+        if magnitude_builds.is_ours(row["id"]):  # what Magnitude would give it, see there
+            model["context"] = min(model["context"], magnitude_builds.LEAST_CONTEXT)
         # A model has a longest conversation. What has none goes with a model, whatever it is called:
         # "deepseek4-vision" said "Can't run yet" of a DeepSeek V4.1 that runs.
         why = here.cannot_run(kind, row["id"]) if kind and row["context_length"] else ""
@@ -1181,7 +1216,13 @@ def find(query: str = "", sort: str = "trending", here: Callable[[], Here] | Non
     if not words and not repo:
         if text and not re.search(r"[a-z0-9]", text.lower()):
             return {"results": [], "left_out": 0}  # in letters that no name there has
-        return _shown(search_hf("", sort), sort, here=here)
+        first = list(search_hf("", sort))
+        # Somebody who opens a model from the first list hears of Magnitude's version as well.
+        there, listed = {_model_key(row) for row in first}, {row["id"] for row in first}
+        first += [
+            row for row in _from_magnitude() if _model_key(row) in there and row["id"] not in listed
+        ]
+        return _shown(first, sort, here=here)
 
     asks = _look_for(words, sort) if words else []
     if repo:
@@ -1204,6 +1245,9 @@ def find(query: str = "", sort: str = "trending", here: Callable[[], Here] | Non
         close = [row for name, row in rows.items() if fits[name] or name in asked]
         return _shown(close, sort, repo, fits, words, here)
     if rows:
+        for row in _from_magnitude(words):
+            rows.setdefault(row["id"], row)
+            fits.setdefault(row["id"], _relevance(row, words))
         original = _real_name(rows.values(), words)
         for row in _builds_of(original) if original else ():
             rows[row["id"]] = row
@@ -1243,7 +1287,7 @@ def fit_quants(info: dict, hw: hardware.Hardware, **model: Any) -> dict:
         else {**q, "fit": "unknown", "fit_note": _INCOMPLETE}
         for q in info["quants"]
     ]
-    return {**info, "quants": quants, "recommended": _recommended(quants)}
+    return {**info, "quants": quants, "recommended": recommended(quants)}
 
 
 def mark_unreadable(info: dict, why: Callable[[str], str]) -> dict:
@@ -1257,10 +1301,10 @@ def mark_unreadable(info: dict, why: Callable[[str], str]) -> dict:
         # "Runs well" next to "can't run" would be nonsense, so it has no label.
         marks = {"unsupported": reason, "fit": "unknown", "fit_note": reason} if reason else {}
         quants.append({**q, **marks})
-    return {**info, "quants": quants, "recommended": _recommended(quants)}
+    return {**info, "quants": quants, "recommended": recommended(quants)}
 
 
-def _recommended(quants: list[dict]) -> str:
+def recommended(quants: list[dict]) -> str:
     """The name of the file to suggest among a repository's, "" when there is none.
 
     None that doesn't fit: "Recommended" stood on the smallest file of DeepSeek R1, 140 GB, on a
@@ -1956,7 +2000,7 @@ def hf_files(repo: str) -> dict:
             "repo": repo,
             "url": f"https://huggingface.co/{repo}",
             "quants": quants,
-            "recommended": _recommended(quants),
+            "recommended": recommended(quants),
             "vision": bool(projectors),
         }
 
@@ -1988,6 +2032,7 @@ def repository(repo: str) -> dict:
         "architecture": "" if unknown else architecture(repo),
         "context_length": longest,
         "cannot_chat": why,
+        "helper": bool(row.get("helper")),
     }
 
 

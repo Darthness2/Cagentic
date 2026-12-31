@@ -49,7 +49,7 @@ from typing import Any
 
 import requests
 
-from . import magnitude_files, processes, storage
+from . import magnitude_builds, magnitude_files, processes, storage
 from .fmt import fmt_bytes
 from .magnitude_client import NOT_RUNNING, explain, note_model
 from .model_hub import DAMAGED, IN_THE_WAY, PERHAPS, STAYS, WAIT, PullProblem
@@ -58,7 +58,8 @@ from .ollama_client import OllamaError
 
 _log = logging.getLogger(__name__)
 
-TESTED_VERSION = "0.3.51"
+# Nothing older opens the files that Magnitude's makers put out in their own format.
+TESTED_VERSION = "0.3.60"
 DEFAULT_PORT = 10100
 WEBSITE = "https://magnitude.dev"
 
@@ -138,6 +139,47 @@ def idle_minutes() -> int | None:
 def missing() -> bool:
     """Does Magnitude have to be installed before it can run, for the first time or again?"""
     return executable() is None or (engine.broken and not alive(base_url()))
+
+
+def _numbers(text: str) -> tuple[int, ...]:
+    """(0, 3, 60) of "0.3.60" or "magnitude v0.3.60-rc.1"; () where there is no version."""
+    found = re.search(r"(\d+)\.(\d+)\.(\d+)", text)
+    return tuple(int(part) for part in found.groups()) if found else ()
+
+
+def _version(command: str) -> tuple[int, ...]:
+    """What the installed one says. Asked each time: nothing about its file tells of an update. All
+    versions carry the same date, and on Windows a launcher that never changes stands before them.
+    """
+    try:
+        said = subprocess.run(  # noqa: S603 - a located binary, fixed arguments
+            [command, "--version"],
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            timeout=20,
+            **_quiet(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ()
+    return _numbers(said.stdout.decode("utf-8", "replace"))
+
+
+def outdated() -> bool:
+    """Is the installed Magnitude older than the version Cagentic installs? No where it can't say:
+    then the engine itself refuses what it can't run."""
+    command = executable()
+    version = _version(command) if command else ()
+    return bool(version) and version < _numbers(TESTED_VERSION)
+
+
+def needs(model: str) -> str:
+    """What has to be done before Magnitude can take *model*: "install", "update" or nothing.
+
+    Only a file in its own format is worth an update. An older one runs all the rest.
+    """
+    if missing():
+        return "install"
+    return "update" if magnitude_builds.elastic_bits(model) and outdated() else ""
 
 
 def _hub() -> Path:
@@ -1033,7 +1075,16 @@ class Engine:
             last = before.get(m["id"]) or {}
             sees = last.get("vision") if m["vision"] is None else m["vision"]
             context = m["context"] or last.get("context") or 0
-            known.append({**{key: m[key] for key in keep}, "context": context, "vision": sees})
+            fits = last if m["fit"] == "checking" else m
+            known.append(
+                {
+                    **{key: m[key] for key in keep},
+                    "context": context,
+                    "vision": sees,
+                    "fit": fits.get("fit") or "checking",
+                    "streamed": bool(fits.get("streamed")),
+                }
+            )
         if known != self.known_models():
             self._known = known
             storage.put(_NAMESPACE, "models", known)
@@ -1106,8 +1157,10 @@ class Engine:
 
     # -- installing -----------------------------------------------------------
 
-    def install(self, wanted: Callable[[], bool] = lambda: True) -> None:
+    def install(self, wanted: Callable[[], bool] = lambda: True, update: bool = False) -> None:
         """Run Magnitude's installer and start it. Takes minutes; raises MagnitudeError.
+
+        With *update* also over one that is too old, and once that isn't in use.
 
         The installer is ended once nobody who asked for it *wanted* it any more. If that leaves
         Magnitude half installed, the next download installs it again (`missing`).
@@ -1117,12 +1170,49 @@ class Engine:
             with self._install_lock:
                 if wanted() and missing():
                     self._install()
+                elif wanted() and update and outdated():
+                    self._update(wanted)
         finally:
             self._awaited.remove(wanted)
         if not wanted():
             raise MagnitudeError("Magnitude isn't needed any more.")
         if not self.ensure():
             raise MagnitudeError(self.trouble)
+
+    def _update(self, wanted: Callable[[], bool]) -> None:
+        """Install the tested version over an older one. Windows can't replace a program that runs,
+        so ours is ended first, when no reply or download needs it."""
+        while wanted() and not self._over and self._in_use():
+            time.sleep(0.5)
+        with self._start_lock:  # a message sent meanwhile waits, and starts the new one
+            self._end_process()
+            self._ours.clear()
+            if alive(base_url()):
+                raise MagnitudeError(
+                    "This model needs a newer Magnitude, and the one that is open was started by "
+                    "you or another program. Update it in its own window, or close it and try "
+                    "again.",
+                    IN_THE_WAY,
+                )
+            if wanted():
+                self._install()
+        self.changed()
+        if wanted() and outdated():
+            raise MagnitudeError(
+                "This model needs a newer Magnitude, and updating it changed nothing. Install the "
+                "newest one from magnitude.dev, then try again. Your models stay.",
+                IN_THE_WAY,
+            )
+
+    def _in_use(self) -> bool:
+        """Whether the copy we started is answering, loading or downloading something."""
+        if self._process is None or self._process.poll() is not None:
+            return False
+        try:
+            busy = any(m["state"] in ("downloading", "loading") for m in self.rows())
+        except MagnitudeError:
+            busy = False
+        return busy or bool(self._orders)
 
     def _unwanted(self) -> bool:
         return self._over or not any(wanted() for wanted in list(self._awaited))

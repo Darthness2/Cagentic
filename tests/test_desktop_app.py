@@ -846,6 +846,24 @@ def test_a_second_launch_brings_the_first_window_forward():
     third.release()
 
 
+@pytest.mark.parametrize(
+    ("runs", "said"), [("9.9.9", ""), ("0.6.0", "0.6.0"), (None, "0.7.1 or earlier")]
+)
+def test_a_new_version_says_that_the_old_one_is_still_running(monkeypatch, runs, said):
+    """Installed over one in the tray, the new version brought the old one's window up."""
+    first = desktop.SingleInstance()
+    assert first.stays()
+    try:
+        data = json.loads(first._path.read_text(encoding="utf-8"))
+        assert data.pop("version") == desktop.__version__
+        first._path.write_text(json.dumps(data | ({"version": runs} if runs else {})), "utf-8")
+        monkeypatch.setattr(desktop, "__version__", "0.8.0")
+        second = desktop.SingleInstance()
+        assert not second.stays() and second.older == said
+    finally:
+        first.release()
+
+
 def test_the_window_a_second_launch_brings_up_gets_the_keyboard(monkeypatch):
     # Windows gives that right to the launch, which has to pass it on before it asks: the window
     # came up, and what was typed went on into the program used before.
@@ -2243,8 +2261,11 @@ def test_a_long_reply_in_a_window_behind_others_is_said_once(tmp_path, monkeypat
         app.tray.clicked()
         assert opened == ["window"] and app.window.scripts[-1] == f'loadChat("{chat.id}")'
         gateway._replies.clear()  # so that the next one isn't the message that waited for it
+        # A tenth of a second was long for the first one; GitHub's Windows took that for this one, too.
+        monkeypatch.setattr(gateway_module, "LONG_REPLY", 30)
         reply("Two days.", takes=0)
         assert len(app.tray.notes) == 1, "nobody goes away for a short one"
+        monkeypatch.setattr(gateway_module, "LONG_REPLY", 0.1)
         gateway._replies.clear()
         app.window.focused = True
         reply("Three days.")

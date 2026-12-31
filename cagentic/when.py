@@ -320,6 +320,9 @@ def coming(moment: Moment, now: float | None = None) -> Moment:
     base = datetime.fromtimestamp(time.time() if now is None else now)
     day = datetime.fromtimestamp(moment.at)
     later = _in_month(day, day.year + 1, day.month)
+    if not moment.timed and later.date() == base.date():
+        # Today, with last year's year: its morning was over, so it stayed a year in the past.
+        later = _some_time(later.date(), base)
     if moment.kind == "day" and timedelta(0) <= later - base < base - day:
         return replace(moment, at=later.timestamp())
     return moment
@@ -467,11 +470,16 @@ def _next(minutes: int, twice: bool, base: datetime) -> datetime:
 def _day_only(day: date, base: datetime) -> Moment:
     if isinstance(day, _Weekday) and day == base.date():
         day += timedelta(days=7)  # "Friday", said on a Friday
+    return Moment(_some_time(day, base).timestamp(), timed=False)
+
+
+def _some_time(day: date, base: datetime) -> datetime:
+    """When something is due on a day that was named without a time."""
     moment = _at(day, MORNING * 60)
     if moment <= base and day == base.date():
         # "Remind me today", in the afternoon.
         moment = min(base + timedelta(hours=1), _at(day, 23 * 60 + 59)).replace(second=0)
-    return Moment(moment.timestamp(), timed=False)
+    return moment
 
 
 def _exact(day: date, clock: re.Match[str]) -> Moment:
