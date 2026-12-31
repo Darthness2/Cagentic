@@ -148,12 +148,22 @@ def create_routine(
         "created_at": now,
         "updated_at": now,
     }
-    same = ("name", "schedule_time", "days", "prompt", "web")
     for known in list_routines():
-        # A model that repeats its call would have it run twice every morning.
-        if all(known.get(key, False) == routine[key] for key in same):
-            on = known.get("enabled", True)
-            return known if on else update_routine(known["id"], enabled=True) or known
+        # A model that repeats its call would have it run twice every morning, also when it only
+        # adds the second time that the web is needed.
+        if known["name"].casefold() != clean_name[:160].casefold():
+            continue
+        if any(known.get(key) != routine[key] for key in ("schedule_time", "days")):
+            continue
+        if known.get("prompt") != routine["prompt"]:
+            raise ValueError(
+                f"there is a routine '{known['name']}' at that time already. To change what it "
+                f"does, call routine_update with id={known['id']}. A second one needs another name"
+            )
+        on, uses_web = known.get("enabled", True), bool(known.get("web"))
+        if on and uses_web == routine["web"]:
+            return known
+        return update_routine(known["id"], enabled=True, web=routine["web"]) or known
     storage.put(_NS, str(routine["id"]), routine, now)
     changed.set()
     return _public(routine)

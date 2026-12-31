@@ -81,7 +81,7 @@ def run(cfg: dict) -> dict:
     # should be a line in `--doctor` rather than a mystery.
     if model_spec:
         try:
-            from .engine import fetch_system_prompt_parts, groups_for_window
+            from .engine import fetch_system_prompt_parts, groups_for_window, idle_tools
             from .services.compact import approx_schema_tokens, approx_tokens
             from .state import AppState
             from .tools import active_groups, all_tool_schemas
@@ -96,8 +96,10 @@ def run(cfg: dict) -> dict:
             # What this model is really given: a small window gets fewer of the chosen tools.
             chosen = active_groups(probe_state.tool_groups)
             groups = groups_for_window(chosen, window)
+            idle = idle_tools(probe_state, cfg)
             schemas = all_tool_schemas(groups) if groups else []
-            prompt = fetch_system_prompt_parts(probe_state, groups=groups, window=window)
+            schemas = [s for s in schemas if s["function"]["name"] not in idle]
+            prompt = fetch_system_prompt_parts(probe_state, cfg, groups=groups, window=window)
             floor = approx_schema_tokens(schemas) + approx_tokens(
                 [{"role": "system", "content": prompt}]
             )

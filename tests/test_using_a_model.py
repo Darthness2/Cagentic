@@ -936,13 +936,14 @@ def _ending(
     at_home: bool = False,
     before: str = "",
     asked: int = 2,
+    only: bool = False,
 ):
     """What the page shows for a reply that ended like this: the sentence, then its buttons.
 
     *fixed*: it has looked since, and what was missing is there. *others* are in memory too.
     *longer*: this model can read more at once than it does now. *at_home*: LM Studio runs it.
     *before*: the model it was that ended so, when another has been chosen since. *asked*: how many
-    questions the chat has."""
+    questions the chat has. *only*: there is no other model that can answer."""
     if isinstance(error, Exception):
         error = {"how": "failed", "text": str(error), "code": getattr(error, "code", "other")}
     setup = (
@@ -951,6 +952,7 @@ def _ending(
         f"mem={{available:true,rows:new Map(),also:new Map()}}, _ctxUsage={{adjustable:{json.dumps(longer)}}};"
         f"{json.dumps(others)}.forEach(name=>mem.rows.set(name,{{name,state:'loaded'}}));"
         "function modelState(){ return {kind:'idle'}; } function getOllama(){}"
+        f"function readyModels(){{ return {json.dumps([] if only else [{'spec': 'another-one'}])}; }}"
         f"const note={{previousElementSibling:null,looked:{json.dumps(fixed)},"
         f"spec:{json.dumps(before or model)},parentElement:{{matches:()=>false,"
         f"querySelectorAll:()=>({{length:{asked}}})}}}};"
@@ -994,6 +996,8 @@ def test_a_reply_that_failed_offers_what_its_advice_says() -> None:
     # Said in other words where it is known that nothing else is in memory; the same buttons.
     alone = {"code": "no_memory", "text": ollama._explain_no_memory(too_big, others=False)}
     assert _ending({"how": "failed", **alone}) == _ending(ollama._http_error(500, too_big))
+    # The menu would hold the model that has just failed, and no other.
+    assert _ending(ollama._http_error(500, too_big), only=True)[1] == "Get another model"
     # Magnitude sizes the context itself, so that setting would do nothing for its models.
     full = ollama._http_error(500, too_big)
     assert _ending(full, model="magnitude:hf:a/b/c.gguf")[1:] == ["Try another model", "Try again"]
@@ -1084,6 +1088,13 @@ def test_a_reply_that_failed_offers_what_its_advice_says() -> None:
         "Try another model",
     ]
     assert _ending(engine.STOPPED) == ["This reply was stopped.", "Try again"]
+    assert _ending(engine.CUT_SHORT) == ["The reply reached its length limit.", "Continue"]
+    assert _ending(engine.CONTEXT_FULL) == [
+        "The reply ends here because the model's context is full.",
+        "Continue",
+        "Raise the context length",
+    ]
+    assert _ending(engine.CONTEXT_FULL, longer=False)[1:] == ["Continue"]
     # Another model was chosen since, also by way of the Models window. The old reason and its
     # buttons were all there was, and the question had to be typed again.
     for failure in (at_most, full, gone, away):

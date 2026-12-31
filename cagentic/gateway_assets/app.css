@@ -1742,7 +1742,7 @@ kbd {
   opacity: 0; transition: opacity var(--t-fast) var(--ease), background var(--t-fast) var(--ease);
 }
 .chat-item-j:hover .ci-menu-btn,
-.chat-item-j:focus-within .ci-menu-btn { opacity: 1; }
+.chat-item-j:has(:focus-visible) .ci-menu-btn { opacity: 1; }
 .sidebar-foot { padding-top: var(--s-2); }
 
 @media (max-width: 900px) {
@@ -3288,8 +3288,8 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .sess-project .sg-disclosure { align-self: stretch; padding: 0 var(--s-2); border-radius: inherit; }
 .ci-menu-btn, .sess-project :is(.sg-menu, .sg-new) { position: absolute; right: var(--s-1); top: calc(50% - 14px); }
 .sess-project .sg-new { right: calc(var(--s-1) + 28px); }
-.chat-item-j:is(:hover, :focus-within, :has([aria-expanded="true"])) .ci-title { padding-right: calc(var(--s-1) + 32px); }
-.sess-project:is(:hover, :focus-within, :has(.sg-menu[aria-expanded="true"])) .sg-disclosure { padding-right: calc(var(--s-1) + 60px); }
+.chat-item-j:is(:hover, :has(:focus-visible, [aria-expanded="true"])) .ci-title { padding-right: calc(var(--s-1) + 32px); }
+.sess-project:is(:hover, :has(:focus-visible, .sg-menu[aria-expanded="true"])) .sg-disclosure { padding-right: calc(var(--s-1) + 60px); }
 .sess-in-project .ci-title { padding-left: var(--row-in); }
 /* The chat being started, which is no button: it is what is open. */
 .chat-item-j > span.ci-title { line-height: var(--row-h); }
@@ -3302,7 +3302,7 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 :is(.ci-menu-btn, .sg-menu, .sg-new, .sg-add):hover { background: var(--surface-2); color: var(--text); }
 .chat-item-j.active .ci-menu-btn:hover { background: var(--border-h); }
 .sess-project :is(.sg-menu, .sg-new) { opacity: 0; transition: opacity var(--t-fast) var(--ease); }
-.sess-project:is(:hover, :focus-within) :is(.sg-menu, .sg-new), :is(.sg-menu, .ci-menu-btn)[aria-expanded="true"] { opacity: 1; }
+.sess-project:is(:hover, :has(:focus-visible)) :is(.sg-menu, .sg-new), :is(.sg-menu, .ci-menu-btn)[aria-expanded="true"] { opacity: 1; }
 /* A name being changed. The field takes the place of the name, letter on letter. */
 .name-field {
   -webkit-user-select: text; user-select: text;   /* it stands in a row where nothing can be selected */
@@ -3317,11 +3317,12 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .conversation-heading .name-field { flex: 0 1 360px; height: 32px; text-align: center; font-weight: 500; }
 /* What goes on in a chat that isn't open, told apart by shape as well as by colour: a ring that
    turns, a dot with a halo, a plain dot. It ends where the shortcuts above the list end. Under the
-   pointer the row's buttons take its place: side by side they stood elsewhere than in other rows. */
+   pointer the row's buttons take its place: side by side they stood elsewhere than in other rows.
+   (:focus-within kept them there after a click, with the pointer long gone.) */
 .chat-mark { flex: none; width: 8px; height: 8px; margin-right: var(--s-2); border-radius: var(--r-pill); background: var(--text); }
 .chat-mark.waiting { background: var(--warn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 22%, transparent); }
 .chat-mark:is(.answering, .helping) { border: 1.5px solid var(--text-2); border-right-color: transparent; background: none; animation: spin 1.4s linear infinite; }
-:is(.chat-item-j, .sess-project):is(:hover, :focus-within, :has(> :is(.ci-menu-btn, .sg-menu)[aria-expanded="true"])) > .chat-mark { display: none; }
+:is(.chat-item-j, .sess-project):is(:hover, :has(:focus-visible, > :is(.ci-menu-btn, .sg-menu)[aria-expanded="true"])) > .chat-mark { display: none; }
 #logsBtn { position: relative; }
 #logsBtn:is([data-mark="waiting"], [data-mark="new"])::after {
   content: ""; position: absolute; top: 6px; right: 6px; width: 7px; height: 7px; border-radius: var(--r-pill);
@@ -3334,8 +3335,8 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
   .ci-menu-btn, .sess-group-head :is(.sg-menu, .sg-new, .sg-add) { width: 44px; min-width: 44px; height: 44px; }
   .ci-menu-btn, .sess-project :is(.sg-menu, .sg-new) { top: calc(50% - 22px); right: 0; }
   .sess-project .sg-new { right: 44px; }
-  .chat-item-j .ci-title, .chat-item-j:is(:hover, :focus-within, :has([aria-expanded="true"])) .ci-title { padding-right: 44px; }
-  .sess-project .sg-disclosure, .sess-project:is(:hover, :focus-within, :has(.sg-menu[aria-expanded="true"])) .sg-disclosure { padding-right: 88px; }
+  .chat-item-j .ci-title, .chat-item-j:is(:hover, :has(:focus-visible, [aria-expanded="true"])) .ci-title { padding-right: 44px; }
+  .sess-project .sg-disclosure, .sess-project:is(:hover, :has(:focus-visible, .sg-menu[aria-expanded="true"])) .sg-disclosure { padding-right: 88px; }
   /* Where the buttons always show, it stands before them. */
   :is(.chat-item-j, .sess-project):not(#_) > .chat-mark { display: block; margin-right: 44px; }
   .sess-project:not(#_) > .chat-mark { margin-right: 88px; }

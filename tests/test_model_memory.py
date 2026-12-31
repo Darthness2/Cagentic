@@ -99,6 +99,20 @@ def _until(check) -> None:
         time.sleep(0.01)
 
 
+@pytest.mark.parametrize(
+    ("name", "family", "mixture"),
+    [
+        ("qwen4:35b-a3b", "qwen4", True),  # by its name
+        ("my-own-name", "qwen3moe", True),  # by its kind
+        ("llama3.3:70b", "llama", False),
+    ],
+)
+def test_a_loaded_model_says_whether_a_part_on_the_processor_is_fine(name, family, mixture) -> None:
+    """A mixture of experts is recommended for just that, and Tuning called it slow, in orange."""
+    row = model_memory._loaded_row({"name": name, "details": {"family": family}, "size": 100})
+    assert (row["mixture"], row["cpu_percent"]) == (mixture, 100)
+
+
 def test_a_load_is_reported_while_it_runs_and_when_it_is_in() -> None:
     fake = FakeOllama()
     fake.gate.clear()
@@ -1247,7 +1261,13 @@ def test_a_chats_name_does_not_keep_a_model_that_should_go(monkeypatch) -> None:
     # The name has a request of its own, and that one asked for 30 minutes whatever was set: a
     # Stop while a new chat was being named left the model there for as long.
     sent: list[dict] = []
-    monkeypatch.setattr(requests, "post", lambda url, **kw: sent.append(kw["json"]) or _Answer())
+
+    def post(url, json=None, **_kwargs):
+        if url.endswith("/api/chat"):
+            sent.append(json)
+        return _Answer()
+
+    monkeypatch.setattr(requests, "post", post)
     client = OllamaClient("http://h:1", keep_alive=0)
     client.short_answer("m", "name this")
     assert sent[0]["keep_alive"] == ollama_client.BRIEF_STAY

@@ -409,6 +409,8 @@ def t_read_file(args: dict, ctx: ToolContext) -> str:
     try:
         start = max(1, _as_line(args.get("start_line"), "start_line") or 1)
         end = _as_line(args.get("end_line"), "end_line")
+        if end == -1:  # the last line, as in many other tools
+            end = None
         if end is not None and end < start:
             return f"ERROR: end_line ({end}) is before start_line ({start})"
         p = _find_file(path, ctx.root)
@@ -1736,8 +1738,20 @@ def t_note_get(args: dict, ctx: ToolContext) -> str:
         return "ERROR: note_get requires 'name'"
     note = _notes.get(name)
     if not note:
-        return f"(no note named '{name}')"
+        return f"(no note named '{name}'){_the_notes()}"
     return _truncate(f"--- {note.name} ({note.path}) ---\n{note.body}")
+
+
+def _the_notes() -> str:
+    """The names there are, for a model that has made one up from what the person said."""
+    there = [n.name for n in _notes.list_all()]
+    more = f" and {len(there) - 30} more" if there[30:] else ""
+    return (
+        f"\n[The notes there are: {', '.join(there[:30])}{more}. note_search finds one by a word "
+        "that is in it.]"
+        if there
+        else "\n[There are no notes at all so far.]"
+    )
 
 
 def t_note_list(args: dict, ctx: ToolContext) -> str:
@@ -1771,7 +1785,7 @@ def t_note_delete(args: dict, ctx: ToolContext) -> str:
         return "ERROR: user denied"
     note = _notes.get(name)
     if note is None or not _notes.delete(name):
-        return f"ERROR: no note named '{name}'"
+        return f"ERROR: no note named '{name}'{_the_notes()}"
     return f"OK: deleted note '{note.name}'"
 
 
@@ -1826,7 +1840,7 @@ def _which(kind: str, args: dict, items: _Items | None = None) -> tuple[str, str
     such reminder" was all it got to work with. What is open comes before what is done or over.
     """
     asked = str(args.get("id") or args.get("text") or args.get("title") or args.get("name") or "")
-    asked = asked.strip().casefold()
+    asked = " ".join(asked.casefold().split())
     if not asked:
         return "", f"ERROR: give the 'id' of the {kind}"
     items = _KINDS[kind]() if items is None else items
@@ -1835,15 +1849,41 @@ def _which(kind: str, args: dict, items: _Items | None = None) -> tuple[str, str
     # A prefix, or words, can mean several, and acting on the first of them changed the wrong one.
     hits = [i for i, *_ in items if i.startswith(asked)]
     hits = hits or [i for i, name, _, current in items if current and name.casefold() == asked]
-    hits = hits or [i for i, name, _, current in items if current and asked in name.casefold()]
-    hits = hits or [i for i, name, *_ in items if asked in name.casefold()]
+    hits = hits or [i for i, name, _, current in items if current and _named_by(asked, name)]
+    hits = hits or [i for i, name, *_ in items if _named_by(asked, name)]
+    every = not hits and bool(_EVERY_ONE.fullmatch(asked))
+    if not hits and not every:  # "the dentist one", "my dentist reminder"
+        words = [w for w in re.split(r"[\s,.]+", asked) if w not in {*_POINTING, *kind.split()}]
+        for some in (True, False):
+            hits = hits or [
+                i
+                for i, name, _, current in items
+                if words and (current or not some) and all(_named_by(w, name) for w in words)
+            ]
     if len(hits) == 1:
         return hits[0], ""
     lines = [f"{i}  {line}" for i, _, line, current in items if (i in hits if hits else current)]
     listed = "\n".join(lines[:15]) or "(there is none)"
+    if every:
+        return "", f"ERROR: one {kind} at a time, each by its id:\n{listed}"
     if hits:
         return "", f"ERROR: '{asked}' matches {len(hits)}, use the full id:\n{listed}"
     return "", f"ERROR: no {kind} '{asked}'. There is:\n{listed}"
+
+
+# What stands around the name of a thing when somebody points at it.
+_POINTING = frozenset("the a an my this that one to about for of on event appointment item".split())
+_EVERY_ONE = re.compile(r"\*|(?:all|every|everything|every one|both|alle|hepsi)\b.*")
+
+
+def _named_by(asked: str, name: str) -> bool:
+    """Whether *asked* stands in *name*, from the beginning of a word on. "Delete all my reminders"
+    came as the id "all", and that is in "Call Ben"."""
+    name = name.casefold()
+    at = name.find(asked)
+    while at > 0 and asked[0].isascii() and name[at - 1].isascii() and name[at - 1].isalnum():
+        at = name.find(asked, at + 1)
+    return at >= 0
 
 
 # (id, name, the line that shows it, whether it can still be meant by its name)
@@ -1980,16 +2020,23 @@ def times_and_names(tool: str, args: dict) -> dict:
             text, said = _reminders.apart(
                 str(shown.get("text") or ""), str(shown.get("when") or "")
             )
-            shown.pop("when", None)
-            if text:
-                shown["text"] = text
-            moment, rhythm = when.parse(said), when.parse_repeat(said)
-            if rhythm:
-                said = when.say_repeat(rhythm.days, rhythm.clock)
-            elif moment and moment.kind != "offset":  # "in 20 minutes" counts from the yes
-                said = when.say(moment.at)
             if said:
                 shown["when"] = said
+            else:
+                shown.pop("when", None)
+            if text:
+                shown["text"] = text if found else _reminders.thing(text)
+            known, moment = _reminders.get(found), when.parse(said)
+            from_the_yes = moment and moment.kind == "offset"  # "in 20 minutes"
+            if known and known.due_at and when.shifted(said, known.due_at):
+                from_the_yes = False  # "an hour later" counts from the time it has
+            if found and said.lower() in ("", "never", *_NOTHING):
+                shown |= {"when": "without a time"} if "when" in args else {}
+            elif said and not from_the_yes:
+                at, repeat = _reminders.moved(known, said) if known else _reminders.time_of(said)
+                shown["when"] = (
+                    when.say_repeat(repeat["days"], repeat["time"]) if repeat else when.say(at)
+                )
         if kind == "event" and (times := _event_times(shown)):
             event = _personal_os.get_event(found)
             span = (
@@ -2008,7 +2055,7 @@ def times_and_names(tool: str, args: dict) -> dict:
                     "it searches the web by itself, and doesn't see your calendar or notes"
                 )
         if shown.get("target"):
-            target = _personal_os.parse_timestamp(shown["target"], "target")
+            target = _personal_os.target_day(shown["target"])
             shown["target"] = when.say(target or 0, timed=False)
     except ValueError:
         pass  # shown as it came; the tool says what is wrong with it
@@ -2071,6 +2118,12 @@ def _reminder_status(raw: Any) -> str | None:
     return _reminders.STATUSES.get(str(raw or "").strip().lower())
 
 
+def t_clock(args: dict, ctx: ToolContext) -> str:
+    """ "Is it too late to call?" ended in a guess, or in a question to allow the command `date`."""
+    zone = time.strftime("%z")
+    return f"It is {when.say_now()} (UTC{zone[:3]}:{zone[3:]})."
+
+
 def t_reminder_list(args: dict, ctx: ToolContext) -> str:
     status = _reminder_status(args.get("status"))
     every = bool(args.get("include_done")) or args.get("status") == "all"
@@ -2078,6 +2131,11 @@ def t_reminder_list(args: dict, ctx: ToolContext) -> str:
     lines = [r.short() for r in rems[:80]] or ["(no reminders)"]
     if len(rems) > 80:
         lines.append(f"  … {len(rems) - 80} more")
+    # Asked for those that are done, "(no reminders)" was passed on as "you have none", with three
+    # of them open.
+    if status not in (None, "pending") and (left := len(_reminders.list_all())):
+        lines[0] = f"(none are {status})" if not rems else lines[0]
+        lines.append(f"[{left} are open: reminder_list without a status lists them.]")
     return "\n".join(lines + _elsewhere(ctx, "reminder_list"))
 
 
@@ -2101,18 +2159,19 @@ def t_reminder_delete(args: dict, ctx: ToolContext) -> str:
 
 def t_reminder_update(args: dict, ctx: ToolContext) -> str:
     rid, problem = _which("reminder", args)
-    if problem:
-        return problem
+    known = _reminders.get(rid)
+    if problem or known is None:
+        return problem or f"ERROR: no reminder {rid}"
     changes: dict = {}
     if args.get("id") and str(args.get("text") or "").strip():
         changes["text"] = str(args["text"]).strip()
     if "when" in args:
         said = str(args["when"] or "").strip()
-        if said.lower() in ("", "none", "null", "never", "no time"):
+        if said.lower() in ("", "never", *_NOTHING):
             changes.update(due_at=None, repeat=None)
         else:
             try:
-                changes["due_at"], repeat = _reminders.time_of(said)
+                changes["due_at"], repeat = _reminders.moved(known, said)
             except ValueError as e:
                 # It went on without its time, and never rang again.
                 return _unclear(e)
@@ -2139,26 +2198,41 @@ def t_reminder_update(args: dict, ctx: ToolContext) -> str:
 # ============================================================================
 
 
-def _goal_line(goal: dict) -> str:
+def _goal_line(goal: dict, note: str = "") -> str:
     done, target = goal.get("progress"), goal.get("target_at")
     status = goal.get("status", "active")
     said = [
         f"{done}%" if done else "",
         f"by {when.say(target, timed=False).removeprefix('on ')}" if target else "",
         status if status != "active" else "",
+        note,
     ]
     return goal["title"] + (f"  ({', '.join(filter(None, said))})" if any(said) else "")
+
+
+def _same_goal(goal: dict, title: str) -> bool:
+    return goal.get("status") == "active" and goal["title"].casefold() == title.casefold()
 
 
 def t_goal_create(args: dict, ctx: ToolContext) -> str:
     if not args.get("title"):
         return "ERROR: goal_create requires 'title'"
     try:
-        target = _personal_os.parse_timestamp(args.get("target"), "target")
+        target = _personal_os.target_day(args.get("target"))
         if target and target < time.time() - 86400:
             raise ValueError(f"the target '{args['target']}' is over")
+        title = str(args["title"]).strip()
+        again = next((g for g in _personal_os.list_goals() if _same_goal(g, title)), None)
+        if again:
+            changes = {
+                key: args[key] for key in ("description", "category", "progress") if args.get(key)
+            }
+            if target:
+                changes["target_at"] = args["target"]
+            goal = _personal_os.update_goal(again["id"], **changes) or again
+            return f"OK: {goal['id']}  {_goal_line(goal, 'it was there already')}"
         goal = _personal_os.create_goal(
-            args["title"],
+            title,
             description=args.get("description", ""),
             target_at=target,
             category=args.get("category", "personal"),
@@ -2187,6 +2261,8 @@ def t_goal_update(args: dict, ctx: ToolContext) -> str:
         changes["title"] = args["title"]
     if "target" in args:
         changes["target_at"] = args["target"]
+    if not changes:
+        return "ERROR: nothing to change: give a progress, status, title, target or description"
     try:
         goal = _personal_os.update_goal(goal_id, **changes)
     except ValueError as e:
@@ -2202,20 +2278,20 @@ def t_goal_delete(args: dict, ctx: ToolContext) -> str:
     return f"OK: deleted: {goal['title']}"
 
 
-def _event_line(event: dict, calendars: dict[str, str] | None = None) -> str:
+def _event_line(event: dict, calendars: dict[str, str] | None = None, note: str = "") -> str:
     """An event in one line. *calendars* names those whose events are copies (`names`)."""
     status = str(event.get("status") or "confirmed")
-    more = [event.get("location"), status if status != "confirmed" else ""]
+    more = [event.get("location"), status if status != "confirmed" else "", note]
     if name := (calendars or {}).get(str(event.get("source"))):
         more.append(f"in {name}")
     said = ", ".join(str(part) for part in (_personal_os.say_span(event), *more) if part)
     return f"{event['title']}  ({said})"
 
 
-def _saved_event(event: dict) -> str:
+def _saved_event(event: dict, note: str = "") -> str:
     # A model writes the year it was trained in. Yesterday is a slip as well, more often than not.
     over = float(event.get("end_at") or 0) < time.time()
-    return f"OK: {event['id']}  {_event_line(event)}" + (
+    return f"OK: {event['id']}  {_event_line(event, _integrations.names(), note)}" + (
         f"\n[That is in the past, it is now {when.say_now()}. Unless the user meant that, "
         "correct it with calendar_event_update]"
         if over
@@ -2231,22 +2307,64 @@ def _event_times(args: dict) -> dict:
         "duration_minutes": "length",
         "all_day": "all_day",
     }
-    return {name: args[key] for key, name in names.items() if args.get(key) not in (None, "")}
+    times = {name: args[key] for key, name in names.items() if args.get(key) not in (None, "")}
+    if isinstance(start := times.get("start_at"), str) and not {"end_at", "length"} & times.keys():
+        if both := when.from_to(start):  # "Thursday 14:00-15:00"
+            times["start_at"], times["end_at"] = both
+    return times
+
+
+def _only_once(args: dict) -> str:
+    """What a model hears that asked for an event every week: it was saved once, under an "OK", and
+    the person was told that it comes back."""
+    asked = [args.get(key) for key in ("recurrence", "repeat", "repeats", "frequency", "rrule")]
+    asked += [args.get("start")]
+    said = next((str(one) for one in asked if one and _comes_back(str(one))), "")
+    return (
+        f"an event here is once, and doesn't come back ('{said}'). Add each date that matters, or "
+        "set a reminder that comes back: reminder_add, when 'every monday at 18:00'"
+        if said
+        else ""
+    )
+
+
+def _comes_back(said: str) -> bool:
+    return when.repeats(said) or bool(
+        re.search(r"\b(?:yearly|annual|every|freq=|biweekly|fortnight|true)", said, re.I)
+    )
 
 
 def t_calendar_event_add(args: dict, ctx: ToolContext) -> str:
     if not args.get("title") or not args.get("start"):
         return "ERROR: calendar_event_add requires 'title' and 'start'"
+    once = _only_once(args)
+    if once and when.repeats(str(args["start"])):
+        return f"ERROR: nothing was saved: {once}."
+    title, times = str(args["title"]).strip(), _event_times(args)
     try:
+        start, end, all_day = _personal_os.event_span(**times)
+        # A model that repeats its call, or is asked a second time.
+        again = next(
+            (
+                event
+                for event in _personal_os.list_events(start_at=start, end_at=start)
+                if event["title"].casefold() == title.casefold() and event["start_at"] == start
+            ),
+            None,
+        )
+        about = {key: args[key] for key in ("description", "location") if args.get(key)}
+        if again:
+            if times.keys() & {"end_at", "length"}:
+                about |= {"start_at": start, "end_at": end, "all_day": all_day}
+            if about and again.get("source") not in _integrations.names():
+                again = _personal_os.update_event(again["id"], **about) or again
+            return _saved_event(again, "it was there already")
         event = _personal_os.create_event(
-            args["title"],
-            description=args.get("description", ""),
-            location=args.get("location", ""),
-            **_event_times(args),
+            title, start_at=start, end_at=end, all_day=all_day, **about
         )
     except ValueError as e:
         return _unclear(e)
-    return _saved_event(event)
+    return _saved_event(event) + (f"\n[Tell the user: {once}.]" if once else "")
 
 
 def t_calendar_event_list(args: dict, ctx: ToolContext) -> str:
@@ -2266,6 +2384,11 @@ def t_calendar_event_list(args: dict, ctx: ToolContext) -> str:
         )
     events = _personal_os.list_events(start_at=start + 1, end_at=end - 1)
     behind = "".join(f"\n[{line}]" for line in _integrations.behind())
+    if not args.get("start") and not args.get("end") or not events:
+        # "When is my dentist appointment?" was looked up in the next 30 days, and there was none.
+        if later := [e for e in _personal_os.list_events(start_at=end) if e["start_at"] >= end]:
+            more = f", and {len(later) - 1} more: give start and end for those" if later[1:] else ""
+            other += f"\n[After that comes {_event_line(later[0], _integrations.names())}{more}.]"
     if not events:
         span = {"start_at": start, "end_at": end, "all_day": True}
         said = _personal_os.say_span(span).removesuffix(", all day")
@@ -2277,7 +2400,11 @@ def t_calendar_event_list(args: dict, ctx: ToolContext) -> str:
         return f"(no calendar events {said}){other}{behind}"
     calendars = _integrations.names()
     more = f"\n… {len(events) - 100} more" if len(events) > 100 else ""
-    lines = [f"{e['id']}  {_event_line(e, calendars)}" for e in events[:100]]
+    now = time.time()  # "this week" has the days that are over in it too
+    lines = [
+        f"{e['id']}  {_event_line(e, calendars, 'over' if float(e.get('end_at') or 0) < now else '')}"
+        for e in events[:100]
+    ]
     return "\n".join(lines) + more + other + behind
 
 
@@ -2315,6 +2442,8 @@ def t_calendar_event_update(args: dict, ctx: ToolContext) -> str:
     if args.get("id") and args.get("title"):
         changes["title"] = args["title"]
     changes |= _event_times(args)
+    if not changes:
+        return "ERROR: nothing to change: give a start, end, title, location, description or status"
     try:
         event = _personal_os.update_event(event_id, **changes)
     except ValueError as e:
@@ -2637,7 +2766,7 @@ def t_email_connection_delete(args: dict, ctx: ToolContext) -> str:
     named = {c["id"]: c["name"] for c in _inbox.list_email_connections()}
     if not _inbox.delete_email_connection(connection_id, remove_items=remove):
         return f"ERROR: there is no mailbox '{connection_id}'"
-    what = "Its mails are gone from the inbox here" if remove else "Its mails stay in the inbox"
+    what = "Its emails are gone from the inbox here" if remove else "Its emails stay in the inbox"
     return (
         f"OK: disconnected {named.get(connection_id, connection_id)}\n"
         f"{what}. The mailbox itself is as it was."
@@ -2672,8 +2801,8 @@ def _saved_routine(routine: dict, ctx: ToolContext) -> str:
             "Notifications. Tell the user."
         )
     said += (
-        f"\nIt runs next {when.say(routine['next_run_at'])}, while the Cagentic app is open or in the "
-        "tray. The result comes as a notification and is kept in a chat of that name."
+        f"\nThe next time is {when.say(routine['next_run_at'])}, while the Cagentic app is open or in "
+        "the tray. The result comes as a notification and is kept in a chat of that name."
     )
     if routine.get("web"):
         return said + " It can use the web, and doesn't see the calendar, notes or chats."
@@ -2846,6 +2975,48 @@ def _mcp_problem(server: Any, args: dict, ctx: ToolContext) -> str:
     return problem
 
 
+def _nothing_to_say_yes_to(name: str, args: dict, ctx: ToolContext) -> str:
+    """What is wrong with a call about a reminder, an event, a goal, a routine or a note, as far as
+    it is wrong whatever the person answers: "Delete a reminder: r12345678" was asked about one that
+    isn't there, and "when: after lunch" allowed, for the answer that it isn't understood."""
+    kind = _kind_of(name)
+    if name == "note_delete":
+        named = str(args.get("name") or "")
+        return "" if _notes.get(named) else f"ERROR: no note named '{named}'{_the_notes()}"
+    if kind not in _KINDS or not name.endswith(("_add", "_create", "_update", "_delete", "_done")):
+        return ""
+    found = ""
+    if not name.endswith(("_add", "_create")):
+        items = _task_items(_tasks(ctx)) if kind == "task" else None
+        found, problem = _which(kind, args, items)
+        if problem:
+            return problem
+    said = str(args.get("when") or "").strip()
+    try:
+        if name == "reminder_add":
+            _, said = _reminders.apart(str(args.get("text") or ""), said)
+            if said:
+                _reminders.time_of(said)
+        elif name == "reminder_update" and said and said.lower() not in ("never", *_NOTHING):
+            if known := _reminders.get(found):
+                _reminders.moved(known, said)
+        elif kind == "routine":
+            _routine_times(args, _routines.get_routine(found))
+        elif kind == "goal" and args.get("target"):
+            _personal_os.target_day(args["target"])
+        elif (
+            kind == "event" and name.endswith(("_add", "_update")) and (times := _event_times(args))
+        ):
+            event = _personal_os.get_event(found)
+            if event:
+                _personal_os.moved_span(event, times)
+            elif not _only_once(args) and "start_at" in times:
+                _personal_os.event_span(**times)
+    except ValueError as e:
+        return _unclear(e)
+    return ""
+
+
 def call_problem(name: str, args: dict, ctx: ToolContext) -> str:
     """What a call would come back with whatever the person answers, or "".
 
@@ -2854,7 +3025,10 @@ def call_problem(name: str, args: dict, ctx: ToolContext) -> str:
     """
     name = TOOL_ALIASES.get(name.lower(), name)
     if name in ("calendar_event_update", "calendar_event_delete"):
-        return _event_to_change(args)[1]
+        if problem := _event_to_change(args)[1]:
+            return problem
+    if problem := _nothing_to_say_yes_to(name, args, ctx):
+        return problem
     if name == "email_connection_create":
         address, password, host = (str(args.get(key) or "") for key in _MAILBOX)
         if not (problem := _inbox.not_possible(address, password, host)):
@@ -4507,8 +4681,11 @@ def t_memory(args: dict, ctx: ToolContext) -> str:
         # Copies from before, because remember() and update() change the record itself.
         old = {m.id: m for m in _mem.list_memories(everything=True)}
         if op == "remember":
+            text = str(args.get("text") or "")
+            if text.strip() and _mem.says_nothing(text):
+                return "(there is nothing to remember in that, so nothing was saved)"
             m, action = _mem.remember(
-                str(args.get("text") or ""),
+                text,
                 str(args.get("kind") or "about"),
                 workspace=_memory_scope(args, ctx),
                 source="told",
@@ -4699,9 +4876,11 @@ def t_show_widget(args: dict, ctx: ToolContext) -> str:
     emitted = ctx.widget_action(widget_type, title, data) if ctx.widget_action else None
     if emitted == "emitted":
         return f"OK: displayed {widget_type} widget '{title}'"
+    # It said "widget fallback", and the model told the person to look at the chart.
     return _truncate(
-        f"OK: widget fallback — {title} ({widget_type})\n"
-        + json.dumps(data, indent=2, ensure_ascii=False, default=str)
+        "OK: no card can be drawn here, so the user doesn't see one. Put this into your answer, in "
+        "words or as a Markdown table:\n"
+        + json.dumps({"title": title, **data}, indent=2, ensure_ascii=False, default=str)
     )
 
 
@@ -4733,6 +4912,7 @@ TOOLS: dict[str, ToolFn] = {
     # reminders
     "reminder_add": t_reminder_add,
     "reminder_list": t_reminder_list,
+    "clock": t_clock,
     "reminder_done": t_reminder_done,
     "reminder_delete": t_reminder_delete,
     "reminder_update": t_reminder_update,
@@ -5097,6 +5277,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "clock",
+            "description": "What time it is now, with the date and the time zone.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "reminder_done",
             "description": "Tick off a reminder by id.",
             "parameters": {
@@ -5271,7 +5459,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "personal_briefing",
-            "description": "Read today's proactive briefing across calendar events, deadlines, and goals.",
+            "description": "What is ahead: calendar events, deadlines, reminders and goals.",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -5471,7 +5659,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "email_connection_list",
-            "description": "The mailboxes that are connected: their ids, how many mails are unread, and whether they can be read.",
+            "description": "The mailboxes that are connected: their ids, how many emails are unread, and whether they can be read.",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -5491,14 +5679,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "email_connection_delete",
-            "description": "Disconnect a mailbox. Its mails leave the inbox here; the mailbox itself isn't touched.",
+            "description": "Disconnect a mailbox. Its emails leave the inbox here; the mailbox itself isn't touched.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "id": {"type": "string", "description": "Its id or its name."},
                     "remove_items": {
                         "type": "boolean",
-                        "description": "false keeps its mails in the inbox here.",
+                        "description": "false keeps its emails in the inbox here.",
                     },
                 },
                 "required": ["id"],
@@ -6352,6 +6540,7 @@ TOOL_GROUPS: dict[str, list[str]] = {
         "reminder_done",
         "reminder_delete",
         "reminder_update",
+        "clock",
     ],
     "life": [
         "goal_create",
@@ -6826,6 +7015,11 @@ _ARGUMENT_ALIASES: dict[str, tuple[str, ...]] = {
     "state": ("status",),
     "ref": ("branch", "commit", "sha", "tag"),
     "commit": ("commit_hash", "hash", "sha", "revision", "rev", "ref"),
+    # Left aside, "forget" under another name than op saved what was to be forgotten.
+    "op": ("action", "operation", "command", "mode"),
+    "kind": ("category", "type"),
+    "enabled": ("active", "on", "status"),
+    "result": ("notes", "note", "outcome", "comment"),
 }
 # One moment, as models spread it over fields of their own: the day apart from the hour.
 _TIME_ALIASES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
@@ -6833,6 +7027,7 @@ _TIME_ALIASES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         (
             *("due_at", "due", "due_date", "remind_at", "reminder_time", "datetime", "date", "day"),
             *("schedule", "days", "repeat", "frequency", "recurrence"),
+            *("snooze_until", "snoozed_until", "until"),
         ),
         ("time", "at", "due_time", "schedule_time"),
     ),
@@ -6865,7 +7060,11 @@ def tidy_arguments(name: str, args: dict) -> dict:
     name = canonical_name(name)
     if name == "edit_file" and args.get("edits"):
         name = "multi_edit"  # a list of edits is one whichever of the two it is sent to
-    tidy = _tidy(args, _argument_schemas().get(name, {}))
+    schema = _argument_schemas().get(name, {})
+    if name in _ABOUT_THE_PERSON:
+        args = _the_new_one(args, schema.get("properties") or {})
+        return _without_blanks(name, _tidy(args, schema), schema)
+    tidy = _tidy(args, schema)
     if name == "read_file":
         _tidy_page(tidy)
     return _tidy_mcp_call(tidy) if name == "mcp_call" else tidy
@@ -6889,6 +7088,43 @@ def _tidy_page(args: dict) -> None:
             args["start_line"] = start
             if isinstance(most, int) and most > 0:
                 args["end_line"] = start + most - 1
+
+
+# What small models write for an argument they mean to leave out.
+_NOTHING = frozenset(
+    ("none", "null", "n/a", "undefined", "unknown", "unspecified", "not specified", "no time")
+)
+_ABOUT_THE_PERSON = frozenset(TOOL_GROUPS["reminders"] + TOOL_GROUPS["life"] + TOOL_GROUPS["tasks"])
+
+
+def _without_blanks(name: str, args: dict, schema: dict) -> dict:
+    """The arguments that say something.
+
+    A small model fills in every one there is, with "" or "none". "Move the meeting to Friday" took
+    its place away, a new text for a reminder its time, and an event was refused for its end
+    "null". Alone in a change it is meant: this reminder is to have no time any more.
+    """
+    blank = {
+        key
+        for key, value in args.items()
+        if key not in schema.get("required", ())
+        and (value == [] or isinstance(value, str) and value.strip().lower() in ("", *_NOTHING))
+    }
+    said = {key: value for key, value in args.items() if key not in blank}
+    named = set(said) <= {"id"} or "id" not in said and len(said) == 1
+    return args if name.endswith("_update") and named else said
+
+
+def _the_new_one(args: dict, takes: dict) -> dict:
+    """`new_start` is the start, and beside a `new_title` the title says which event is meant.
+    Both were left aside, under an "OK: updated"."""
+    tidy = dict(args)
+    for key in [key for key in args if key.startswith("new_") and key not in takes]:
+        plain = key.removeprefix("new_")
+        if plain in tidy and "id" in takes and tidy.get("id") in (None, ""):
+            tidy["id"] = tidy.pop(plain)
+        tidy[plain] = tidy.pop(key)
+    return tidy
 
 
 def _tidy_mcp_call(args: dict) -> dict:
@@ -6975,21 +7211,25 @@ def _can_be(value: Any, spec: dict) -> bool:
     return spec.get("type") != "object" or isinstance(_as_type(value, spec), dict)
 
 
+_NUMBERS = ("integer", "number")
+# "Up to the end", which is what leaving the number out means. Llama 3 reads a file to line "inf".
+_NO_LIMIT = frozenset(
+    "inf infinity nan undefined n/a all end eof last max auto default any".split()
+)
+
+
 def _as_type(value: Any, spec: dict) -> Any:
     """`value` as the type the schema asks for, or as it is when that isn't clear."""
     kind, items = spec.get("type"), spec.get("items") or {}
     if isinstance(value, str) and kind not in (None, "string"):
         word = value.strip().lower()
-        if word in ("", "null", "none"):
+        if word in ("", "null", "none") or kind in _NUMBERS and word.lstrip("+-") in _NO_LIMIT:
             return None
         if kind == "boolean":
             return {
-                "true": True,
-                "yes": True,
-                "1": True,
-                "false": False,
-                "no": False,
-                "0": False,
+                **dict.fromkeys(("true", "yes", "1", "on", "enabled", "active"), True),
+                **dict.fromkeys(("false", "no", "0", "off", "disabled", "inactive"), False),
+                **dict.fromkeys(("paused", "stopped"), False),
             }.get(word, value)
         try:
             parsed = json.loads(value)
@@ -6999,6 +7239,8 @@ def _as_type(value: Any, spec: dict) -> Any:
         value = value if kind == "array" and isinstance(parsed, (int, float)) else parsed
     if kind == "integer" and isinstance(value, float) and value.is_integer():
         return int(value)
+    if kind == "string" and isinstance(value, list) and len(value) == 1:
+        value = value[0]  # ["r12ab34cd"] for an id
     if kind == "string" and isinstance(value, (int, float)):
         return json.dumps(value)
     if kind == "array" and isinstance(value, (str, dict)):

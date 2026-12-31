@@ -634,6 +634,7 @@ class AnthropicClient:
                     blocks[at] = dict(event.get("content_block") or {})
                     if blocks[at].get("type") == "tool_use":
                         arguments[at] = ""
+                        yield ("call", (at, str(blocks[at].get("name") or ""), ""))
 
                 elif etype == "content_block_delta" and at in blocks:
                     delta, block = event.get("delta") or {}, blocks[at]
@@ -657,7 +658,9 @@ class AnthropicClient:
                     elif dtype == "signature_delta":
                         block["signature"] = delta.get("signature") or ""
                     elif dtype == "input_json_delta" and at in arguments:
-                        arguments[at] += delta.get("partial_json") or ""
+                        part = delta.get("partial_json") or ""
+                        arguments[at] += part
+                        yield ("call", (at, str(block.get("name") or ""), part))
 
                 elif etype == "message_start":
                     usage |= (event.get("message") or {}).get("usage") or {}

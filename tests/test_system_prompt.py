@@ -16,6 +16,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -144,6 +146,11 @@ def test_the_model_knows_the_date_and_not_the_time(tmp_path, monkeypatch):
     now[0] += 86400
     list(engine.submit_message("and now?"))
     assert "- Today is Saturday, December 26, 2026 (2026-12-26)." in engine.messages[0]["content"]
+    assert "What time it is, the tool clock says." in first
+    assert (
+        "the tool clock"
+        not in engine_for(tmp_path, monkeypatch, groups={"files"}).messages[0]["content"]
+    )
 
 
 def _gmtime(stamp):
@@ -206,11 +213,43 @@ def test_a_calendar_that_is_connected_is_not_asked_for_again(tmp_path, monkeypat
 
 @pytest.mark.parametrize("limits", [0, 131072])
 def test_a_roomy_window_gets_every_chosen_tool(tmp_path, monkeypatch, limits):
+    (tmp_path / ".git").mkdir()
     engine = engine_for(tmp_path, monkeypatch, num_ctx=16384, limits=limits)
     list(engine.submit_message("hello"))
     names = {t["function"]["name"] for t in engine.client.request["tools"]}
     assert {"git_status", "run_bash", "task_create"} <= names
     assert not engine.context_usage()["fewer_tools"]
+
+
+def test_a_model_is_not_told_of_tools_with_nothing_to_work_on(tmp_path, monkeypatch):
+    """Git outside a repository, MCP without a server, PowerShell where there is none: 13 of 59
+    tools in every new chat, which a model on a slow computer read before its first word."""
+    monkeypatch.setattr(shutil, "which", lambda *_a, **_k: None)
+    engine = engine_for(tmp_path, monkeypatch, num_ctx=32768)
+
+    def told(text: str) -> tuple[set[str], str]:
+        list(engine.submit_message(text))
+        request = engine.client.request
+        return {t["function"]["name"] for t in request["tools"]}, request["messages"][0]["content"]
+
+    names, prompt = told("hello")
+    assert "run_bash" in names
+    assert not [n for n in names if n.startswith(("git_", "mcp_"))]
+    assert "**Git**" not in prompt and "working with Git" not in prompt
+    if sys.platform != "win32":  # every Windows has a PowerShell
+        assert "powershell" not in names and "**Shell** (run_bash):" in prompt
+    # What to say to "connect my Notion" is still in there.
+    assert "None is set up" in prompt and "Settings >\n  Tools > MCP servers" in prompt
+    assert not engine.context_usage()["fewer_tools"]  # that is said of a window that is too small
+
+    # Each is back as soon as there is something for it, also in a chat that is open.
+    (tmp_path / ".git").mkdir()
+    engine.config["mcpServers"] = {"tickets": {"command": "x"}}
+    monkeypatch.setattr(shutil, "which", lambda name, *_a, **_k: f"/usr/bin/{name}")
+    names, prompt = told("and now?")
+    assert {"git_status", "mcp_call", "powershell"} <= names
+    assert "**Git**" in prompt and "working with Git" in prompt
+    assert "Set up: tickets." in prompt and "(run_bash, powershell)" in prompt
 
 
 def test_an_8k_model_keeps_the_main_tools_and_half_of_its_window(tmp_path, monkeypatch):
@@ -237,7 +276,7 @@ def test_a_4k_model_can_still_hold_a_conversation(tmp_path, monkeypatch):
     list(engine.submit_message("hello"))
     assert engine.client.request["tools"] == []
     prompt = engine.client.request["messages"][0]["content"]
-    assert "Tools you have:" not in prompt and "TEXT TOOL PROTOCOL" not in prompt
+    assert "Tools you have:" not in prompt and "HOW YOU USE A TOOL" not in prompt
     usage = engine.context_usage()
     assert usage["used"] < 4096 * 0.4
     for i in range(12):
@@ -339,7 +378,7 @@ def test_a_helper_without_tool_calls_hears_what_its_tools_take(helped):
     assert asked["tools"] == []
     system = asked["messages"][0]["content"]
     assert "- read_file(path, start_line?, end_line?): Read a file" in system
-    assert '<tool>{"name":"TOOL_NAME","arguments":{...}}</tool>' in system
+    assert '<tool>{"name": "read_file", "arguments": {"path": "notes.txt"}}</tool>' in system
 
 
 def test_a_helper_that_is_lost_comes_to_an_end_with_what_it_has(helped, monkeypatch):

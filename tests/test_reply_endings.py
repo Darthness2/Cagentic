@@ -13,8 +13,9 @@ import time
 
 import pytest
 
+from cagentic import calls_in_words
 from cagentic import engine as engine_module
-from cagentic.engine import QueryEngine, _Markup, _text_calls, normalize_messages_for_api
+from cagentic.engine import QueryEngine, _Markup, normalize_messages_for_api
 from cagentic.gateway import _tool_details
 from cagentic.ollama_client import (
     ModelMemoryError,
@@ -260,7 +261,7 @@ def test_a_model_without_tools_is_told_about_them_in_words(make) -> None:
     assert [e.data["name"] for e in events if e.kind == "tool_result"] == ["list_dir"]
     assert _said(events, "assistant") == "Hello."
     assert engine.client.requests[1]["tools"] is None
-    assert "TEXT TOOL PROTOCOL" in engine.client.requests[1]["messages"][0]["content"]
+    assert "HOW YOU USE A TOOL" in engine.client.requests[1]["messages"][0]["content"]
 
 
 # -- cut off ---------------------------------------------------------------------
@@ -271,6 +272,17 @@ def test_a_reply_cut_at_a_limit_says_so(make) -> None:
     done = list(engine.submit_message("hello"))[-1]
     assert done.data["ending"]["how"] == "length" and "continue" in done.data["ending"]["text"]
     assert engine.messages[-1]["ending"] == done.data["ending"]
+
+
+@pytest.mark.parametrize("longest, full", [(-1, True), (200, False)])
+def test_a_full_context_is_named_where_that_is_the_limit(make, longest, full) -> None:
+    """Nobody had set a limit, and "continue" only gets a little further each time."""
+    config = {"ollama": {"num_predict": longest}}
+    engine = make([("delta", "This stops in the mid"), {"stop_reason": "length"}], config=config)
+    engine.client.num_ctx = 4096
+    [done] = [e for e in engine.submit_message("hi") if e.kind == "done"]
+    text = done.data["ending"]["text"]
+    assert ("context length in Settings > Tuning" in text) is full and "continue" in text
 
 
 def test_a_limit_spent_on_thinking_is_not_asked_for_again(make) -> None:
@@ -314,12 +326,27 @@ LIST = '{"name": "list_dir", "arguments": {"path": "."}}'
         (f"I will look.\n```json\n{LIST}\n```", False, True),
         (f"I will look. <tool>{LIST}</tool>", True, True),
         (f"<tool_call>\n{LIST}\n</tool_call>", True, True),
+        # Llama 3 says what it is going to do first, and Ollama takes the call for text then.
+        (f"I will look.\n\n{LIST}", True, True),
+        (f"I will look.\n\n{LIST}\n", True, True),
+        (f"The call is {LIST}", True, False),
+        (f"I would call it like this:\n\n{LIST}\n\nShall I?", True, False),
+        (f"An example:\n```\n{LIST}\n```", True, False),
+        ('She is\n{"name": "list_dir", "age": 36}', True, False),
     ],
 )
 def test_json_in_an_answer_is_only_a_call_when_it_is_one(home_config, text, native, runs) -> None:
-    calls, rest = _text_calls(text, native)
+    calls, rest = calls_in_words.find(text, native)
     assert [name for name, _args in calls] == (["list_dir"] if runs else [])
     assert "list_dir" not in rest if runs else rest == text
+
+
+def test_several_calls_at_the_end_of_an_answer_are_all_made(home_config) -> None:
+    read = '{"type": "function", "name": "read_file", "parameters": {"path": "a.txt"}}'
+    for between in ("\n", "; ", ",\n"):
+        calls, rest = calls_in_words.find(f"Both, then.\n{LIST}{between}{read}", native=True)
+        assert calls == [("list_dir", {"path": "."}), ("read_file", {"path": "a.txt"})]
+        assert rest == "Both, then."
 
 
 @pytest.fixture
@@ -339,6 +366,12 @@ def home_config(tmp_path, monkeypatch):
         ("if a < b and c <plan", None, None),
         ("<tool>not a call</tool> stays", None, None),
         ("```\n<plan>x</plan>\n```", None, None),
+        (f"I will look.\n\n{LIST}", "I will look.\n\n", None),
+        (LIST, "", None),
+        (f"Like this:\n{LIST}\nShall I?", None, None),
+        ('She is\n{"name": "Ada", "age": 36}', None, None),
+        ('Half a call:\n{"name": "list_dir", "arguments": {"pa', None, None),
+        ("Sets:\n{1, 2, 3}\n{a", None, None),
     ],
 )
 def test_markup_stays_off_the_screen_however_it_arrives(home_config, text, shown, plan) -> None:

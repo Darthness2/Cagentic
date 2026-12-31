@@ -19,14 +19,16 @@ and nothing happened.
 <tool>, with JSON in it, is our own, for a model that has no way of its own.
 
 A leaf. Which tools there are, and whether a call that stands in a code block is only being talked
-about, is for `engine` to know.
+about, is for `calls_in_words` to know.
 """
 
 from __future__ import annotations
 
 import ast
+import contextlib
 import json
 import re
+import warnings
 from json.scanner import py_make_scanner  # type: ignore[attr-defined]
 from typing import Any
 
@@ -88,27 +90,34 @@ _GLM_RX = re.compile(r"<arg_key>\s*(.*?)\s*</arg_key>\s*<arg_value>(.*?)</arg_va
 _XML_END_RX = re.compile("</function>|</invoke>|</tool_call>")
 _NAME_RX = re.compile(r'"name"\s*:\s*"([\w.-]+)"')
 _BETWEEN_RX = re.compile(r"[\s,;`]*")
+_IN_BLOCK_RX = re.compile(r"[\s,;]*")
 _STRING_RX = re.compile(r'"((?:[^"\\]|\\.)*)"', re.DOTALL)
 _ESCAPE_RX = re.compile(r'\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})|\\')
 _DRIVE_RX = re.compile(r"\b[A-Za-z]:\\(?!\\)")
 _PATH_RX = re.compile(r'"([A-Za-z]:(?:\\[^\\/:*?"<>|\n]+)+\\?)"')
 
 
-class _Decoder(json.JSONDecoder):
-    r"""JSON as small models write it: the line breaks of a file as they are, and C:\Users or \d+
-    with one backslash.
+class _Quick(json.JSONDecoder):
+    """JSON that is right, but for the line breaks of a file, which may stand in it as they are."""
 
-    The second was answered with "not a JSON object", and then it came the same way again.
+    def raw_decode(self, s: str, idx: int = 0) -> tuple[Any, int]:
+        try:
+            return super().raw_decode(s, idx)
+        except RecursionError as err:  # hundreds of open brackets
+            raise ValueError(str(err)) from err
+
+
+class _Decoder(_Quick):
+    r"""JSON as small models write it: also C:\Users or \d+ with one backslash.
+
+    That was answered with "not a JSON object", and then it came the same way again.
     """
 
     def raw_decode(self, s: str, idx: int = 0) -> tuple[Any, int]:
         try:
             return super().raw_decode(s, idx)
         except ValueError:
-            try:
-                return _LOOSE.raw_decode(s, idx)
-            except RecursionError as err:  # hundreds of open brackets
-                raise ValueError(str(err)) from err
+            return _LOOSE.raw_decode(s, idx)
 
 
 def _string(text: str, at: int, strict: bool) -> tuple[str, int]:
@@ -128,7 +137,9 @@ def _string(text: str, at: int, strict: bool) -> tuple[str, int]:
 
 
 JSON = _Decoder(strict=False)
-_LINES, _LOOSE = json.JSONDecoder(strict=False), json.JSONDecoder(strict=False)
+# For a text that is still coming in, which is tried again at every word.
+QUICK = _LINES = _Quick(strict=False)
+_LOOSE = _Quick(strict=False)
 _LOOSE.parse_string = _string  # type: ignore[attr-defined]
 _LOOSE.scan_once = py_make_scanner(_LOOSE)  # type: ignore[attr-defined]
 
@@ -171,7 +182,7 @@ def as_call(obj: Any) -> Call | None:
     return (name, args) if isinstance(args, dict) else None
 
 
-def read(text: str, m: re.Match) -> tuple[list[Call], int]:
+def read(text: str, m: re.Match, decoder: json.JSONDecoder = JSON) -> tuple[list[Call], int]:
     """The calls behind a mark that `CALL_RX` found, and where they end.
 
     Without its closing mark only JSON counts, which shows by itself that it is whole: half a file
@@ -190,25 +201,19 @@ def read(text: str, m: re.Match) -> tuple[list[Call], int]:
     if name := m["gemma"]:
         end = text.find("<tool_call|>", at)
         return ([(name, _gemma(text[at:end]))], end) if end >= 0 else ([], at)
-    if m["block"]:
+    if m["block"] and text[at : at + 1] not in ("{", "["):
         end = text.find("```", at)
-        body = text[at : end if end >= 0 else len(text)].strip()
-        if body[:1] in ("{", "["):
-            objects = arguments(f'{{"calls": {body}}}').get("calls")
-            found = [as_call(o) for o in (objects if isinstance(objects, list) else [objects])]
-            calls = [call for call in found if call]
-        else:
-            # Each on a line of its own, and some in a print().
-            lines = (re.sub(r"^print\((.*)\)$", r"\1", line.strip()) for line in body.splitlines())
-            calls = _python(f"[{', '.join(filter(None, lines))}]")
-        return calls, end + 3 if end >= 0 else len(text)
+        return python_calls(text[at : end if end >= 0 else None]), (
+            end + 3 if end >= 0 else len(text)
+        )
     if m["python"] is not None:
         end = text.find("<|tool_call_end|>", at)
-        return _python(text[at : end if end >= 0 else len(text)]), end if end >= 0 else len(text)
+        end = end if end >= 0 else len(text)
+        return python_calls(text[at:end]), end
     calls = []
     while text[at : at + 1] in ("{", "["):
         try:
-            found, at = JSON.raw_decode(text, at)
+            found, at = decoder.raw_decode(text, at)
         except ValueError:
             # A call all the same: told that it can't be read, the model writes it once more.
             end = text.find(f"</{m['tag']}>", at)
@@ -222,7 +227,11 @@ def read(text: str, m: re.Match) -> tuple[list[Call], int]:
                 # <tools> is also where a model was told which there are, with their "parameters".
                 if m["tag"] != "tools" or (isinstance(obj, dict) and "arguments" in obj):
                     calls += [call] if (call := as_call(obj)) else []
-        at = _BETWEEN_RX.match(text, at).end()  # type: ignore[union-attr]
+        # Its own block ends with the first ```; DeepSeek has a pair of them around the arguments.
+        between = _IN_BLOCK_RX if m["block"] else _BETWEEN_RX
+        at = between.match(text, at).end()  # type: ignore[union-attr]
+        if m["block"] and text.startswith("```", at):
+            return calls, at + 3
     return calls, at
 
 
@@ -234,21 +243,119 @@ def _gemma(body: str) -> dict:
     return arguments(out)
 
 
-def _python(body: str) -> list[Call]:
-    """[read_file(path="notes.txt")], as in Python."""
+def _parsed(code: str) -> ast.Module | None:
+    with warnings.catch_warnings():
+        warnings.simplefilter(
+            "ignore"
+        )  # "\\d" in a pattern: Python would tell the person's terminal
+        with contextlib.suppress(ValueError, SyntaxError, RecursionError, MemoryError):
+            return ast.parse(code.strip())
+    return None
+
+
+def python_calls(code: str) -> list[Call]:
+    """`read_file(path="notes.txt")`, each on a line of its own or in a list, also in a print() or
+    with a name for what comes out. Nothing for a program that does more than call.
+
+    A value without a name has its number for one: which name belongs there, the tool knows.
+    """
+    tree = _parsed(code)
+    calls: list[Call] = []
+    named: set[str] = set()
+    for line in tree.body if tree else []:
+        value = line.value if isinstance(line, (ast.Expr, ast.Assign)) else None
+        if isinstance(line, ast.Assign):
+            named |= {target.id for target in line.targets if isinstance(target, ast.Name)}
+        for said in value.elts if isinstance(value, ast.List) else [value]:
+            one = _printed(said)
+            if isinstance(one, ast.Name) and one.id in named:
+                continue  # print(result)
+            call = _python_call(one)
+            if call is None:
+                return []
+            calls.append(call)
+    return calls
+
+
+def _printed(node: ast.AST | None) -> ast.AST | None:
+    while (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "print"
+        and len(node.args) == 1
+    ):
+        node = node.args[0]
+    return node
+
+
+def _python_call(node: ast.AST | None) -> Call | None:
+    if not isinstance(node, ast.Call):
+        return None
+    # Gemini's kind of it is default_api.read_file(…).
+    name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+    arguments: dict[Any, Any] = {}
     try:
-        tree = ast.parse(body.strip(), mode="eval").body
-        return [
-            (ast.unparse(call.func), {k.arg: _value(k.value) for k in call.keywords if k.arg})
-            for call in (tree.elts if isinstance(tree, ast.List) else [tree])
-            if isinstance(call, ast.Call)
-        ]
-    except (ValueError, SyntaxError, RecursionError, MemoryError):
-        return []
+        for number, value in enumerate(node.args):
+            arguments[number] = _value(value)
+        for word in node.keywords:
+            if word.arg is None:
+                return None
+            arguments[word.arg] = _value(word.value)
+    except (ValueError, SyntaxError, TypeError):
+        return None  # a variable: written about, not called
+    return (name, arguments) if name else None
+
+
+class _AsPython(ast.NodeTransformer):
+    """The three words that JSON has and Python writes otherwise."""
+
+    def visit_Name(self, node: ast.Name) -> ast.AST:
+        words = {"true": True, "false": False, "null": None}
+        return ast.Constant(words[node.id]) if node.id in words else node
 
 
 def _value(node: ast.expr) -> Any:
-    names = {"true": True, "false": False, "null": None}
-    if isinstance(node, ast.Name) and node.id in names:
-        return names[node.id]
-    return ast.literal_eval(node)
+    return ast.literal_eval(_AsPython().visit(node))
+
+
+def mended(text: str) -> tuple[Any, int]:
+    """JSON that is nearly that, and how long it is: with a bracket forgotten or of the wrong kind,
+    a comma too many, or the quotes of Python. None if it can't be told what is meant.
+
+    A real Gemma 3 wrote `"tags": ["personal"}}`. The person read that, and had no reminder. An open
+    quote is not closed for it: half a file is not to be written as if it were all of it.
+    """
+    out: list[str] = []
+    ends: list[str] = []
+    quote, escaped, length = "", False, 0
+    for length, letter in enumerate(text, 1):
+        if quote:
+            if escaped or letter == "\\":
+                escaped = not escaped
+            elif letter == quote:
+                quote = ""
+        elif letter in "\"'":
+            quote = letter
+        elif letter in "{[":
+            ends.append("}" if letter == "{" else "]")
+        elif letter in "}]":
+            if letter not in ends:
+                continue
+            while out[-1] in ", \t\r\n":
+                out.pop()
+            while (end := ends.pop()) != letter:
+                out.append(end)
+        out.append(letter)
+        if not ends:
+            break
+    whole = "".join(out) + "".join(reversed(ends))
+    if quote:
+        return None, length
+    with contextlib.suppress(ValueError):
+        return JSON.decode(whole), length
+    # A folder of Windows says something else in Python's strings, and must not be guessed.
+    tree = None if _DRIVE_RX.search(whole) else _parsed(whole)
+    value = tree.body[0].value if tree and isinstance(tree.body[0], ast.Expr) else None
+    with contextlib.suppress(ValueError, SyntaxError, TypeError, RecursionError):
+        return (_value(value) if value else None), length
+    return None, length

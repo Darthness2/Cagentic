@@ -198,6 +198,8 @@ def ollama_launch_command() -> list[str] | None:
             # on a Mac that had only just got it.
             return ["open", "-g", "-j", "-a", str(_MAC_APP), "--args", "--fast-startup"]
     binary = shutil.which("ollama")
+    if binary and not os.path.isabs(binary):
+        binary = None  # one that lies in the project, where Windows looks first
     if binary is None and sys.platform == "darwin":
         binary = shutil.which("ollama", path=_MAC_FOLDERS)
     return [binary, "serve"] if binary else None

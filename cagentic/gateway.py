@@ -50,6 +50,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import (
     background,
+    calls_in_words,
     command_utils,
     documents,
     hang_up,
@@ -182,7 +183,7 @@ LAN_PAUSED = (
 )
 
 # What comes while the model is still answering. Everything else says that it is done with that.
-_WHILE_ASKED = {"delta", "thinking", "plan", "warn", "model"}
+_WHILE_ASKED = {"delta", "thinking", "plan", "writing", "warn", "model"}
 # What works in the background gets the model that replies use when a step of a reply takes longer
 # than this many seconds, a command for instance. And after so many in any case: a reply can go on
 # asking whether that has come to an end.
@@ -581,7 +582,6 @@ from .engine import (
     SMALL_WINDOW,
     _calls_of,
     _extract_plan,
-    _text_calls,
     normalize_messages_for_api,
     without_plans,
 )
@@ -882,7 +882,7 @@ def _written_call(messages: list[dict], start: int, content: str) -> tuple[list[
     if following.get("role") == "user" and str(following.get("content") or "").startswith(
         "Tool result for "
     ):
-        found, rest = _text_calls(content, native=False)
+        found, rest = calls_in_words.find(content, native=False)
         if found:
             return [{"function": {"name": n, "arguments": a}} for n, a in found], rest
     return [], content
@@ -1667,9 +1667,12 @@ class Gateway:
         style = _RESPONSE_STYLE_PROMPTS.get(self._response_style)
         if style:
             parts.append(style)
-        # A thousand tokens about panels are more than a small model has to spare for looks.
+        # A thousand tokens about panels are more than a small model has to spare for looks. And one
+        # that has to write its calls down made a card of the reminder it was asked for, and no
+        # reminder.
         window = engine.context_window(ask=False)
-        if (self.panels_enabled if panels is None else panels) and not 0 < window < SMALL_WINDOW:
+        spare = engine.state.tools_enabled and not 0 < window < SMALL_WINDOW
+        if (self.panels_enabled if panels is None else panels) and spare:
             parts.append(_HUD_INSTRUCTIONS)
         return "\n\n".join(part for part in parts if part)
 
@@ -1748,11 +1751,7 @@ class Gateway:
         # message out of its own chat for five seconds.
         if not known_facts(getattr(engine.client, "host", ""), engine.model)["context"]:
             engine.context_window()
-        engine.system_suffix = self._composed_suffix(
-            system_prompt=profile["system_prompt"] or None,
-            panels=panels,
-            engine=engine,
-        )
+        engine.system_suffix = self._chat_suffix(chat, panels)
         if profile["temperature"] is not None:
             engine.temperature = profile["temperature"]
         with engine.state.own(**own):
@@ -1762,6 +1761,11 @@ class Gateway:
                 yield config
             finally:
                 engine.temperature = self.agent.engine.temperature
+
+    def _chat_suffix(self, chat: _Chat, panels: bool | None) -> str:
+        """`_composed_suffix` for one turn of a chat, with its own instructions."""
+        own = self.chat_config(chat.session)["profile"]["system_prompt"]
+        return self._composed_suffix(system_prompt=own or None, panels=panels, engine=chat.engine)
 
     def set_chat_config(self, chat_id: str, mode=None, profile=None) -> dict:
         """Pin a profile and/or approval mode to one chat."""
@@ -1847,12 +1851,16 @@ class Gateway:
             self.config["yolo"] = False
 
     def _follow_settings_file(self) -> None:
-        """Take over what a terminal has set since: the name, the tools, whether to learn.
+        """Take over what a terminal has set since: the name, the tools, whether to learn, the rules.
 
         The app read the file when it started, and it stays in the tray for weeks. "Learning from
-        chats is off", said a terminal, and the app went on learning.
+        chats is off", said a terminal, and the app went on learning. After "/rules deny …" the app
+        went on doing it, and a /login there never reached it.
         """
-        keys = ("user_name", "tool_groups", "memory", "system_prompt", "response_style")
+        keys = (
+            *("user_name", "tool_groups", "memory", "system_prompt", "response_style"),
+            *("permissions", "github", "insecure_ssl"),
+        )
         before = {key: copy.deepcopy(self.config.get(key)) for key in keys}
         _config.reread(self.config, *keys)
         new = {key: self.config.get(key) for key in keys if self.config.get(key) != before[key]}
@@ -1866,6 +1874,18 @@ class Gateway:
             known = resolve_groups(named) & set(TOOL_GROUPS)
             if known or not groups:  # none by a known name: a slip in a file edited by hand
                 self._apply_shared_runtime_setting("tool_groups", None if groups is None else known)
+        if "permissions" in new:
+            rules = new["permissions"] if isinstance(new["permissions"], dict) else {}
+            self.engine.state.update(permission_rules=copy.deepcopy(rules))
+        if "github" in new:
+            self._apply_shared_runtime_setting(
+                "github.token", _config.get_value(self.config, "github.token")
+            )
+            self._github_said = {}  # that was about the one before
+        if "insecure_ssl" in new:
+            self._apply_shared_runtime_setting(
+                "insecure_ssl", command_utils.boolean_value(new["insecure_ssl"], False)
+            )
         if "system_prompt" in new:
             self._user_system_prompt = str(new["system_prompt"] or "").strip()
         if new.get("response_style") in RESPONSE_STYLES:
@@ -2546,7 +2566,9 @@ class Gateway:
         row, _ = self._in_memory(self._spec_of(engine))
         if row.get("state") != "loaded" or row.get("reload"):
             return
-        engine.context_window()  # may ask Ollama, and a message must not wait for that
+        # These may ask Ollama, and a message must not wait for that.
+        engine.context_window()
+        takes_tools(self._spec_of(engine), engine.config or {})
         # Not between two steps of a reply either: a model keeps what it has read of one chat, and
         # the next step would find the other one there.
         replies = any(c.emit is not None and self._runs_here(c.engine) for c in self._all_chats())
@@ -2556,6 +2578,7 @@ class Gateway:
         try:
             if chat.deleted:
                 return
+            self._fit_to_model(engine, ask=False)
             self._rebuild_suffix(chat)
             with self._chat_settings_applied(chat):
                 request = engine.next_request()
@@ -5940,14 +5963,16 @@ class Gateway:
         return str(engine.state.active_model_spec or engine.model or "")
 
     @staticmethod
-    def _fit_to_model(engine, *, ask: bool = True) -> None:
+    def _fit_to_model(engine, *, ask: bool = True) -> bool:
         """Have *engine* offer its tools in the way its model can take them: named in the
         instructions instead of defined beside them when the model doesn't know tools, because it
-        refuses the whole message over those."""
+        refuses the whole message over those. Whether that is another way than before."""
         native = takes_tools(Gateway._spec_of(engine), engine.config or {}, ask=ask)
-        if native != engine.state.tools_enabled:
-            engine.state.update(tools_enabled=native)
-            engine.refresh_system_prompt()
+        if native == engine.state.tools_enabled:
+            return False
+        engine.state.update(tools_enabled=native)
+        engine.refresh_system_prompt()
+        return True
 
     def _begin_reply(self, emit: Any, chat: _Chat | None = None) -> None:
         chat = chat or self._open
@@ -6737,8 +6762,9 @@ class Gateway:
                 words = self._list_chat(engine, chat.session, emit, save)
                 self._wait_in_line(chat, call)
                 loading = self._bring_in_model(engine, emit, call)
-                if not call.ended:
-                    self._fit_to_model(engine)
+                if not call.ended and self._fit_to_model(engine):
+                    engine.system_suffix = self._chat_suffix(chat, panels)
+                    engine.refresh_system_prompt()
                 if words and not call.ended:
                     self._line_up(chat)
                     self._name_chat(chat, words, emit, call, save)

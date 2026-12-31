@@ -462,6 +462,86 @@ def test_a_model_that_thinks_in_circles_comes_to_its_answer(page) -> None:
     assert parts[2] == "Take C."
 
 
+LINE = """() => ['label','about','at','hint'].map(part =>
+  document.querySelector('.thinking-row .thinking-'+part)?.textContent || '')"""
+
+
+def test_the_page_says_what_a_model_is_writing(app, page, monkeypatch) -> None:
+    """Nobody can read a file before it is complete, and for a minute there was one sentence with a
+    dot behind it. Magnitude and the services say what is coming."""
+    more, enough = threading.Event(), threading.Event()
+
+    def reply(model=None, messages=(), **_k):
+        message = {"role": "assistant", "content": "Written."}
+        if messages[-1]["role"] != "tool":
+            message = {"role": "assistant", "content": "I will write it."}
+            message["tool_calls"] = [call("write_file", path="new.txt", content="line\n" * 13)]
+        yield ("delta", message["content"])
+        if "tool_calls" in message:
+            yield ("call", (0, "write_file", '{"path": "new.txt", "content": "'))
+            yield ("call", (0, "write_file", "line\\n" * 12))
+            more.wait(20)
+            yield ("call", (0, "write_file", "line\\n"))
+            enough.wait(20)
+        yield ("done", {"message": message, "eval_count": 5, "prompt_eval_count": 5})
+
+    monkeypatch.setattr(app[1], "chat_stream_assembled", reply)
+    say(page, "of a file")
+    until(lambda: page.evaluate(LINE)[:2] == ["Writing a file", "new.txt"])
+    assert page.query_selector(".msg-body.cursor") is None
+    assert page.inner_text(".assistant-content .msg-body") == "I will write it."
+    time.sleep(1.1)
+    more.set()
+    until(lambda: page.evaluate(LINE)[2] == "\u00b7 13 lines")
+    enough.set()
+    page.wait_for_selector(".perm-box:not(.decided)")
+    assert page.evaluate(LINE) == [""] * 4
+    finish(page)
+    assert "new.txt" in page.text_content(".tool-row")
+
+
+def test_a_silence_is_a_call_that_is_being_written(app, page, monkeypatch) -> None:
+    """Ollama says nothing before it is complete. "Thinking 12s" stood still meanwhile, and in the
+    end the model had "Thought for 1m 20s"."""
+    steps = [threading.Event() for _ in range(4)]
+
+    def reply(model=None, messages=(), **_k):
+        for (kind, text), event in zip(pieces, steps):
+            yield (kind, text)
+            event.wait(20)
+        said = {k: "".join(t for kind, t in pieces if kind == k) for k in ("delta", "thinking")}
+        message = {"role": "assistant", "content": said["delta"], "thinking": said["thinking"]}
+        yield ("done", {"message": message, "eval_count": 5, "prompt_eval_count": 5})
+
+    pieces = [
+        ("thinking", "First the "),
+        ("thinking", "folder."),
+        ("delta", "I will "),
+        ("delta", "write."),
+    ]
+    monkeypatch.setattr(app[1], "silent_calls", True, raising=False)
+    monkeypatch.setattr(app[1], "chat_stream_assembled", reply)
+    say(page, "of silence")
+    thoughts = lambda: page.inner_text(".think-label")  # noqa: E731
+    until(lambda: thoughts().startswith("Thinking"))
+    until(lambda: page.evaluate(LINE)[0] == "Writing")
+    assert thoughts() == "Thought for 1s"
+    steps[0].set()  # it was only a pause: the same thought goes on, in the same line
+    until(lambda: thoughts().startswith("Thinking") and page.evaluate(LINE)[0] == "")
+    steps[1].set()
+    page.wait_for_selector(".msg-body.cursor")
+    assert page.evaluate("document.querySelector('.think-box')._said") == "First the folder."
+    until(lambda: page.evaluate(LINE)[0] == "Writing")
+    assert page.query_selector(".msg-body.cursor") is None
+    steps[2].set()
+    until(lambda: page.inner_text(".assistant-content .msg-body") == "I will write.")
+    assert page.evaluate(LINE)[0] == "" and page.query_selector(".msg-body.cursor")
+    steps[3].set()
+    finish(page)
+    # A pause within the thoughts is theirs, what came after the last of them isn't.
+    assert re.fullmatch("Thought for [3-5]s", thoughts())
+
+
 def test_a_reply_stopped_in_a_bold_word_keeps_its_look(app, page) -> None:
     """The bold line turned into "**Day 2: Bel" the moment it was stopped."""
     app[1].pace = 0.15
@@ -550,7 +630,7 @@ def test_a_reply_that_says_nothing_for_a_while_says_that_it_goes_on(app, page) -
     stood there with its dot for a minute, and the reply looked stuck."""
     app[1].whole.clear()
     say(page, "long")
-    page.wait_for_selector(".thinking-row.in-reply .thinking-label:has-text('Working')")
+    page.wait_for_selector(".thinking-row.in-reply .thinking-label:has-text('Writing')")
     assert page.locator(".cursor").count() == 0  # the line says it, so no dot does
     assert page.text_content(".thinking-timer") >= "3"
     app[1].whole.set()
@@ -914,7 +994,7 @@ def test_nothing_moves_under_a_selection_or_a_reader(app, page) -> None:
     assert view(page)["pill"] == ""
 
 
-def test_a_command_answers_in_lines_below_the_reply(page) -> None:
+def test_a_command_answers_in_lines_below_the_reply(app, page) -> None:
     say(page, "plain")
     finish(page)
     page.fill("#input", "/help")
@@ -922,7 +1002,9 @@ def test_a_command_answers_in_lines_below_the_reply(page) -> None:
     page.press("#input", "Enter")
     page.wait_for_selector(".j-thread > .note-row")  # its own row, not part of the last reply
     lines = page.inner_text(".j-thread > .note-row").splitlines()
-    assert any(line.startswith("Commands") for line in lines) and len(lines) > 15
+    assert lines[0] == "Commands:"
+    names = [line.split()[0] for line in lines[1:]]
+    assert names == [f"/{command['name']}" for command in app[0].list_commands()]
 
 
 def test_a_step_opens_to_what_came_of_it_live_and_after_a_reload(page) -> None:

@@ -660,7 +660,7 @@ class _GitHub:
     def __init__(self, monkeypatch) -> None:
         self.asked: list[str] = []
         self.status, self.body = 200, {"login": "octocat"}
-        monkeypatch.setattr(github.requests, "get", self.get)
+        monkeypatch.setattr(github.hang_up, "get", self.get)
         for name in ("GITHUB_TOKEN", "GH_TOKEN"):
             monkeypatch.delenv(name, raising=False)
 

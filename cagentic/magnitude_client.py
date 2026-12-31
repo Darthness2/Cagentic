@@ -496,7 +496,9 @@ class MagnitudeClient(OpenAIClient):
                         acc["id"] = tc.get("id") or acc["id"]
                         fn = tc.get("function") or {}
                         acc["function"]["name"] += fn.get("name") or ""
-                        acc["function"]["arguments"] += fn.get("arguments") or ""
+                        part = fn.get("arguments") or ""
+                        acc["function"]["arguments"] += part
+                        yield ("call", (tc.get("index", 0), acc["function"]["name"], part))
                     finished = finished or bool(choice.get("finish_reason"))
             except requests.RequestException as exc:
                 raise _lost("Magnitude stopped in the middle of the reply. Try again.") from exc

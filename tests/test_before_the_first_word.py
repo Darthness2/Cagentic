@@ -1742,7 +1742,7 @@ def test_nothing_is_asked_of_a_model_that_it_cannot_do(gw, ollama) -> None:
     assert not turn.text("warn") and not turn.text("error")
     [request] = ollama.chats()
     assert "tools" not in request and "think" not in request
-    assert "TEXT TOOL PROTOCOL" in request["messages"][0]["content"]
+    assert "HOW YOU USE A TOOL" in request["messages"][0]["content"]
 
 
 def test_tools_are_there_again_for_the_next_model(gw, ollama) -> None:

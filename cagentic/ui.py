@@ -476,6 +476,12 @@ def render_markdown(text: str, columns: int = 0) -> str:
     return whole.feed(_printable(text)) + whole.close()
 
 
+def card(markdown: str) -> None:
+    """Print the chart or the table that a step shows, below its line and as far in."""
+    rows = render_markdown(markdown, max(20, width() - 4)).strip("\n").split("\n")
+    sync_write("".join(f"    {row}".rstrip() + "\n" for row in rows))
+
+
 def _wrap_visible(text: str, width: int) -> list[str]:
     """Wrap `text` to `width` *visible* columns, leaving ANSI escapes intact."""
     width = max(1, width)
@@ -971,7 +977,10 @@ _HERE: list[tuple[str, str]] = [
     ("Unload other models(?=,)", "Unload other models (/unload)"),
     ("Turn thinking off(?=, or raise)", "Turn thinking off (/set ollama.think false)"),
     ("Turn thinking off" + _TUNING, "Turn thinking off (/set ollama.think false)"),
-    ("raise the context length," + _TUNING, "raise the context length (/set ollama.num_ctx 65536)"),
+    (
+        "raise the context length,?" + _TUNING,
+        "raise the context length (/set ollama.num_ctx 65536)",
+    ),
     ("Set “Longest reply”" + _TUNING, "Set one: /set ollama.num_predict 4096"),
     ("raise the longest reply," + _TUNING, "raise the longest reply (/set ollama.num_predict -1)"),
     ('"Give up after"' + _TUNING, "the time limit (/set ollama.read_timeout 7200)"),

@@ -159,13 +159,25 @@ as `thinking` beside `content`). `reasoning.py` is the only place that reads `<t
 models that write them into their answer and for old chats; nothing else may cut them out again.
 Thoughts that go round (`reasoning.in_circles`: one passage, letter by letter, again and again) end
 the request, and the rest of that turn goes without. An answer is never judged that way.
+A tool call on its way is a third channel: clients hand on its pieces (`("call", (number, name,
+text))`) and the engine says `writing` (which tool, what about, how many lines). Ollama hands on
+nothing before a call is complete (`OllamaClient.silent_calls`), for a whole file that is a minute,
+so with its models the page goes by the silence (`quietSoon` in `app.js`).
 A reply that was stopped, failed or cut off keeps what was written and says so in `ending`
 (`{how, text, code?}`, the codes are `ollama_client.ERROR_CODES`) on its last message, so it looks
-the same live and when the chat is opened again. One in which the app was killed has none, and
-`gateway._left_off` tells it by that. Every user message has an `_id`: edits,
+the same live and when the chat is opened again (`QueryEngine.settle`). A stored chat holds which
+program is writing in it (`answering`, `sessions.py`); one whose writer is gone was cut off by a crash
+and gets its ending when it is opened (`settle_cut_off`). Every user message has an `_id`: edits,
 regenerations and a queue name the message by it, never by a position. What an edit or a regenerate
 takes out of the chat stays with the message that took its place (`versions.py`, the "2/3" with two
 arrows), so nothing that rewrites a chat may drop `_versions`.
+
+A card (chart, table, list) is a fenced `hud` block in the answer and is drawn where it stands: there
+is one way from a reply's text to the page, `replyBlocks` and `fillCards` in `app.js`, live and saved.
+The terminal draws the same block with `cards.py`.
+What the sidebar says about a chat is `storage.summaries`, kept up by triggers, so no list reads whole
+chats. A file change can be undone in the app and in the terminal through `tools.revert_edits`, and a
+step names its change by `_edit`.
 
 ### State and permissions
 
@@ -234,12 +246,14 @@ system depends on:
 - Images (`browser_screenshot`) travel via `ctx.pending_images`.
 - Which groups are on is `tools.active_groups()`, never `state.tool_groups` read directly (None
   there means the defaults). Their names on the page and in what the model is told are
-  `tool_labels.GROUP_LABELS`.
+  `tool_labels.GROUP_LABELS`. `engine.idle_tools()` names the ones with nothing to work on here (Git
+  outside a repository, MCP without a server), which the model isn't told of until there is.
 
 The tools stand on leaves that hold what went wrong before: `text_files.py` (a file keeps its
 encoding, byte order mark and line ends), `documents.py` (Office and PDF, with `aes.py` for a PDF
 that anybody may open and nobody may change), `search.py` (glob and
-grep, the same with and without ripgrep), `processes.py`, `web.py` and `web_text.py` (a page as the
+grep, the same with and without ripgrep), `known_folders.py` (where Desktop and Documents really are
+when OneDrive has them), `processes.py`, `web.py` and `web_text.py` (a page as the
 article a person reads; every hop checked, every wait with an end).
 
 **Every tool call the model emits must get exactly one result.** The assistant
@@ -257,12 +271,17 @@ has the same duty: a view must never hold a call without its result.
 `chat_stream`, `chat_stream_assembled`, `list_models`. Switching provider means
 rebuilding the client, in *both* directions — cloud→local included.
 
-Models without native tool calls raise `ToolsUnsupportedError`; the engine falls
-back to a **text tool protocol** (`<tool>{…}</tool>` or fenced JSON) and
-persists the fact per-model in config. `written_calls.py` also knows how each
-family of models writes a call by itself (`<function=…>`, `[TOOL_CALLS]`, …):
-Ollama often passes those on as text for a file from Hugging Face. A new way goes
-there, into `CALL_RX` and `BLOCKS` (what stays off the screen) together.
+`providers.takes_tools` says whether a model takes tools: Ollama lists what a model can do,
+and drops them without a word where its chat template doesn't hand them on
+(`ollama_client._shows_tools`). One that nobody can tell about raises `ToolsUnsupportedError`,
+and the engine notes that per model in the config. Without them it is a **text tool protocol**.
+`calls_in_words.py` tells such a model every tool with an example, as the last thing in its
+instructions, and reads what it makes of that: `<tool>{…}</tool>`, code blocks, Python calls, JSON
+that is nearly right. A call ends the reply, because what a model writes behind one is made up. It
+also finds the calls that a model with native ones writes as text now and then. How each family of
+models was trained to write one (`<function=…>`, `[TOOL_CALLS]`, …), which Ollama often passes on
+as text for a file from Hugging Face, is `written_calls.py`: a new way goes there, into `CALL_RX`
+and `BLOCKS` (what stays off the screen) together.
 
 ### Context, tokens, effort
 
@@ -428,7 +447,8 @@ A choice belongs to a chat: routes take its id as `chat`, `chat.spec` is what wa
 is `model_names.title()`, of which the page's `modelTitle` is a copy, rule for rule (a test compares
 them). Ollama can have one file under several names and has it in memory once: compare with
 `Gateway._ids(spec)`, and `_model_id` is only for the name itself.
-What is known about a cloud key is `providers.check_cloud`'s to say. The terminal has the same list and
+What is known about a cloud key is `providers.check_cloud`'s to say; what Cagentic asks a cloud model
+by itself goes through `providers.ask_briefly`, and `QueryEngine.count_cost` puts it on the bill. The terminal has the same list and
 names through `model_choice.py`, and downloads and loads through `terminal_models.Engines`.
 
 A message brings its model into memory as a step of its own, before the first request of the turn
@@ -486,6 +506,15 @@ block on a terminal prompt. `teams.py` holds long-lived teammate personas with
 mailboxes; `coordinator.py` ticks them, forking a sub-agent per teammate with
 non-empty mail. Exposed as `agent_call` / `agent_call_async` and the `teams`
 group.
+
+What ends in the background (`background.py`: a helper, a command, a team) goes to its chat through
+`background.tell`, into the version of the reply that sent it; `Gateway._hear` and
+`terminal_background.Beside` say so. A job is written down while it runs, with its process, so the next
+start (`background.catch_up`) can say that it was cut off and end a server that was left behind.
+
+There are three lists, and each tool points to the others (`tools._elsewhere`): the person's own to-dos
+are reminders without a time, `checklist` is the model's for one chat (`session["todos"]`), `tasks` are
+for longer projects.
 
 ### Workspaces, the browser bridge, and discovery
 

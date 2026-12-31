@@ -260,32 +260,44 @@ class Splitter:
         return "close"
 
 
+QUIET = 3.0  # as in the page, see `quietSoon` in app.js
+
+
 class Clock:
     """How long a model reasoned: from a piece of reasoning to the next piece of the answer.
 
     The page counts the same way while the reply streams, so "Thought for 51s" still says 51s when
     the chat is opened again.
+
+    *silent* is for a model whose calls arrive as a whole, see `OllamaClient.silent_calls`: once it
+    has said nothing for `QUIET` seconds, it was writing one. That went for thinking, too.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, silent: bool = False) -> None:
         self._total = 0.0
-        self._first = self._since = -1.0
+        self._first = self._since = self._last = -1.0
+        self._silent = silent
 
     def note(self, kind: str) -> None:
         now = time.monotonic()
         if self._first < 0:
             self._first = now
         if kind == RECLAIM:
-            self._total, self._since = 0.0, self._first
-        elif kind == THINKING and self._since < 0:
-            self._since = now
-        elif kind == TEXT:
+            self._total, self._since, self._last = 0.0, self._first, now
+        elif kind == THINKING:
+            self._last = now
+            if self._since < 0:
+                self._since = now
+        else:
             self.stop()
 
     def stop(self) -> int:
         """Milliseconds so far."""
         if self._since >= 0:
-            self._total += time.monotonic() - self._since
+            now = time.monotonic()
+            if self._silent and now - self._last > QUIET:
+                now = self._last
+            self._total += now - self._since
             self._since = -1.0
         return int(self._total * 1000)
 

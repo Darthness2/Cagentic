@@ -9,9 +9,10 @@ small, local-first planning view.
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -70,6 +71,15 @@ def parse_timestamp(value: Any, name: str = "time") -> float | None:
     return moment.at if moment else None
 
 
+def target_day(value: Any) -> float | None:
+    """The day a goal is for. "April" is the whole of it, "by April" is over when it begins."""
+    said = str(value or "").strip()
+    named = re.sub(r"^(?:by|before|until|till|bis)\s+", "", said, flags=re.I)
+    if named == said and when.period(said) and (end := when.parse(f"end of {said}")):
+        return end.at
+    return parse_timestamp(named if isinstance(value, str) else value, "target")
+
+
 def _midnight(at: float, days: int = 0) -> float:
     """The start of the day *at* is in, or of one *days* later, whatever the clocks do between."""
     day = datetime.fromtimestamp(at).date() + timedelta(days=days)
@@ -89,11 +99,21 @@ def event_span(
 def _until(
     first: when.Moment, end_at: Any, length: Any, all_day: bool
 ) -> tuple[float, float, bool]:
+    first = replace(first, at=first.at - first.at % 60)  # "in an hour" is no matter of seconds
     last = read_time(end_at, "end")
+    if (
+        last
+        and first.timed
+        and not last.timed
+        and not all_day
+        and _midnight(last.at) == _midnight(first.at)
+    ):
+        last = None  # "tomorrow at 15:00" to "tomorrow": the day a second time
     if last and last.kind != "day":
         last = read_time(end_at, "end", first.at)  # "16:00" and "in an hour" count from the start
     elif last and last.at < first.at:
-        last = when.coming(last, first.at)  # from December 30 to January 2
+        # From December 30 to January 2, or Monday to Friday when it is Wednesday.
+        last = read_time(end_at, "end", first.at, ahead=True)
     if last and last.kind == "clock":
         if last.at - first.at > 23 * 3600 and when.clock(last.at) == when.clock(first.at):
             last = None  # a small model repeats the start: 15:00 to 15:00 is not a whole day
@@ -126,9 +146,15 @@ def asked_span(start_at: Any, end_at: Any = None) -> tuple[float, float]:
     "Next week" is its Monday when something is set to it. Asked about, it is all seven days:
     "nothing next week" was said with a meeting on the Tuesday.
     """
+    first = when.period(str(start_at))
+    last = when.period(str(end_at)) if end_at else None
+    if first:
+        start_at = first[0].isoformat()
+    if last:
+        end_at = (last[0] + timedelta(days=last[1] - 1)).isoformat()
     # Not only what is ahead: last January can be asked for.
     start, end, _ = event_span(start_at, end_at, all_day=True, ahead=False)
-    return start, _midnight(end, when.lasts(str(end_at or start_at)) - 1)
+    return start, end if end_at or not first else _midnight(start, first[1])
 
 
 def moved_span(event: dict, changes: dict) -> tuple[float, float, bool]:
@@ -137,7 +163,13 @@ def moved_span(event: dict, changes: dict) -> tuple[float, float, bool]:
     old = datetime.fromtimestamp(begin)
     whole = bool(event.get("all_day"))
     all_day = bool(changes.get("all_day", whole))
-    first = read_time(changes.get("start_at"), "start", ahead=True)
+    end = changes.get("end_at")
+    if isinstance(end, str) and not whole and (later := when.shifted(end, close)):
+        end = later  # "an hour later" is from where it ends now
+    if at := when.shifted(str(changes.get("start_at") or ""), begin):
+        first: when.Moment | None = when.Moment(at, timed=not whole)
+    else:
+        first = read_time(changes.get("start_at"), "start", ahead=True)
     if first and first.kind == "clock":
         # "Move it to 17:00" is about the day it is on, not about today.
         first = read_time(f"{old:%Y-%m-%d} {changes['start_at']}", "start")
@@ -149,7 +181,9 @@ def moved_span(event: dict, changes: dict) -> tuple[float, float, bool]:
     if whole and not all_day and not (first and first.timed):
         raise ValueError("give the start time too")
     first = first or when.Moment(begin)
-    end = changes.get("end_at")
+    if isinstance(end, str) and first.timed and (to := when.parse(end)) and not to.timed:
+        if _midnight(to.at) == _midnight(first.at):
+            end = None  # "tomorrow" for both of them: how long it takes wasn't said
     if end in (None, "") and changes.get("length") in (None, "") and all_day == whole and close:
         if all_day:
             end = _midnight(first.at, max(1, round((close - begin) / 86400)))
@@ -237,8 +271,14 @@ class CalendarEvent:
 
 
 def _percent(value: Any) -> int:
-    """40, "40%" and 0.4 are all forty percent."""
-    number = float(str(value or 0).strip().rstrip("%") or 0)
+    """40, "40%" and 0.4 are all forty percent, and "3 of 12" is a quarter."""
+    said = str(value or 0).strip()
+    if part := re.fullmatch(r"(\d+(?:\.\d+)?) ?(?:/|of|out of) ?(\d+(?:\.\d+)?).*", said):
+        said = str(float(part[1]) / (float(part[2]) or 1) * 100)
+    try:
+        number = float(re.sub(r" ?(?:%|percent|prozent)$", "", said))
+    except ValueError:
+        raise ValueError(f"progress is a percentage from 0 to 100, and not '{said}'") from None
     return max(0, min(100, round(number * 100 if 0 < number < 1 else number)))
 
 
@@ -257,7 +297,7 @@ def create_goal(
         id=_new_id("g"),
         title=clean_title[:240],
         description=str(description or "").strip()[:4000],
-        target_at=parse_timestamp(target_at, "target"),
+        target_at=target_day(target_at),
         category=str(category or "personal").strip()[:48] or "personal",
         progress=_percent(progress),
     )
@@ -300,7 +340,7 @@ def update_goal(goal_id: str, **changes: Any) -> dict | None:
     if "category" in changes:
         current["category"] = str(changes["category"] or "personal").strip()[:48]
     if "target_at" in changes:
-        current["target_at"] = parse_timestamp(changes["target_at"], "target")
+        current["target_at"] = target_day(changes["target_at"])
     if "progress" in changes:
         current["progress"] = _percent(changes["progress"])
         if current["progress"] >= 100:

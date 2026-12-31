@@ -272,7 +272,9 @@ def _read_gpu(patience: float = 4) -> tuple[Hardware, bool]:
         return Hardware(), True
     smi = shutil.which("nvidia-smi")
     told: str | None = ""
-    if smi:
+    # Not one in the folder we stand in, where Windows looks first: at the terminal that is the
+    # project.
+    if smi and os.path.isabs(smi):
         command = [smi, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"]
         told = _run(command, patience)
         cards = parse_nvidia_smi(told or "")

@@ -28,6 +28,7 @@ from typing import Any
 
 from requests.exceptions import SSLError
 
+from . import hardware
 from .hang_up import Call
 from .ollama_client import (
     ModelLoadError,
@@ -719,6 +720,7 @@ def blank_row(name: str) -> dict:
         "size": 0,
         "vram": 0,
         "cpu_percent": 0,
+        "mixture": False,  # of experts: with a part on the processor it is still quick
         "context": 0,
         "expires_in": None,
         "error": "",  # why it couldn't be loaded; on a loaded one, why it couldn't be freed
@@ -736,11 +738,14 @@ def _named(row: dict, host: str, digest: str = "") -> dict:
 
 def _loaded_row(m: dict) -> dict:
     size, vram = int(m.get("size") or 0), int(m.get("size_vram") or 0)
+    name, details = str(m.get("name") or m.get("model") or ""), m.get("details")
+    family = str(details.get("family") or "") if isinstance(details, dict) else ""
     return {
-        **blank_row(str(m.get("name") or m.get("model") or "")),
+        **blank_row(name),
         "size": size,
         "vram": vram,
         "cpu_percent": round(max(0, size - vram) / size * 100) if size else 0,
+        "mixture": hardware.is_mixture(name, family),
         "context": int(m.get("context_length") or 0),
         "expires_in": _expires_in(m.get("expires_at")),
         "reload": bool(m.get("reload")),

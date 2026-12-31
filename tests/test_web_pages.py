@@ -26,7 +26,7 @@ import pytest
 import requests
 from requests.adapters import HTTPAdapter
 
-from cagentic import hang_up, model_hub, providers, updater, web, web_text
+from cagentic import github, hang_up, model_hub, providers, updater, web, web_text
 from cagentic.tools import ToolContext, t_web_fetch
 
 PROSE = (
@@ -634,7 +634,9 @@ def test_updates_and_the_model_search_trust_what_the_computer_trusts(tmp_path: P
     # Whether a service gives its list to anybody: it looked as if the key had been checked.
     office = {"providers": {"openai": {"base_url": "https://ai.office.test/v1", "api_key": "k"}}}
     assert providers.check_cloud(office, "openai").status == "listed"
+    github.whose_token("ghp_x")  # it was saved without a word about whose it is
     assert set(used) == {
+        f"{github.API}/user",
         updater.MANIFEST_URL,
         release,
         f"{model_hub.HF_API}/models/a/b-GGUF",

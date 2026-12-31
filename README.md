@@ -60,8 +60,10 @@ Cagentic **remembers things about you** across sessions, keeps a persistent remi
   - `qwen3:14b` — ~9 GB. The best of the small options.
   - `qwen3:8b` / `llama3.1:8b` — ~5 GB. Fine for chat; expect dropped and
     malformed tool calls on longer agentic runs.
-  - `llama3.2` — ~2 GB. Chat only. Cagentic will fall back to its text tool
-    protocol and the experience will be poor.
+  - `llama3.2` — ~2 GB. Fine for chat, shaky with tools.
+
+  A model without native tool calling, Gemma 3 for one, is shown how to write its
+  calls down and can use tools as well, less reliably.
 
 ```bash
 ollama pull qwen3-coder:30b
@@ -175,6 +177,7 @@ python packaging/macos/build.py     # dist/Cagentic.app, the .dmg, and the zip i
 ```bash
 cagentic                                           # interactive REPL
 cagentic -p "remind me to call mom tonight"        # one-shot
+git diff | cagentic -p "write a commit message"    # one-shot, with what another program says
 cagentic --name Sam                                # save your name
 cagentic -m qwen3:14b                              # pick a model for this session
 cagentic --no-yolo                                 # require tool approval
@@ -409,8 +412,11 @@ Every flag below works with `-p/--prompt` for one-shot use, so Cagentic can be
 driven from a script or CI where there's nobody to answer an approval prompt.
 
 ```bash
-cagentic -p "summarise the diff" --format stream-json
+git diff | cagentic -p "summarise the diff" --format stream-json
 ```
+
+Text that is piped in goes along with the question. A pipe that stays empty is waited
+for only 3 seconds in a script, and as long as it takes when you sit at the terminal.
 
 - `-c` / `--continue` resumes the most recent conversation; `--resume <id>`
   picks a specific one (ids come from `cagentic --sessions`).

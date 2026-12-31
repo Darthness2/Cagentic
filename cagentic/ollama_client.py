@@ -15,7 +15,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, NamedTuple
 from urllib.parse import urlparse
 
 import requests
@@ -157,6 +157,66 @@ def used_briefly(host: str) -> list[str]:
     used = [(where, model) for where, model in list(_BRIEFLY_USED) if where == host]
     _BRIEFLY_USED.difference_update(used)
     return [model for _, model in used]
+
+
+# How a chat template ends that opens the thoughts whatever it was asked for: one of Ollama's, or one
+# that came with the model. And how one of Ollama's writes the thoughts of an answer in front of it.
+_OPENS_THOUGHTS = re.compile(
+    r"<think>(?:\s|\\n)*(?:['\"]\s*-?\}\}\s*)?"
+    r"(?:\{\{-?\s*end\s*-?\}\}\s*|\{%-?\s*endif\s*-?%\}\s*)*$"
+)
+_WRITES_THOUGHTS = re.compile(r"<think>\s*\{\{-?\s*\.Thinking\s*-?\}\}\s*</think>")
+# Any chat template that knows thoughts, also where Ollama doesn't list "thinking" (Gemma 4).
+_KNOWS_THOUGHTS = re.compile(r"think|thought|reasoning", re.IGNORECASE)
+_NO_THOUGHTS = {"role": "assistant", "content": "", "thinking": "\n\n"}
+# What such a template does, and what it only says.
+_TEMPLATE_CODE = re.compile(r"\{\{.*?\}\}|\{%.*?%\}", re.DOTALL)
+_TEMPLATE_TEXT = re.compile(r"""'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*\"""", re.DOTALL)
+
+
+class _Template(NamedTuple):
+    """What a model's chat template makes of a request, which Ollama doesn't say."""
+
+    skips_thoughts: bool | None
+    shows_tools: bool
+
+
+# By server and file.
+_TEMPLATES: dict[tuple[str, str], _Template] = {}
+
+
+def _skips_thoughts(shown: dict) -> bool | None:
+    """For a model (from `/api/show`) that thinks whatever it is asked: whether it goes on after
+    `_NO_THOUGHTS`. None for all others."""
+    template = str(shown.get("template") or "")
+    if not _OPENS_THOUGHTS.search(template):
+        return None
+    return bool(_WRITES_THOUGHTS.search(template))
+
+
+def _shows_tools(shown: dict) -> bool:
+    """Whether a model (from `/api/show`) gets to see the tools it is sent.
+
+    Ollama lists "tools" for every template that knows a call. SmolLM3 and the small DeepSeek R1
+    from Hugging Face have one, and nothing in it hands the tools on (the same prompt with and
+    without, Dec 2026). So those said "I can't read files", or made up what was in one.
+    """
+    code = " ".join(_TEMPLATE_CODE.findall(str(shown.get("template") or "")))
+    words = set(re.findall(r"\w+", _TEMPLATE_TEXT.sub("", code)))
+    # One of Ollama's own says .Messages and .Tools, and there Ollama goes by the second. Without
+    # either word something else writes the prompt.
+    return "tools" in words or "messages" not in words
+
+
+def known_to_hide_tools(host: str, model: str) -> bool:
+    """`not OllamaClient.shows_tools` as far as it is known, for a caller that can't wait."""
+    told = _TEMPLATES.get(_file_of(host, model))
+    return told is not None and not told.shows_tools
+
+
+def _file_of(host: str, model: str) -> tuple[str, str]:
+    key = model_key(model)
+    return host, _LISTED.get(host, {}).get(key, ("", ""))[1] or key
 
 
 def known_facts(host: str, model: str) -> dict[str, Any]:
@@ -815,6 +875,10 @@ class ToolsUnsupportedError(OllamaError):
 
 
 class OllamaClient:
+    # Ollama reads a model's tool calls for us and hands on each as a whole. While one is written,
+    # for a file that is a minute or more, nothing arrives. The other services say what is coming.
+    silent_calls = True
+
     def __init__(
         self,
         host: str = "http://localhost:11434",
@@ -868,9 +932,9 @@ class OllamaClient:
         self.load_options = dict(load_options or {})
         self.think = think
         self._alone = False  # see for_one_request
-        # Models that answered a `think` request with a 400. Asking again every turn would be a
-        # wasted round trip, so a refusal is remembered for the life of the client.
-        self._no_thinking: set[str] = set()
+        # Models that answered this `think` with a 400. Asking again every turn would be a wasted
+        # round trip, so a refusal is remembered for the life of the client.
+        self._refused_think: set[tuple[str, bool]] = set()
 
     @property
     def host(self) -> str:
@@ -990,8 +1054,42 @@ class OllamaClient:
             # Ollama's own way is to cut the start off, instructions first, and to say nothing.
             # That is left to it where the instructions alone hardly fit.
             payload.setdefault("truncate", False)
-        if facts["can"] is not None and "thinking" not in facts["can"]:
-            payload.pop("think", None)
+        # It refuses only the yes. Gemma 4 from Hugging Face isn't listed as thinking and thinks
+        # unless it is told not to: with thinking off it went on, and its chats got no name.
+        if payload.get("think") and facts["can"] is not None and "thinking" not in facts["can"]:
+            del payload["think"]
+        if payload.get("think") is False:
+            self._without_thoughts(payload)
+
+    def _without_thoughts(self, payload: dict) -> None:
+        """Have a model answer without thoughts that thinks whatever it is asked.
+
+        Hugging Face gives Qwen3, for one, a template that always opens them. `think: false`
+        changes nothing there, except that Ollama no longer sorts them out: with thinking switched
+        off, half a minute of thoughts stood there as the answer, and chats got no name. After an
+        empty thought such a model answers at once.
+        """
+        template, messages = self._template(str(payload.get("model"))), payload["messages"]
+        if template is None:
+            return
+        if template.skips_thoughts is False:
+            payload["think"] = True  # so that Ollama keeps them out of the answer at least
+        elif template.skips_thoughts and messages and messages[-1].get("role") != "assistant":
+            payload["messages"] = [*messages, _NO_THOUGHTS]
+
+    def _template(self, model: str) -> _Template | None:
+        """Asked for once. None while Ollama says nothing about the model."""
+        file = _file_of(self.host, model)
+        if file not in _TEMPLATES:
+            if not (shown := self._show(model)):
+                return None
+            _TEMPLATES[file] = _Template(_skips_thoughts(shown), _shows_tools(shown))
+        return _TEMPLATES[file]
+
+    def shows_tools(self, model: str) -> bool:
+        """Whether *model* sees the tools that go with a request. Yes where that isn't known."""
+        template = self._template(model)
+        return template is None or template.shows_tools
 
     def _stay(self, model: str) -> Any:
         """How long Ollama is told to keep *model* after this request."""
@@ -1576,6 +1674,7 @@ class OllamaClient:
         `context` is the longest window it was trained for, `layers` how many can
         go on the graphics card, `parameters` the defaults its Modelfile sets.
         `vision` says whether it can look at a picture, and is absent when Ollama doesn't say.
+        `thinks` is "never" or "always" for a model that leaves no choice whether it thinks first.
         Best-effort: anything that can't be read is 0 or empty, never guessed.
         """
         data = self._show(model)
@@ -1586,6 +1685,10 @@ class OllamaClient:
         }
         if isinstance(data.get("capabilities"), list):
             out["vision"] = "vision" in data["capabilities"]
+            if _skips_thoughts(data) is False:
+                out["thinks"] = "always"
+            elif not _KNOWS_THOUGHTS.search(f"{data['capabilities']} {data.get('template')}"):
+                out["thinks"] = "never"
         for line in str(data.get("parameters") or "").splitlines():
             name, _, raw = line.strip().partition(" ")
             if name and name != "stop":
@@ -1674,7 +1777,7 @@ class OllamaClient:
             payload["tools"] = tools
         if options:
             payload["options"] = options
-        if think is None and self.think is False and model not in self._no_thinking:
+        if think is None and self.think is False and (model, False) not in self._refused_think:
             think = False
         if think is not None:
             payload["think"] = think
@@ -1700,7 +1803,7 @@ class OllamaClient:
             if r.status_code == 400 and think is not None and _looks_like_think_error(body):
                 # A model with no reasoning switch can refuse the field itself.
                 # Remembered, or a saved "thinking off" would be added right back.
-                self._no_thinking.add(model)
+                self._refused_think.add((model, think))
                 return self.chat(model, messages, tools, options)
             raise self._failed(r.status_code, body, model)
         try:
@@ -1732,21 +1835,23 @@ class OllamaClient:
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
             "stream": False,
+            "think": False,
             "options": {"temperature": 0.2, "num_predict": limit},
         }
         self._apply_keep_alive(payload)
-        # A model with no reasoning switch can refuse the field itself.
-        for attempt in ({**payload, "think": False}, payload):
+        while True:
             with self._noted(payload) as answered:
                 r = hang_up.post(
                     f"{self.host}/api/chat",
-                    json=attempt,
+                    json=payload,
                     timeout=(self.connect_timeout, self.nonstream_read_timeout),
                 )
                 if r.status_code == 200:
                     answered()
-            if r.status_code != 400 or not _looks_like_think_error(r.text):
+            refused = r.status_code == 400 and _looks_like_think_error(r.text)
+            if not refused or "think" not in payload:
                 break
+            del payload["think"]  # a model with no reasoning switch can refuse the field itself
         if r.status_code != 200:
             raise self._failed(r.status_code, r.text, model)
         return str((r.json().get("message") or {}).get("content") or "")
@@ -1779,9 +1884,10 @@ class OllamaClient:
         # "Thinking off" has to be said out loud: a reasoning model reasons when the field is
         # merely left out. An explicit think=False from the caller is the retry after a refusal,
         # and that one does leave it out.
-        wants_thinking = think is not False and model not in self._no_thinking
-        if wants_thinking:
-            payload["think"] = wanted is not False
+        wanted = wanted is not False
+        asks = think is not False and (model, wanted) not in self._refused_think
+        if asks:
+            payload["think"] = wanted
         self._apply_keep_alive(payload)
         began = answering = False
         try:
@@ -1801,9 +1907,9 @@ class OllamaClient:
                     body = r.text[:3000]
                     if r.status_code == 400 and tools and _looks_like_tools_error(body):
                         raise ToolsUnsupportedError(body)
-                    if r.status_code == 400 and wants_thinking and _looks_like_think_error(body):
+                    if r.status_code == 400 and asks and _looks_like_think_error(body):
                         # Remember, then let the caller retry without it.
-                        self._no_thinking.add(model)
+                        self._refused_think.add((model, wanted))
                         raise _ThinkingUnsupported(body)
                     raise self._failed(r.status_code, body, model)
                 began = True

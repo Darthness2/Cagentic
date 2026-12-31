@@ -168,7 +168,7 @@ def executable() -> str | None:
     Magnitude was installed (this one) still has the old PATH.
     """
     found = shutil.which("magnitude")
-    if found:
+    if found and os.path.isabs(found):  # Windows finds one in the project first, at the terminal
         return found
     places: list[Path] = []
     if sys.platform == "win32":
@@ -764,7 +764,8 @@ class Engine:
             # `magnitude.exe` runs the engine as a child, and ending a process on Windows leaves
             # its children running with the model's memory still taken. Its output isn't read:
             # that takes threads on Windows, and at the end of the program none can start.
-            command = ["taskkill", "/PID", str(process.pid), "/T", "/F"]
+            ending = processes.program("taskkill") or "taskkill"
+            command = [ending, "/PID", str(process.pid), "/T", "/F"]
             with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                 subprocess.run(command, timeout=5, **_unheard())
         else:
@@ -1035,7 +1036,7 @@ class Engine:
         """
         last = self._models.last()
         age = time.monotonic() - self.looked
-        if last.number <= self._outdated or age > max(self.FRESH, 1.5 * self._took):
+        if last.number <= self._outdated or age >= max(self.FRESH, 1.5 * self._took):
             return self._models.look(patience, after=self._outdated)
         return last
 

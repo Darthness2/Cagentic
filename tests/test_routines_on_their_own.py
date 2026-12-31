@@ -172,6 +172,20 @@ def test_a_repeated_call_makes_one_routine_and_a_name_is_enough_to_change_it():
     assert _call("routine_delete", id="news") == "OK: deleted: News"
 
 
+def test_a_second_call_that_adds_the_web_changes_the_routine_and_makes_no_other():
+    """Told that it can't use the web, a model made the same one again with it: two every morning."""
+
+    def create(**args) -> str:
+        args = {"name": "Morning news", "prompt": "News about chips", **args}
+        return tools.dispatch("routine_create", tools.tidy_arguments("routine_create", args), None)
+
+    create(when="every weekday at 8")
+    assert "can use the web" in create(when="0 8 * * 1-5", web=True)
+    assert "call routine_update" in create(when="every weekday at 8", prompt="The weather")
+    (routine,) = routines.list_routines()
+    assert (routine["web"], routine["prompt"]) == (True, "News about chips")
+
+
 def test_going_on_the_web_is_asked_about_every_time(tmp_path):
     state = AppState(workspace=tmp_path, home=tmp_path)
     state.permissions["routine_create"] = "always"

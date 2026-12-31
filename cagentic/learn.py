@@ -45,7 +45,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-from . import hang_up, storage
+from . import config, hang_up, storage
 from .reasoning import answer_of
 from .services.compact import is_turn_start, text_tokens
 
@@ -126,6 +126,17 @@ def enabled(config: dict | None) -> bool:
             return value.strip().lower() not in {"0", "false", "no", "off"}
         return bool(value)
     return True
+
+
+def _still_wanted() -> bool:
+    """What the settings say now. A pass comes long after the last message, and an open terminal
+    learned from a chat although it, or the whole memory, had been switched off in the app since."""
+    from .tools import active_groups
+
+    now = config.load()
+    groups = now.get("tool_groups")
+    named = [g for g in groups if isinstance(g, str)] if isinstance(groups, list) else None
+    return enabled(now) and "memory" in active_groups(named)
 
 
 _CODE_RX = re.compile(r"```.*?(?:```|\Z)", re.S)
@@ -569,7 +580,7 @@ class _Passes:
     def _learn_next(self, call: hang_up.Call) -> bool:
         """One pass. Returns whether to look for another part of a chat afterwards."""
         engine, (client, model, spec) = self._engine, self._with
-        if not engine.learning_allowed():
+        if not engine.learning_allowed() or not _still_wanted():
             return False
         if self._talked_elsewhere(client):
             return True

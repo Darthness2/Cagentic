@@ -7,6 +7,7 @@ the model had typed them.
 
 from __future__ import annotations
 
+import json
 import os
 import random
 import re
@@ -14,6 +15,7 @@ import re
 import pytest
 
 from cagentic import cli, ui
+from cagentic.agent import Agent
 from cagentic.terminal_markdown import text_width
 
 
@@ -215,3 +217,49 @@ def test_an_earlier_answer_looks_like_it_did_live(window, capsys):
     )
     shown = capsys.readouterr().out
     assert "<plan>" not in shown and "2  Write" in shown and "● On it." in shown
+
+
+_CHART = {"title": "Visitors", "labels": ["Mon", "Tue"], "values": [1200, 600]}
+
+
+def test_a_chart_in_an_answer_is_drawn(window):
+    """The app draws it. Here it was the JSON it is written in."""
+    window(60)
+    text = f"Here:\n\n```hud\n{json.dumps({'panel': 'bar', **_CHART})}\n```\n\nThat is all."
+    whole = streamed(text)
+    assert "panel" not in whole and "Visitors" in whole and whole.endswith("That is all.")
+    monday, tuesday = (line for line in whole.split("\n") if "█" in line)
+    assert "1,200" in monday and monday.count("█") == 2 * tuesday.count("█")
+    for size in (1, 7, 30):
+        assert streamed(text, chunks=size) == whole
+    # What can't be read stands there as it was written, also when the answer ends in the middle.
+    for end in ("", "\n```\nAnd on."):
+        assert '{"panel": "bar", "labels": [' in streamed(
+            '```hud\n{"panel": "bar", "labels": [' + end
+        )
+
+
+def test_a_step_that_shows_a_chart_shows_it(window, tmp_path, monkeypatch, capsys):
+    """Its line said "Showed a card", and there was none."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    asked: list[dict] = []
+
+    class Client:
+        supports_streaming, host, num_ctx = False, "http://unused", 8192
+
+        def chat(self, *_args, **kwargs) -> dict:
+            asked.append(kwargs["messages"][-1])
+            if asked[-1]["role"] == "tool":
+                return {"role": "assistant", "content": "There."}
+            call = {"name": "show_widget", "arguments": {"type": "bar chart", **_CHART}}
+            return {"role": "assistant", "content": "", "tool_calls": [{"function": call}]}
+
+    agent = Agent(Client(), "test-model", tmp_path, stream=False)
+    agent.turn("Draw it")
+    shown = capsys.readouterr().out
+    assert "Visitors" in shown and shown.count("█") == 36
+    assert asked[-1]["content"] == "OK: displayed bar widget 'Visitors'"
+    agent.answer_apart = True  # `cagentic -p … > file`: there it isn't seen, so the words have it
+    agent.turn("Draw it again")
+    assert "█" not in capsys.readouterr().out
+    assert "Put this into your answer" in asked[-1]["content"] and "1200" in asked[-1]["content"]

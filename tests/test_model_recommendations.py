@@ -11,6 +11,7 @@ re-upload is folded under one row without becoming unreachable.
 from __future__ import annotations
 
 import itertools
+import os
 import re
 import sys
 import threading
@@ -189,7 +190,7 @@ def test_a_graphics_card_that_takes_its_time_is_found_all_the_same(monkeypatch) 
         return "NVIDIA GeForce RTX 5080, 16303\n"
 
     monkeypatch.setattr(hardware, "sys", SimpleNamespace(platform="linux"))
-    monkeypatch.setattr(hardware.shutil, "which", lambda name: name)
+    monkeypatch.setattr(hardware.shutil, "which", os.path.abspath)
     monkeypatch.setattr(hardware, "_linux_cards", lambda: [])
     monkeypatch.setattr(hardware, "_run", run)
     hw = hardware.detect(refresh=True)
