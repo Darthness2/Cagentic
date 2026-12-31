@@ -66,6 +66,15 @@ def run(program: Path, *args: str) -> None:
     check(f"{program.name} {args[0]} ends without an error", done.returncode == 0)
 
 
+def nothing_left() -> bool:
+    try:
+        return not any(APP.iterdir())
+    except FileNotFoundError:
+        # Gone. Asked for first and listed after that, it went in between, and the publish run of
+        # 0.7.1.1 failed for it.
+        return True
+
+
 def main() -> int:
     setup = max((ROOT / "dist").glob("Cagentic-Setup-*.exe"), key=lambda p: p.stat().st_mtime)
 
@@ -99,7 +108,7 @@ def main() -> int:
     subprocess.run([str(APP / "unins000.exe"), "/VERYSILENT", *QUIET], timeout=600)
     wait_until("the files are gone", lambda: not EXE.exists())
     check("the app has quit", not running())
-    wait_until("nothing is left in its folder", lambda: not APP.exists() or not any(APP.iterdir()))
+    wait_until("nothing is left in its folder", nothing_left)
     check("the Start menu icon is gone", not START_ICON.exists())
     check("no note about sign-in is left", value(APPROVED_KEY, "Cagentic") is None)
     check("the cagentic command is off PATH", str(APP) not in str(value("Environment", "Path")))
