@@ -100,7 +100,8 @@ The tests can't show these, so don't call them working, and say so if you get to
 
 - Speeds and "Runs well" on a real graphics card: checked against made-up hardware. Mete uses the
   app on one, and what is known from there is what Mete reported.
-- An EQ file of Magnitude's answering anything, and whether its own versions are faster.
+- Magnitude's own versions on a graphics card, and whether they are faster. An EQ2 file has
+  answered on a processor only.
 - Voice input inside the app's own window on Windows, and most of the app on a real Mac.
 - Real OpenAI and Anthropic keys, mailboxes and calendars; Excel; a real OneDrive.
 - The in-app update to 0.7.1.1, the first version with four parts. The comparison of versions is
