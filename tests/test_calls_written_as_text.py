@@ -166,8 +166,9 @@ def test_backslashes_that_were_not_written_twice(written, meant) -> None:
     assert words == "Sure."
     assert calls == [("read_file", {"path": meant} if meant else {})]
     assert isinstance(calls[0][1], written_calls.Unreadable) is (meant is None)
-    with pytest.raises(ValueError):
-        written_calls.JSON.raw_decode('{"a": ' * 5000)  # and never a RecursionError
+    for decoder in (written_calls.JSON, written_calls.QUICK):
+        with pytest.raises(ValueError):
+            decoder.raw_decode('{"a": ' * 5000)  # and never a RecursionError
 
 
 def test_words_about_the_marks_are_words() -> None:

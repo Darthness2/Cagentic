@@ -4500,7 +4500,10 @@ class Gateway:
         repo, path = local_models.hub_parts(spec)
         if not repo:
             return False
-        info = model_hub.fit_quants(model_hub.hf_files(repo), hardware.detect())
+        hw, context = self._computer()
+        # What Magnitude is asked for is a mixture of experts, though not every name says so.
+        about = {"architecture": "moe", "context": context}
+        info = model_hub.fit_quants(model_hub.hf_files(repo), hw, **about)
         for q in info["quants"]:
             if path in q["files"] and q["downloadable"] and q["fit"] != "no":
                 self.pulls.start(q["model"], label)
@@ -4547,6 +4550,13 @@ class Gateway:
         """What is in memory, whichever engine put it there. `available` is about Ollama. The
         answer to a click doesn't *wait* for it: see `ModelMemory.status`."""
         status = self.model_memory.status(wait)
+        if self._late_dials:
+            # Set during a reply, and used from its end on. The page puts how a model runs down to
+            # the settings, unless they aren't the ones it was loaded with.
+            later = _build_client(self.config, "ollama")
+            for row in status["models"]:
+                about = {"name": row["name"], "context_length": row["context"]}
+                row["reload"] |= row["state"] == "loaded" and later.loads_again(about)
         if magnitude.executable() is None:
             return {**status, "big": False}
         rows = [
@@ -4978,7 +4988,8 @@ class Gateway:
         The token handed over is the device's own (paired_devices), not the
         gateway's, so one device can be removed without touching the others.
         """
-        supplied = "".join(ch for ch in str(supplied) if ch.isdigit())
+        # A phone set to Arabic types digits of its own.
+        supplied = "".join(str(int(ch)) for ch in str(supplied) if ch.isdecimal())
         client = str(client or "")
         with self._pair_lock:
             expired = self._pair_code is None or time.monotonic() > self._pair_expires_at
@@ -7351,7 +7362,7 @@ class _Handler(BaseHTTPRequestHandler):
         if not supplied:
             _log.warning("rejected /api request with missing/invalid token")
             return False
-        if secrets.compare_digest(str(supplied), str(expected)):
+        if secrets.compare_digest(str(supplied).encode(), str(expected).encode()):
             return True
         # A paired device presents its own token (paired_devices).
         if paired_devices.token_is_paired(str(supplied)):

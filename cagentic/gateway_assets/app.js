@@ -2720,6 +2720,7 @@ function addEnding(e){
   if(live.row&&!live.body) closeLastLine(live.row);
   const failed=e.how==='failed', n=document.createElement('div');
   n.className='note-row ending'+(failed?' err':''); n.setAttribute('role',failed?'alert':'status'); n.ending=e;
+  if(!_drawing) n.spec=wait.spec; // whose failure it is. A saved chat doesn't say.
   n.innerHTML=(failed?'<svg class="ico" aria-hidden="true"><use href="#i-warning"/></svg>':'')+'<div class="note-text"></div><div class="note-acts"></div>';
   getThread().appendChild(n);
   // One sentence with nothing to press ends the words above it. It stood under their Copy and Regenerate.
@@ -2765,6 +2766,9 @@ function waysOut({how,code,text},note){
   if(how==='stopped') return note.parentElement?.matches('.assistant-content')||note.previousElementSibling?.matches('.msg-row.assistant:not(.tool-only)')?[]:[again];
   if(says('raise the limit in')) return [go,tune('Raise the limit','max_steps')];
   if(says('Say "continue"')) return how==='failed'?[go,again]:[go];
+  // Another one was chosen since, in whatever way, and what stopped the model before says nothing
+  // about it. The question stood there without an answer and without a button that asks it.
+  if(note.spec&&spec&&memKey(note.spec)!==memKey(spec)) return [['Try again with '+modelTitle(spec),()=>regenerate(note)],other];
   if(code==='not_running'&&/^Ollama isn/.test(text)) return note.looked&&mem.available?[again,other]
     :/isn.t installed/.test(text)?[['Get Ollama',getOllama],again,other]
     :note.looked&&mem.problem?[again,other] // a service, say: nothing to start from here
@@ -2773,9 +2777,14 @@ function waysOut({how,code,text},note){
   if(code==='cant_run'&&/download it again/.test(text)&&!isBig(spec)) return [['Download it again',()=>fetchAgain(spec.replace(/^ollama:/,''))],other];
   if(code==='cant_run'||says('Pick another model.')) return [other];
   if(code==='no_memory'&&memOthers(spec).length) return [['Unload the others',async()=>{ await memAlone(spec); note.busy=false; regenerate(note); },'Unloading…'],other,...(isBig(spec)?[]:[tune('Lower the context length','num_ctx')])];
-  if(says('Lower the context length')) return [tune('Lower the context length','num_ctx'),other,again];
   if(code==='no_memory') return isBig(spec)?[other,again]:[other,tune('Lower the context length','num_ctx'),again];
-  if(code==='too_long') return [['Ask in a new chat',()=>askInNewChat(note)],says('context length')&&_ctxUsage?.adjustable?tune('Raise the context length','num_ctx'):other];
+  if(says('Lower the context length')) return [tune('Lower the context length','num_ctx'),other,again];
+  if(code==='too_long'){
+    const more=says('context length')&&_ctxUsage?.adjustable&&tune('Raise the context length','num_ctx');
+    // It is the question that is too long, or the model that reads very little: a new chat is the same again.
+    if(note.parentElement?.querySelectorAll('.msg-row.user').length===1) return more?[more,other]:[other];
+    return [['Ask in a new chat',()=>askInNewChat(note)],more||other];
+  }
   if(says('Turn thinking off')) return [tune('Change it in Tuning','think'),again,other];
   if(says('Set “Longest reply”')) return [tune('Change it in Tuning','num_predict'),again,other];
   if(says('"Give up after"')) return [again,other,tune('Wait longer','read_timeout')];
@@ -3282,8 +3291,12 @@ function loadWaits(spec,why){
     :why==='program'?'Waiting for another program’s answer to finish'
     :why==='silent'?'Waiting for Ollama to answer':'';
 }
+// Behind another chat's reply, while its own model is loaded beside the one that writes there: then the
+// loading is what it waits for. The chat named that reply, and the header above it said "Loading".
+function loadsInLine(){ const row=wait.phase==='line'&&memRow(wait.spec); return !!row&&row.state==='loading'&&!row.waits_for; }
 function waitLabel(){
-  if(wait.phase==='loading') return loadWaits(wait.spec,wait.waitsFor)
+  const beside=loadsInLine();
+  if(beside||wait.phase==='loading') return loadWaits(wait.spec,beside?'':wait.waitsFor)
     ||'Loading '+modelTitle(wait.spec)+' into memory'+(wait.size?' ('+fmtSize(wait.size)+')':'');
   if(wait.phase==='reading'&&!wait.again) return 'Reading your message';
   if(wait.phase==='tool') return toolNow()?._tool.doing||'Working';
@@ -3296,15 +3309,16 @@ function waitLabel(){
 }
 function toolNow(){ return [...live.toolRows.values()].find(row=>row.classList.contains('pending')&&!row._asking); }
 function waitHint(seconds){
-  if(wait.phase==='loading'&&wait.waitsFor==='silent') return 'It is open but doesn’t react. If it stays like this, quit Ollama and start it again.';
-  if(wait.phase==='line'&&seconds>=4) return 'Models on this computer answer one chat after the other.';
-  if(/^(?:pause|again)$/.test(wait.phase)) return wait.why;
-  if(wait.phase==='writing'&&!live.writing&&seconds>=8) return 'If it’s writing a file, you’ll see it when it’s done.';
-  if(wait.phase==='loading'&&wait.waitsFor==='load') return seconds>=4?'Models are loaded one after the other.':'';
-  if(wait.phase==='loading'&&wait.waitsFor==='program') return 'This model is loaded as soon as that is done.';
-  if(wait.phase==='loading'&&seconds>=4) return loadStep(wait.spec,wait.waitsFor)||(firstLoad(wait.spec)?'The first time can take a few minutes: Magnitude tries out what runs fastest here.'
+  const beside=loadsInLine(), phase=beside?'loading':wait.phase, why=beside?'':wait.waitsFor;
+  if(phase==='loading'&&why==='silent') return 'It is open but doesn’t react. If it stays like this, quit Ollama and start it again.';
+  if(phase==='line'&&seconds>=4) return 'Models on this computer answer one chat after the other.';
+  if(/^(?:pause|again)$/.test(phase)) return wait.why;
+  if(phase==='writing'&&!live.writing&&seconds>=8) return 'If it’s writing a file, you’ll see it when it’s done.';
+  if(phase==='loading'&&why==='load') return seconds>=4?'Models are loaded one after the other.':'';
+  if(phase==='loading'&&why==='program') return 'This model is loaded as soon as that is done.';
+  if(phase==='loading'&&seconds>=4) return loadStep(wait.spec,why)||(firstLoad(wait.spec)?'The first time can take a few minutes: Magnitude tries out what runs fastest here.'
     :seconds>=60&&!usualLoadTime(wait.spec)&&!(wait.size&&wait.size<4e9)?'Large models can take a few minutes.':'The next messages won’t wait for this.');
-  if(wait.phase==='reading'&&seconds>=12&&!wait.again) return getThread().querySelectorAll('.msg-row.user').length>1
+  if(phase==='reading'&&seconds>=12&&!wait.again) return getThread().querySelectorAll('.msg-row.user').length>1
     ?'It reads the whole chat before it answers.':'The first message takes longest: the model reads Cagentic’s instructions too.';
   return '';
 }
@@ -3312,7 +3326,7 @@ function paintWait(){
   const row=live.thinking; if(!row) return;
   const left=wait.phase==='pause'?Math.ceil((wait.until-Date.now())/1000):0;
   if(wait.phase==='pause'&&left<1) return setWaitPhase('thinking');
-  const loads=wait.phase==='loading', seconds=(Date.now()-(loads&&loadSince(wait.spec)||wait.since))/1000, usual=loads&&!wait.waitsFor?usualLoadTime(wait.spec):0;
+  const loads=wait.phase==='loading'||loadsInLine(), seconds=(Date.now()-(loads&&loadSince(wait.spec)||wait.since))/1000, usual=loads&&!wait.waitsFor?usualLoadTime(wait.spec):0;
   if(loads) paintModelState();
   const label=row.querySelector('.thinking-label'), text=waitLabel();
   if(label.textContent!==text){
@@ -3349,7 +3363,7 @@ function syncWait(){
 function waitForModel(d){
   if(!live.thinking) return;
   if(wait.spec!==d.model) wait.since=clock(); // another one was chosen, and its load begins now
-  else if(wait.waitsFor) noteHeld(d.model,wait.waitsFor,clock());
+  else if(wait.waitsFor&&!loadsInLine()) noteHeld(d.model,wait.waitsFor,clock());
   wait.told=true; wait.spec=d.model; wait.waitsFor=d.waits_for||''; wait.size=d.size||(catalogRow(d.model)||{}).size||0; wait.chat={id:d.chat,title:d.title};
   // At the end of the line it says that it is this chat's turn, and nothing about its model.
   if(d.state==='ready'&&wait.phase!=='line') memHeard();
@@ -6317,7 +6331,8 @@ function withMentions(text,attachments){
 // window once more instead of sending.
 $('#attachBtn').onclick=()=>{ input.focus({preventScroll:true}); $('#fileInput').click(); };
 $('#fileInput').addEventListener('change',e=>{
-  if(_fileQuestion&&e.target.files.length&&!input.value.trim()) startWith('Summarize this file');
+  // Selected, so that a question of one's own takes its place, and Enter sends it as it is.
+  if(_fileQuestion&&e.target.files.length&&!input.value.trim()){ startWith('Summarize this file'); input.select(); }
   _fileQuestion=false; addFiles(e.target.files); e.target.value='';
 });
 input.addEventListener('paste',e=>{
@@ -8843,7 +8858,7 @@ function mbRenderChoices(box,rows,o){
       '<span class="mb-quant-name"><code>'+esc(r.name)+'</code></span></div>'+
       '<span class="mb-quant-fit">'+mbFit(r.fit,r.note)+'</span><span class="mb-quant-size">'+esc(size(r))+'</span>'+
       '<span class="mb-quant-action">'+(r.cant?'<span class="mb-state-pill" title="These files don’t add up to one model.">Incomplete</span>'
-        :mbActionButton(r.model,{primary:lead&&r===top[0]&&(r===wanted||r.fit!=='slow'),fit:r.fit,blocked:!!o.warn}))+'</span></div>';
+        :mbActionButton(r.model,{primary:lead&&r===top[0]&&(r===wanted||r.fit!=='slow'),fit:r.fit,blocked:!!o.warn,size:size(r),note:r.note}))+'</span></div>';
   const open=rest.length&&(!top.length||rest.length<=5||mb.more.has('sizes'));
   let html=o.warn?'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-warning"/></svg><span>'+esc(o.warn)+'</span></div>':'';
   if(!can.length) html+=mbEmpty('Nothing to download',o.none);
@@ -8972,7 +8987,7 @@ function mbActionButton(model,opts={}){
     return '<span class="mb-inline-progress" data-model="'+esc(model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+pct+'" aria-label="Downloading '+esc(name)+'"><i style="width:'+pct+'%"></i><b>'+mbShort(pull)+'</b></span>';
   }
   if(mbInstalledSet().has(mbKey(model))||pull&&pull.usable) return mbUseButton(model);
-  return '<button class="mb-btn'+(opts.primary&&opts.fit!=='no'&&!opts.blocked?' primary':'')+'" type="button" data-pull="'+esc(model)+'" data-label="'+esc(name)+'"'+(opts.fit?' data-fit="'+esc(opts.fit)+'"':'')+(opts.blocked?' data-blocked':'')+' aria-label="Download '+esc(name)+'"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Download</button>';
+  return '<button class="mb-btn'+(opts.primary&&opts.fit!=='no'&&!opts.blocked?' primary':'')+'" type="button" data-pull="'+esc(model)+'" data-label="'+esc(name)+'"'+(opts.fit?' data-fit="'+esc(opts.fit)+'"':'')+(opts.blocked?' data-blocked':'')+(opts.size?' data-size="'+esc(opts.size)+'"':'')+(opts.note?' data-note="'+esc(opts.note)+'"':'')+' aria-label="Download '+esc(name)+'"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Download</button>';
 }
 // For a model that is on this computer: Use, or why there is nothing to press.
 function mbUseButton(model,primary=false){
@@ -8995,9 +9010,9 @@ function mbBusy(button,text){
 function mbBindActions(root){
   root.querySelectorAll('[data-pull]').forEach(b=>b.onclick=()=>{
     const model=b.dataset.pull, name=b.dataset.label||modelTitle(model), sure=(why,anyway)=>
-      showConfirm(why,()=>mbStartPull(model,name,anyway),{title:'Download '+name+' anyway?',ok:'Download anyway',danger:false});
+      showConfirm((b.dataset.size?'The download is '+b.dataset.size+'. ':'')+why,()=>mbStartPull(model,name,anyway),{title:'Download '+name+' anyway?',ok:'Download anyway',danger:false});
     if(b.dataset.blocked!==undefined) sure('Your Ollama can’t run this kind of model, so it won’t start until Ollama adds support for it.',true);
-    else if(b.dataset.fit==='no') sure('It needs more memory than this computer has, so it may not load, or will run very slowly.');
+    else if(b.dataset.fit==='no') sure((b.dataset.note||'It needs more memory than this computer has').replace(/^Needs/,'It needs')+', so it may not load, or will run very slowly.');
     else mbStartPull(model,name);
   });
   root.querySelectorAll('[data-use]').forEach(b=>b.onclick=()=>mbUse(b.dataset.use,b));
@@ -9090,7 +9105,7 @@ function mbCleanName(text){
 function mbRenderLibraryList(){
   const list=$('#mbList'), typed=(mb.query.library||'').trim(), name=mbCleanName(typed), here=[...mbInstalledSet()];
   // The list is a selection. "mistral small" was answered with two others, as if there were none.
-  const close=mb.results.some(m=>m.only_close), asked=mbRead(typed);
+  const close=mb.results.some(m=>m.only_close), slip=mb.results.some(m=>m.slip), asked=mbRead(typed);
   // A tag or an owner in it means one exact model. A single word is a search, unless it finds nothing.
   const exact=/^[A-Za-z0-9][\w.\-/:]{0,199}$/.test(name)&&(/[:/]/.test(name)||!mb.results.length||close)&&!mbNoSuch(name);
   const whole=exact?'':' If you know its exact name at Ollama, type that.';
@@ -9107,7 +9122,7 @@ function mbRenderLibraryList(){
       side:FIT[judged]?'<span class="mb-fit mb-fit-'+judged+'" title="'+esc((m.fit_notes||{})[m.asked]||FIT[judged][1])+'"><i aria-hidden="true"></i>'+esc(m.asked.toUpperCase())+' '+(judged==='no'?'is too big':FIT[judged][0].toLowerCase())+'</span>'
         :best?'<span class="mb-fit mb-fit-good" title="The largest size that runs well on this computer"><i aria-hidden="true"></i>'+(sizes.length>1?esc(best.toUpperCase())+' runs well':'Runs well')+'</span>':mbFit(fits.includes('slow')?'slow':fits.length&&fits.every(f=>f==='no')?'no':'')});
   }).join('');
-  const others=close?'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-info"/></svg><span>“'+esc(asked.hub||asked.name||asked.words)+'” isn’t in this list of Ollama’s best known models. These come closest.'+whole+'</span><button class="mb-btn" type="button" data-hub>Search Hugging Face</button></div>':'';
+  const others=close||slip?'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-info"/></svg><span>“'+esc(asked.hub||asked.name||asked.words)+'” isn’t in this list of Ollama’s best known models. These come closest.'+whole+'</span><button class="mb-btn" type="button" data-hub>Search Hugging Face</button></div>':'';
   mbDraw(list,direct+others+(rows||mbEmpty('Not in this list','The list has Ollama’s best known models. Hugging Face has many more.'+whole,
     typed?'<button class="mb-btn" type="button" data-hub>Search Hugging Face instead</button>':'')));
   mbBindActions(list);
@@ -9405,25 +9420,28 @@ function mbAfterCancel(p){
   if(!mbIsOpen()) toast(modelTitle(p.model)+': '+p.status);
   mbRefreshInstalled();
 }
-// The row in the window tells how a download ended. A message is for when nobody is looking at it.
+// The row in the window tells how a download ended, and so does the one on the first screen. A message is
+// for when nobody is looking at either.
 async function mbEnded(p){
-  const name=modelTitle(p.model), look={label:'Show why',run:()=>openModels()};
+  const name=modelTitle(p.model), look={label:'Show why',run:()=>openModels()}, told=mbIsOpen()||!!$('#firstModel')&&!_visibleDialog();
   const waited=!state.settings.model&&_queue.length; // what was written goes out now, which says it all
   if(p.state==='cancelled'&&!mbNotGone(p)) mbToast('Stopped downloading '+name+'.');
   if(mbNotGone(p)) mbAfterCancel(p);
-  if(p.state==='error'&&!mbIsOpen()){ toast('Couldn’t download '+name+'.',true,look); $('#appToast')._about='download'; }
+  if(p.state==='error'&&!told){ toast('Couldn’t download '+name+'.',true,look); $('#appToast')._about='download'; }
+  else if(p.state==='error'&&!mbIsOpen()) $('#responseStatus').textContent='Couldn’t download '+name+'.'; // for whoever hears the screen
   if(p.state!=='done') return;
   // It isn't in the list of installed models yet, and its button would say Download again.
   mb.settling.add(mbKey(p.model));
   if(isBig(p.model)&&!mem.big) await memPoll();  // the first one brings the program that runs it
   await mbRefreshInstalled(); await mbRefreshSettings();
   mb.settling.delete(mbKey(p.model)); mbRenderDownloads(); mbRerender();
-  if(p.warning){ if(!mbIsOpen()) toast(name+' is downloaded, but can’t run here.',true,look); return; }
-  if(!state.settings.model) await takeModel(mbOwnName(p.model)); // nobody else to answer
+  if(p.warning){ if(!told) toast(name+' is downloaded, but can’t run here.',true,look); return; }
+  const chats=(mbInstalledRow(p.model)||{}).can_chat!==false;
+  if(!state.settings.model&&chats) await takeModel(mbOwnName(p.model)); // nobody else to answer
   // Chosen while it was tried out: "is ready" stood beside "Loading 14s" in the header.
   const inUse=/^(?:loading|loaded)$/.test(modelState(state.settings.model).kind);
   if(mbKey(state.settings.model)===mbKey(p.model)){ if((!waited||mbIsOpen())&&!inUse) mbToast(name+' is downloaded.'); }
-  else if(!mbIsOpen()) toast(name+' is downloaded.',false,{label:'Use',run:()=>takeModel(mbOwnName(p.model))});
+  else if(!mbIsOpen()) toast(name+' is downloaded.',false,chats?{label:'Use',run:()=>switchModel(mbOwnName(p.model))}:null);
 }
 function mbPercent(p){ return p.total?Math.min(100,Math.floor(p.completed/p.total*100)):0; }
 function mbLeft(seconds){

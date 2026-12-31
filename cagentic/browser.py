@@ -543,7 +543,7 @@ class BrowserBridge:
         """Constant-time comparison of a presented token against ours."""
         if not self.token or not presented:
             return False
-        return hmac.compare_digest(self.token, presented)
+        return hmac.compare_digest(self.token.encode(), presented.encode())
 
     def auth_failing(self, window: float = 90.0) -> bool:
         """Has a client been rejected for a bad token recently?

@@ -97,21 +97,27 @@ _DRIVE_RX = re.compile(r"\b[A-Za-z]:\\(?!\\)")
 _PATH_RX = re.compile(r'"([A-Za-z]:(?:\\[^\\/:*?"<>|\n]+)+\\?)"')
 
 
-class _Decoder(json.JSONDecoder):
-    r"""JSON as small models write it: the line breaks of a file as they are, and C:\Users or \d+
-    with one backslash.
+class _Quick(json.JSONDecoder):
+    """JSON that is right, but for the line breaks of a file, which may stand in it as they are."""
 
-    The second was answered with "not a JSON object", and then it came the same way again.
+    def raw_decode(self, s: str, idx: int = 0) -> tuple[Any, int]:
+        try:
+            return super().raw_decode(s, idx)
+        except RecursionError as err:  # hundreds of open brackets
+            raise ValueError(str(err)) from err
+
+
+class _Decoder(_Quick):
+    r"""JSON as small models write it: also C:\Users or \d+ with one backslash.
+
+    That was answered with "not a JSON object", and then it came the same way again.
     """
 
     def raw_decode(self, s: str, idx: int = 0) -> tuple[Any, int]:
         try:
             return super().raw_decode(s, idx)
         except ValueError:
-            try:
-                return _LOOSE.raw_decode(s, idx)
-            except RecursionError as err:  # hundreds of open brackets
-                raise ValueError(str(err)) from err
+            return _LOOSE.raw_decode(s, idx)
 
 
 def _string(text: str, at: int, strict: bool) -> tuple[str, int]:
@@ -131,9 +137,9 @@ def _string(text: str, at: int, strict: bool) -> tuple[str, int]:
 
 
 JSON = _Decoder(strict=False)
-# For a text that is still coming in, which is tried again at every word: only what is right.
-QUICK = _LINES = json.JSONDecoder(strict=False)
-_LOOSE = json.JSONDecoder(strict=False)
+# For a text that is still coming in, which is tried again at every word.
+QUICK = _LINES = _Quick(strict=False)
+_LOOSE = _Quick(strict=False)
 _LOOSE.parse_string = _string  # type: ignore[attr-defined]
 _LOOSE.scan_once = py_make_scanner(_LOOSE)  # type: ignore[attr-defined]
 

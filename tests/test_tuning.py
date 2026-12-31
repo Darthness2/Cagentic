@@ -111,6 +111,20 @@ def test_dials_reach_the_right_requests(gw, sent) -> None:
     assert "top_k" not in title and "seed" not in title
 
 
+def test_how_a_model_runs_is_not_put_down_to_a_dial_set_since(gw, sent, monkeypatch) -> None:
+    """ "86% of it runs on the processor, because “Layers on the graphics card” is 7": that was set
+    while a reply was written, and until its end the model runs with what it was loaded with."""
+    row = {"name": "test", "size": 100, "size_vram": 14, "context_length": 8192}
+    monkeypatch.setattr(OllamaClient, "loaded_models", lambda _self, **_kw: [row])
+    gw.config["host"] = gw.engine.client.host
+    gw.update_settings({"tuning": {"num_ctx": 8192}})
+    gw._begin_reply(lambda *_: None)
+    gw.engine._chat_once(yield_deltas=False)
+    for layers, again in ((None, False), (7, True), (None, False)):
+        gw.update_settings({"tuning": {"num_gpu": layers}})
+        assert [m["reload"] for m in gw.memory_status()["models"]] == [again]
+
+
 def test_a_dial_changed_during_a_reply_waits_for_its_end(gw, sent) -> None:
     # A reply that uses tools sends a request after each of them. With another context length from
     # the second one on, Ollama loaded the model again in the middle of the answer: minutes for a

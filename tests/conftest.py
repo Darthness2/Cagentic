@@ -1,11 +1,15 @@
 """What holds for every test: nothing of the person's is written, no real engine is asked, and
-nothing goes to the internet.
+nothing leaves this computer.
 
 `logs.py` decides where the log goes when it is first used, so one test without a config folder of
 its own was enough for a whole run to write into the real one. And a test left on the default
 address asked whatever Ollama runs on this computer: the suite passed in the cloud, and hung
-beside a real model. Another one went on to GitHub, with the access token of whoever ran the tests,
-once the function it had put a stand-in in place of wasn't the one that asks any more.
+beside a real model.
+
+Two tests sent the GitHub token of whoever ran them to github.com. Their stand-in stood where the
+request was no longer made, and nobody noticed, because the real GitHub answered. So a request to
+another computer ends here as if there were no connection, and the test fails with its address: the
+stand-in belongs where the request is made. The browser tests' app runs in this process, too.
 """
 
 from __future__ import annotations
@@ -14,16 +18,72 @@ import os
 import socket
 import tempfile
 import threading
+import urllib.error
+import urllib.request
 from collections.abc import Iterator
+from urllib.parse import urlsplit
 
 import pytest
+import requests
 
 os.environ["XDG_CONFIG_HOME"] = tempfile.mkdtemp(prefix="cagentic-tests-")
 os.environ.pop("OLLAMA_HOST", None)
 for _name in [name for name in os.environ if name.upper().endswith("_PROXY")]:
     del os.environ[_name]  # through one on this computer, a request to the internet looks local
 
+from cagentic.loopback import is_this_computer
+
 _ENGINES = (11434, 10100)  # Ollama, Magnitude
+_asked: list[str] = []  # what another computer was asked for
+_older: set[threading.Thread] = set()  # left running by an earlier test: not this one's fault
+_send, _open = requests.adapters.HTTPAdapter.send, urllib.request.OpenerDirector.open
+_look_up = socket.getaddrinfo
+
+
+def _leaves(url: str) -> bool:
+    at = urlsplit(url)
+    if is_this_computer(at.hostname or ""):
+        return False
+    if threading.current_thread() not in _older:
+        _asked.append(f"{at.scheme}://{at.hostname}{at.path}")
+    return True
+
+
+def _only_here_send(self, request, *args, **kwargs):
+    # A test with a web of its own on this computer looks its names up itself. A proxy wouldn't.
+    own = socket.getaddrinfo is not _only_here_look_up
+    through = requests.utils.select_proxy(request.url, kwargs.get("proxies"))
+    if (through or not own) and _leaves(request.url):
+        raise requests.ConnectionError("no connection", request=request)
+    return _send(self, request, *args, **kwargs)
+
+
+def _only_here_open(self, fullurl, *args, **kwargs):
+    if _leaves(getattr(fullurl, "full_url", fullurl)):
+        raise urllib.error.URLError("no connection")
+    return _open(self, fullurl, *args, **kwargs)
+
+
+def _only_here_look_up(host, *args, **kwargs):  # whatever else connects: mail, a plain socket
+    name = host.decode() if isinstance(host, bytes) else host or ""
+    if _leaves(f"any://{f'[{name}]' if ':' in name else name}"):
+        raise socket.gaierror(socket.EAI_NONAME, "no connection")
+    return _look_up(host, *args, **kwargs)
+
+
+# Once for the whole run, not test by test: a thread that outlives its test is held back as well.
+requests.adapters.HTTPAdapter.send = _only_here_send
+urllib.request.OpenerDirector.open = _only_here_open
+socket.getaddrinfo = _only_here_look_up
+
+
+@pytest.fixture(autouse=True)
+def _nothing_leaves_this_computer() -> Iterator[list[str]]:
+    _asked.clear()
+    _older.clear()
+    _older.update(t for t in threading.enumerate() if t is not threading.main_thread())
+    yield _asked
+    assert not _asked, f"asked another computer, so it needs a stand-in: {', '.join(_asked)}"
 
 
 @pytest.fixture(autouse=True)
@@ -39,6 +99,8 @@ def _no_real_engine(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         connect(self, address)
 
     monkeypatch.setattr(socket.socket, "connect", refused)
+    # A program that ends frees the models it used: here those of all the tests before, too.
+    monkeypatch.setattr("cagentic.ollama_client._LAST_ASKED", {})
     # A learning pass begins minutes after a reply, which would be in the middle of another test.
     monkeypatch.setattr("cagentic.learn.QUIET_SECONDS", 3600.0)
     yield

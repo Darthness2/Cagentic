@@ -926,6 +926,22 @@ def test_a_search_says_what_does_not_fit(chat, hub, answers, monkeypatch) -> Non
     assert "qwen4:35b-a3b about 36 GB" in said and "too big for this computer" in said
 
 
+def test_a_search_says_what_this_ollama_cannot_run(chat, hub, answers, monkeypatch) -> None:
+    """The app's list says it. Here it was said once the model had been chosen."""
+    rows = [
+        *found("nvidia/Dory2.0-8B-GGUF", architecture="dory2")["results"],
+        *found("a/Dory-Llama-8B-GGUF", architecture="llama", fit="slow")["results"],
+        *found("b/Dory-Empty-GGUF", architecture="llama", fit="none")["results"],
+    ]
+    monkeypatch.setattr(model_hub, "find", lambda *_a, **_kw: {"results": rows})
+    monkeypatch.setattr(ollama_support, "can_run", lambda _c, kind, **_kw: kind != "dory2")
+    answers("")
+    said, _ = chat("/pull dory 2")
+    assert "Dory2.0 8B nvidia · 1,234 downloads · can't run yet" in said
+    assert "Dory Llama 8B a · 1,234 downloads · runs slowly" in said
+    assert "Empty" not in said
+
+
 def test_a_name_that_nothing_is_like_says_what_to_do(chat, hub, registry, answers) -> None:
     registry.steps = [NO_SUCH]
     asked = answers()

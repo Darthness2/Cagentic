@@ -51,6 +51,15 @@ def test_a_correct_code_hands_over_the_token_exactly_once(tmp_path, monkeypatch)
     assert "token" not in repeat
 
 
+def test_a_code_typed_on_another_keyboard_is_the_same_code(tmp_path, monkeypatch):
+    """A phone set to Arabic or Hindi types its own digits: "Something went wrong"."""
+    gw = _gateway(tmp_path, monkeypatch)
+    for zero in ("\N{ARABIC-INDIC DIGIT ZERO}", "\N{DEVANAGARI DIGIT ZERO}"):
+        code = gw.begin_pairing()["code"]
+        typed = "".join(chr(ord(zero) + int(digit)) for digit in code)
+        assert gw.redeem_pairing_code("\N{SUPERSCRIPT TWO}" + typed)[1] == 200
+
+
 def test_no_code_is_accepted_before_a_window_is_opened(tmp_path, monkeypatch):
     gw = _gateway(tmp_path, monkeypatch)
 
@@ -372,5 +381,6 @@ def test_a_paired_device_key_opens_the_api_until_it_is_removed(tmp_path, monkeyp
         gw.remove_device({"id": result["device_id"]})
         assert status_with(result["token"]) == 403
         assert status_with(gw.token) == 200
+        assert status_with("schl\xfcssel") == 403  # was a 500: letters that no key of ours has
     finally:
         gw.stop()
