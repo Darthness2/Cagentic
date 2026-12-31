@@ -401,6 +401,18 @@ def test_a_model_that_thinks_without_saying_so_still_names_a_chat(server, monkey
     assert all(body["enable_thinking"] is False for body in server.bodies)
 
 
+@pytest.mark.parametrize(
+    "thoughts, name", [("Colour of lemons", "Colour of lemons"), ("Okay.\nLemons, then.", "")]
+)
+def test_a_name_that_is_all_in_the_thoughts(server, thoughts, name):
+    choice = {
+        "message": {"content": None, "reasoning_content": thoughts},
+        "finish_reason": "stop",
+    }
+    server.reply = lambda body: (200, json.dumps({"choices": [choice]}).encode())
+    assert _client(server).short_answer(MODEL, "Name this chat") == name
+
+
 def test_whether_a_model_always_thinks_is_known_from_its_listing(server):
     server.models = [{"id": MODEL, "context_length": 131072, "reasoning": {"mandatory": True}}]
     server.reply = _always_thinks

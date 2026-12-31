@@ -482,8 +482,11 @@ class _Chat:
         self.deleted = False
         self.naming: _Naming | None = None  # beside its reply
         # What it is called while no model has named it: its first words. "" when it needs no name,
-        # has one, or the model had its second try after the reply (see `_name_later`).
+        # has one, or the model has used up its tries (see `_name_later`).
         self.unnamed = ""
+        self.name_tries = 0
+        # The name it got while only something short was said, which a longer message may change.
+        self.named_early = ""
 
     @property
     def id(self) -> str:
@@ -657,8 +660,10 @@ _NAME_IT = (
     "Give this conversation a short title: 3-6 plain words, no quotes, no trailing punctuation. "
     "Reply with the title only, in the same language as the conversation."
 )
-# A chat that begins with "hi" is named by a later message, up to about the sixth.
-_STILL_NEW = 12
+# A chat that begins with "hi" is named by a later message, up to the sixth.
+_STILL_NEW = 6
+# After how many replies a model that never finds a name is no longer asked for one.
+NAME_TRIES = 3
 
 
 def _says_little(message: str) -> bool:
@@ -669,6 +674,10 @@ def _says_little(message: str) -> bool:
     return not without_files or (
         len(message.split()) <= 3 and len(without_files) <= 24 and signs <= 5
     )
+
+
+def _same_words(one: str, other: str) -> bool:
+    return re.findall(r"\w+", one.casefold()) == re.findall(r"\w+", other.casefold())
 
 
 def _first_words(message: str) -> str:
@@ -3359,7 +3368,9 @@ class Gateway:
         """Ask *model* for a 3-6 word title; "" when it can't give one. *count* hears what that
         used."""
         convo = "\n".join(f"{m['role']}: {_clean(m.get('content') or '')[:300]}" for m in msgs[:4])
-        prompt = f"{_NAME_IT}\n\n{convo}"
+        # What to do comes last. Before the message, the message was often what got done: "what is a
+        # comet made of?" was answered, in place of a name (Muse Glimmer 1.5, Dec 2026).
+        prompt = f"A chat begins like this:\n\n{convo}\n\n{_NAME_IT}"
         try:
             # A new chat is named before its first reply starts, so this call is time the user
             # waits through: a local model is asked not to reason about five words first.
@@ -3375,9 +3386,13 @@ class Gateway:
         )
         if len(words) > 2 and title.casefold() in _NAME_IT.casefold():
             return ""
+        # "look around my computer", asked for a name, is often called just that. It has that name
+        # already, and the next try has the reply to go by.
+        if any(_same_words(title, str(m.get("content") or "")) for m in msgs):
+            return ""
         return title if words - asked or words & said else ""
 
-    def _list_chat(self, engine, session: dict, emit, save) -> str:
+    def _list_chat(self, chat: _Chat, emit, save) -> str:
         """Put a new chat in the sidebar, under its first words. Returns those, for a model to
         find a better name, or "" when it needs none: the person can give it one ("/new My title").
         One that begins with "hi" is called that until a message says what it is about.
@@ -3386,8 +3401,11 @@ class Gateway:
         in that time, or closing the app, lost the message for good: it was in no list, in no file
         and no longer in the box.
         """
-        said = [text for role, text in sessions.spoken(engine.messages) if role == "user"]
-        if len(engine.messages) > _STILL_NEW or not said:
+        session = chat.session
+        # What the person said, without what tools answered: after "hi" and a reply with a few steps
+        # a chat was no longer new, and kept that name.
+        said = [text for role, text in sessions.spoken(chat.engine.messages) if role == "user"]
+        if len(said) > _STILL_NEW or not said:
             return ""
         *before, asked = said
         called = session.get("title")
@@ -3396,12 +3414,30 @@ class Gateway:
         else:
             if _says_little(asked) or not all(map(_says_little, before)):
                 return ""
+            if called and called == chat.named_early:
+                return str(called)
             unnamed = called == _first_words(before[0])
         if unnamed:
             session["title"] = _first_words(asked)
         if unnamed or not before:
             self._show_title(session, emit, save)
         return session["title"] if unnamed and not _says_little(asked) else ""
+
+    @staticmethod
+    def _still_unnamed(chat: _Chat) -> None:
+        """See whether a chat that isn't new still goes by its first words, for `_name_later`.
+
+        Which chats had no name yet was only known until the app was closed or the first reply was
+        asked for again, and those kept the message for good (Dec 2026). So it goes by the title
+        itself. "Write a poem" is too short to name a chat after, but its reply says enough.
+        """
+        if chat.unnamed or chat.name_tries >= NAME_TRIES:
+            return
+        said = [text for role, text in sessions.spoken(chat.engine.messages) if role == "user"]
+        about = [text for text in said if not _says_little(text) or len(text.split()) > 2]
+        title = str(chat.session.get("title") or "")
+        if about and title in map(_first_words, (said[0], about[0])):
+            chat.unnamed = title
 
     @staticmethod
     def _show_title(session: dict, emit, save) -> None:
@@ -3509,7 +3545,10 @@ class Gateway:
                 self._ahead.stop()  # it would only have to wait for that
                 title = self._ask_title(client, model, said, engine.count_cost)
                 if not call.ended:
-                    chat.unnamed = ""  # it wouldn't find a better one the next time
+                    # One bad answer was the end of it, and the next reply says more.
+                    chat.name_tries += not title
+                    if title or chat.name_tries >= NAME_TRIES:
+                        chat.unnamed = ""
                 return title
 
         def work() -> None:
@@ -3533,9 +3572,12 @@ class Gateway:
             if chat.deleted or session is None or self._named_by_hand(session, words):
                 return False
             sessions.note(session, title=title)
-            chat.unnamed = ""
-            if known is not None:
-                known.unnamed = ""
+            for entry in {id(c): c for c in (chat, known) if c is not None}.values():
+                entry.unnamed = ""
+                said = [
+                    text for role, text in sessions.spoken(entry.engine.messages) if role == "user"
+                ]
+                entry.named_early = title if all(map(_says_little, said)) else ""
             self._named_late += 1
         return True
 
@@ -6878,7 +6920,7 @@ class Gateway:
 
             def get_ready() -> int:
                 """The message is in the chat. What there is to do before its model is asked."""
-                words = self._list_chat(engine, chat.session, emit, save)
+                words = self._list_chat(chat, emit, save)
                 self._wait_in_line(chat, call)
                 loading = self._bring_in_model(engine, emit, call)
                 if not call.ended and self._fit_to_model(engine):
@@ -6887,6 +6929,8 @@ class Gateway:
                 if words and not call.ended:
                     self._line_up(chat)
                     self._name_chat(chat, words, emit, call, save)
+                elif not words:
+                    self._still_unnamed(chat)
                 return loading
 
             engine.get_ready = get_ready
