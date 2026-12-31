@@ -178,15 +178,28 @@ class TestExpandTruncatedOutput(unittest.TestCase):
         first["text"] = "tampered"
         self.assertNotEqual(last_truncated()["text"], "tampered")
 
-    def test_the_key_is_bound_at_the_prompt(self) -> None:
-        import inspect
+    def test_the_key_shows_all_of_the_last_results(self) -> None:
+        """What a command had printed was not to be seen anywhere, as nothing had been cut."""
+        from cagentic import agent
+        from cagentic.prompt import show_step_result
+        from cagentic.tools import _truncate_ends
 
-        from cagentic import prompt as prompt_mod
+        def pressed() -> str:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                show_step_result()
+            return ui._strip_ansi(out.getvalue())
 
-        source = inspect.getsource(prompt_mod)
-        self.assertIn('@bindings.add("c-o")', source)
-        self.assertIn("run_in_terminal", source)
-        self.assertIn("last_truncated", source)
+        agent.step_results.clear()
+        self.assertIn("nothing to show yet", pressed())
+        self._tool_line("PASS (exit code 0)\n--- stdout ---\n" + "\n".join("abcdefgh"))
+        long = "FAIL (exit code 1)\n--- output ---\n" + "\n".join(f"line {i}" for i in range(9999))
+        self._tool_line(_truncate_ends(long, 500))
+        self.assertIn("line 5000\n", pressed())
+        shown = pressed()
+        self.assertIn("a\nb\nc\nd\ne\nf\ng\nh\n", shown)
+        self.assertNotIn("exit code", shown)  # that is for the model
+        self.assertIn("line 5000\n", pressed())  # and from the start again
 
 
 if __name__ == "__main__":

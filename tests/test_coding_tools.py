@@ -4,6 +4,7 @@ gateway's Collama-compat surface."""
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -73,6 +74,40 @@ def test_every_grouped_tool_has_a_schema():
 
 def test_tool_search_includes_split_registries(ctx):
     assert "notebook_edit" in t_tool_search({"query": "notebook"}, ctx)
+    assert "gh_list_pulls" in t_tool_search({"query": "pull requests"}, ctx)
+
+
+def test_tool_search_understands_a_request_in_words(ctx):
+    """It looked for the whole sentence in each description. A small model asked for "bar chart with
+    rent=900", got nothing, asked for the list of all hundred tools, and gave up after minutes."""
+    ctx.state.update(panels_enabled=True)
+
+    def first(query):
+        lines = t_tool_search({"query": query}, ctx).splitlines()
+        return next(line.split("(")[0] for line in lines if re.match(r"\w+\(", line))
+
+    assert first("bar chart with rent=900, food=420, fun=130") == "show_widget"
+    assert first("search the web for me") == "web_search"
+    assert first("remind me tomorrow") == "reminder_add"
+    assert first("create a github issue") == "gh_create_issue"
+    # How to call it, for a tool that the model was not shown.
+    assert "web_fetch(url, " in t_tool_search({"query": "read a web page"}, ctx)
+    assert "No tool" in t_tool_search({"query": "zzz"}, ctx)
+
+
+def test_tool_search_says_which_tools_are_switched_off(ctx):
+    """They stood in the list like the others, and the call was refused."""
+    found = t_tool_search({"query": "pull requests"}, ctx)
+    assert found.index("GitHub in Settings > Tools") < found.index("gh_list_pulls(")
+    assert "/groups enable github" in found
+    ctx.state.update(tool_groups={"system", "github"})
+    assert "Settings" not in t_tool_search({"query": "pull requests"}, ctx)
+    everything = t_tool_search({}, ctx)
+    assert "gh_list_pulls" in everything.split("Switched off")[0]
+    assert "read_file" not in everything and "Files" in everything and len(everything) < 1500
+    # A chart is drawn by the app's page only.
+    ctx.state.update(tool_groups=None)
+    assert "show_widget" not in t_tool_search({"query": "chart"}, ctx)
 
 
 def test_config_get_model_reports_the_active_runtime_model(tmp_path):
@@ -87,7 +122,6 @@ def test_config_get_model_reports_the_active_runtime_model(tmp_path):
 
     tool_ctx = ToolContext(root=tmp_path, state=Engine.state, engine=Engine())
     assert t_config_get({"key": "model"}, tool_ctx) == "model = openai:active-session-model"
-    assert "gh_list_pulls" in t_tool_search({"query": "pull requests"}, ctx)
 
 
 def test_collama_coding_groups_are_default_enabled():

@@ -111,7 +111,10 @@ the Chrome extension's side panel, a browser tab at `http://localhost:8700`, and
 - **Windows, no Python needed:** download `Cagentic-Setup-<version>.exe` from
   the [releases](https://github.com/Darthness2/Cagentic/releases) (or the
   `cagentic-windows` artifact of the latest *Desktop* workflow run) and run it.
-  It installs for your user only, so it never asks for an administrator.
+  It installs for your user only, so it never asks for an administrator. The
+  installer isn't signed with a certificate Windows knows yet, so Windows may
+  say that it protected your PC: click **More info**, then **Run anyway**.
+  In-app updates don't ask that.
 - **Mac, no Python needed:** download `Cagentic-<version>-mac-apple-silicon.dmg`
   (M1 or later) or `…-mac-intel.dmg` from the releases, open it and drag
   Cagentic to Applications. The app isn't signed by Apple yet, so the first
@@ -141,13 +144,13 @@ Linux desktop without a tray, closing the window quits. If the app won't start,
 its log is `~/.config/cagentic/logs/desktop.log`.
 
 The installed app updates itself, on Windows and on a Mac. It checks GitHub for a new release
-when it opens and every six hours; when there is one, a card in the corner says
+when it opens and every six hours; when there is one, a card in the window says
 **Cagentic 0.2.0 is available** with an **Update and restart** button, which
 downloads the installer (on a Mac, the new app), checks it, installs it and
 reopens Cagentic. A Mac app can only replace itself from the Applications folder
-of an account that can write there; otherwise the card links to the download. **Later** hides the card until the next version; Settings →
-Updates and the tray menu both have **Check for updates**. The installer isn't code-signed, so each release
-is signed with the project's own key instead, and the app runs nothing that
+of an account that can write there; otherwise the card links to the download. **Remind me later** puts it
+off for three days; Settings → Updates and the tray menu both have **Check for updates**. The installer isn't
+code-signed, so each release is signed with the project's own key instead, and the app runs nothing that
 doesn't carry that signature. Releasing is in
 [`packaging/release/README.md`](packaging/release/README.md).
 
@@ -212,63 +215,62 @@ Persistent reminders work the same way but live in `~/.config/cagentic/reminders
 ```
 › remind me to renew my passport in 2 weeks
   → Added reminder  renew my passport @ in 2 weeks
-    ✓ added: [ ] r1a2b3c4d  renew my passport  (in 14d)
+    ✓ the reminder is set: renew my passport (on Friday 8 January at 17:27)
 ```
+
+Times are read the way people say them, in English, German and Turkish: "tomorrow at 9", "every weekday at 8:30", "morgen um 9", "yarın 9'da". What isn't clear is asked back, never guessed. Reminders ring while the desktop app is running, also in the tray, and one that was missed comes when the app is back, with the time it was due.
 
 When you launch Cagentic, overdue reminders are surfaced in the greeting so they don't get lost.
 
 ## Configuring MCP servers
 
-[Model Context Protocol](https://modelcontextprotocol.io/) servers let Cagentic talk to outside services. Add them under `mcp.servers` in `~/.config/cagentic/config.json`:
+[Model Context Protocol](https://modelcontextprotocol.io/) servers let Cagentic talk to outside services. A server's own page usually shows a block that starts with `"mcpServers"`, for Claude Desktop, Cursor or VS Code. Paste it into **Settings > Tools > MCP servers** in the app, with your own key in it. Settings also shows how each server is doing, and has its switch.
+
+Or put the block into `~/.config/cagentic/config.json` as it is (on Windows: `%USERPROFILE%\.config\cagentic\config.json`). It counts at once, without a restart:
 
 ```json
 {
-  "mcp": {
-    "servers": {
-      "notion": {
-        "command": ["npx", "-y", "@notionhq/notion-mcp-server"],
-        "env": {"NOTION_TOKEN": "secret_xxxxxxxxxxxx"},
-        "enabled": true
-      },
-      "gdrive": {
-        "command": ["npx", "-y", "@modelcontextprotocol/server-gdrive"],
-        "env": {},
-        "enabled": true
-      },
-      "slack": {
-        "command": ["npx", "-y", "@modelcontextprotocol/server-slack"],
-        "env": {
-          "SLACK_BOT_TOKEN": "xoxb-...",
-          "SLACK_TEAM_ID": "T..."
-        },
-        "enabled": true
-      }
+  "mcpServers": {
+    "notion": {
+      "command": "npx",
+      "args": ["-y", "@notionhq/notion-mcp-server"],
+      "env": {"NOTION_TOKEN": "secret_xxxxxxxxxxxx"}
+    },
+    "hosted": {
+      "url": "https://example.com/mcp",
+      "headers": {"Authorization": "Bearer ..."}
     }
   }
 }
 ```
 
-Then in the REPL:
+Servers can also stand under `mcp.servers`, where older versions had them. `"enabled": false` or `"disabled": true` switches one off, and `${NAME}` takes a value from the environment.
+
+Then ask for something the server can do, or look at it first:
 
 ```
-› /mcp                          # list configured servers
-› /mcp notion                   # list the tools notion exposes
+› /mcp                          # the servers and how each one is doing
+› /mcp notion                   # start notion and list its tools
 › summarize the last 5 docs I touched in google drive
-  → Listed MCP tools  gdrive
-  → Called a connected service  gdrive/search …
 ```
 
-Cagentic launches each server as a subprocess on first use and keeps a long-lived JSON-RPC connection going. Tokens in `env` are redacted when `/config` prints them.
+A server starts when it is first needed. With `npx` or `uvx` in front, the first start downloads it, which can take a few minutes. Every call to a tool asks first, with what will be sent. Only add servers you trust: each one is a program that runs on your computer, or a service that gets what is sent to it. `/config` and the model see that a server is set up, never its keys.
 
 ## Slash commands
 
 ### Personal
 | | |
 |---|---|
+| `/memory` | what Cagentic knows about you (`/memory all`: in every folder) |
+| `/memory edit <id> <text>` | correct one memory |
+| `/memory forget <id>` | remove one |
+| `/memory undo` | take back the last thing this chat did to a memory or skill |
+| `/memory learn on\|off` | whether it learns from your chats while you are away |
+| `/memory clear` | forget everything (asks first) |
 | `/notes` | list saved notes |
 | `/note <name>` | show one note |
 | `/remind` | list active reminders |
-| `/remind add <text>` | add one (use `text @ in 2h` for time) |
+| `/remind add <text>` | add one (`text @ in 2h` or `text @ tomorrow 9am` rings then) |
 | `/remind done <id>` | mark done |
 | `/remind delete <id>` | delete |
 | `/remind all` | include completed reminders |
@@ -278,8 +280,8 @@ Cagentic launches each server as a subprocess on first use and keeps a long-live
 ### MCP, browser & web
 | | |
 |---|---|
-| `/mcp` | list configured MCP servers |
-| `/mcp <server>` | list tools on that server |
+| `/mcp` | the MCP servers and how each one is doing |
+| `/mcp <server>` | start that server and list its tools |
 | `/browser` | Chrome extension status + setup steps |
 | `/token` | pair a phone with the desktop app (`/token off` to cancel) |
 
@@ -310,18 +312,20 @@ Cagentic launches each server as a subprocess on first use and keeps a long-live
 | | |
 |---|---|
 | `/tools` | list every tool the model can call |
-| `/groups [enable\|disable <name>]` | manage which tool groups are sent (default: files, web, mcp, shell, tasks, interaction, planning, system, coding, workspace, git, subagent, widgets; opt-in: life, browser, notes, reminders, teams, github) |
+| `/groups [enable\|disable <name>]` | manage which tool groups are sent (default: files, web, mcp, shell, tasks, interaction, planning, system, coding, workspace, git, subagent, memory, reminders, widgets; opt-in: life, browser, notes, teams, github) |
 | `/plan on\|off` | read-only mode |
 | `/effort low\|medium\|high` | how hard the model works per turn |
 | `/todo [add <text>\|done <n>\|clear]` | manage the per-session todo list |
-| `/yolo [on\|off]` | toggle auto-approve for tool calls |
+| `/yolo [on\|off]` | act without asking first |
 
 ### System
 | | |
 |---|---|
 | `/diag` | model / workspace / tools / MCP / data status |
 | `/model [name]`, `/models` | switch / list models |
-| `/host [url]` | switch Ollama host |
+| `/pull [name]` | download a model, or see which suit this computer |
+| `/load [name]`, `/unload [name]` | put a model in memory before the first message / free the memory it takes up |
+| `/host [address]` | show or change where Ollama runs |
 | `/config`, `/set <key> <value>` | view / edit saved config |
 | `/login github` | save a GitHub PAT using a hidden prompt |
 | `/login openai` | save an OpenAI API key using a hidden prompt |
@@ -358,20 +362,21 @@ Just point Cagentic at the file — *"summarize ~/Downloads/lease.pdf"* or *"wha
 
 ## Controlling your browser
 
-Cagentic ships with a companion Chrome extension (in the `extension/` folder). Once it's loaded, the assistant can see and act in your real browser — read the page you're on, open tabs, follow links, fill in forms.
+Cagentic comes with a companion extension for Chrome (Edge and other browsers built on Chromium take it as well). Once it's added, the assistant can see and act in your real browser, signed in as you are there: read the page you're on, open tabs, follow links, fill in forms.
 
-**How it works:** Cagentic runs a tiny HTTP server bound to `127.0.0.1`. The extension long-polls it for commands, runs them with Chrome's own APIs, and posts results back. Nothing is exposed beyond localhost, and every action that changes anything (open/navigate/click/fill/eval/close) asks for your approval first — only reads (`browser_read`, `browser_tabs`) go through unprompted.
-
-**Install the extension** (one time):
+**Connect Chrome** (one time): switch on **Browser** under Settings > Tools in the app, or run `/browser` in the terminal. Both show these steps with the folder to use, and tell you when it worked:
 
 1. Open `chrome://extensions`
-2. Turn on **Developer mode** (top-right)
-3. Click **Load unpacked** and select the `extension/` folder in this repo
-4. That's it — the extension connects automatically whenever Cagentic is running
+2. Switch on **Developer mode**, and leave it on
+3. Press **Load unpacked** and choose the folder that Cagentic shows
 
-Run `/browser` in the REPL any time to check the connection or get the exact folder path. Then just ask: *"what's on this page?"*, *"open my email"*, *"click the login button"*, *"fill the search box with "weekend trips" and submit"*.
+The folder is a copy of the extension in Cagentic's settings folder, with its key already in it. It connects by itself whenever Cagentic is running, and is updated along with Cagentic. In the terminal, `/groups enable browser` gives the model the browser tools, which are off at first.
 
-Browser tools include `browser_status`, `browser_tabs`, `browser_read`, `browser_open`, `browser_navigate`, `browser_click`, `browser_fill`, `browser_screenshot`, `browser_links`, `browser_download`, `browser_eval`, and `browser_close`. The bridge port is configurable (`browser.port` in config, default `8765`); set the matching port in the extension's popup if you change it.
+Then just ask: *"what's on this page?"*, *"open my email"*, *"click the login button"*, *"fill the search box with "weekend trips" and submit"*. The extension's button in Chrome shows whether it is connected and what it did last, lets you block sites, and opens a **side panel** with your chat beside the page: **Add page** there puts the page, or what you selected on it, into your message.
+
+**How it works:** Cagentic runs a tiny HTTP server bound to `127.0.0.1`. The extension long-polls it for commands, runs them with Chrome's own APIs, and posts results back. Nothing is exposed beyond localhost, and every action that changes anything (open/navigate/click/fill/eval/close) asks for your approval first; only reads (`browser_read`, `browser_tabs`) go through unprompted. The app and any terminals you have open share one browser: it goes to whichever you asked last.
+
+Browser tools include `browser_status`, `browser_tabs`, `browser_read`, `browser_open`, `browser_navigate`, `browser_click`, `browser_fill`, `browser_screenshot`, `browser_links`, `browser_download`, `browser_eval`, and `browser_close`. The bridge's port is `browser.port` in the config (default `8765`). When another program has it, Cagentic takes a free one, and the extension finds it by itself.
 
 ## The gateway — the desktop app
 
@@ -429,13 +434,17 @@ Drop a `.cagentic/` directory in a repo and check it in:
     skills/*.md           project skills, which beat your global ones
 ```
 
-A command file becomes a slash command named after the file, with `$ARGUMENTS`
-substituted (and appended if the template doesn't mention it). It shows up in
-`/help` under "this project". Built-in commands always win, so a repo can't
-redefine `/quit`.
+A command file becomes a slash command named after the file, in the app and in the
+terminal: `Release notes.md` is `/release-notes`. What you type after the name takes the
+place of `$ARGUMENTS`, or goes at the end if the file doesn't mention it. `/` lists the
+folder's commands with Cagentic's own, and so does `/help`. Built-in commands always win,
+so a repo can't redefine `/quit`.
 
-`/init` writes an `AGENTS.md` describing the project — it's read back into
-every future session.
+`/init` writes an `AGENTS.md` describing the project, and every chat in the folder
+gets it. So does a `CAGENTIC.md`, and a `CLAUDE.md` where there is neither, in the
+folder itself or in one above it up to your home. An edit counts from your next
+message on. `/context`, `/diag` and the context ring in the app name the files that
+apply, and how much of a long one the model has room for.
 
 ### Undoing work
 
@@ -461,15 +470,18 @@ Calendars can synchronize directly:
 
 - **iCalendar feeds** (`https://…/*.ics` or `webcal://…`) import events from Google Calendar, Outlook, Apple Calendar, and other products that expose a subscription URL.
 - **CalDAV** connects to standards-compatible providers for import-only, publish-only, or two-way event sync.
-- **Export .ics** in Planner exports the local Cagentic calendar for transfer or subscription elsewhere.
 
 Calendar connections can refresh automatically in the background. Connector credentials are stored only in the local SQLite database, whose files are restricted to the current OS user, and credential fields are never returned by gateway APIs.
 
 The unified inbox combines manual capture with standards-based IMAP ingestion. Email sync imports unread message headers—sender, subject, date, message ID, and size metadata—without downloading message bodies or attachments. Read, done, archived, priority, and snooze state remain local and survive provider refreshes.
 
-Proactive routines put useful work on a local schedule: daily planning, inbox triage, weekly review, or a custom prompt. A routine runs through the same agent loop as chat, unattended, so it can act as well as summarize — but with a fixed toolset chosen for nobody watching: it reads your local goals, calendar, inbox, reminders, notes and chats, and may only make *additive* local changes (save or append a note, add a reminder, block calendar time, capture an inbox item). No deletes or overwrites, no shell, files, browser, MCP, web, or routine edits, and your yolo and approval settings are not inherited — synced email is other people's text, and a fetch is an exfiltration channel once it is in the context. Every change a routine makes is listed in its notification. To give routines more, list extra tool names under `proactive.routine_tools` in `config.json`; those run without asking. A routine scheduled while you are mid-chat waits for the turn to finish, and if the model is unavailable it falls back to a deterministic local briefing. Results go to the notification center.
+Routines do something by themselves at set times. Ask for one in a chat: "every weekday at 8, plan my day", "every Monday at 9, give me the news about space". The result comes as a notification and is kept in a chat of the routine's own, so you can answer it. Making them is part of "Goals and calendar" in **Settings > Tools**, which is off until you turn it on. **Settings > Notifications** lists them, with when each runs next, how the last run went, and buttons to run it now, stop it, switch it off or delete it.
 
-The proactive monitor also watches for overdue deadlines, events starting soon, schedule conflicts, and goals at risk. Alerts are durable and deduplicated, and can optionally be delivered as native desktop notifications (macOS, Linux via `notify-send`, and Windows toasts through the built-in Windows PowerShell, shown under its name). Both monitoring and desktop delivery can be disabled in Settings.
+- A routine runs unattended, so it has a fixed set of tools: it reads your goals, calendar, inbox, reminders, notes and chats, and may only *add* (save or append a note, add a reminder, block calendar time, capture an inbox item). No deletes or overwrites, no shell, files, browser, MCP or routine edits, and your yolo and approval settings are not inherited. What it changed is listed in the result. To give routines more, list extra tool names under `proactive.routine_tools` in `config.json`; those run without asking.
+- One that needs the internet gets web search and web pages *instead of* all that. It is shown nothing of yours, because a page it reads could tell it to send that somewhere. Creating one always asks you first.
+- On a local model it waits until nothing was said for three minutes, and a message you send while it runs goes first. If it can't run (Ollama isn't up yet), it is tried again for twenty minutes, and then you are told why. One that was missed because Cagentic was closed runs once when it is back, as long as that is nearer than its next time.
+
+Cagentic also tells you about reminders when they are due, events 15 minutes before they start, events that overlap, and goals in the last week before their date. Each comes once: as a notification of your system (on Linux via `notify-send`; on Windows a click on it opens Cagentic), and at the bell in the window, which is there as long as something waits. In the desktop app you also hear it when a reply stands still until you allow or answer something and you are in another window. Both the watching and the system notifications can be switched off in **Settings > Notifications**.
 
 The frontend is shipped as package assets rather than embedded in Python. API chat requests may include a saved session `id`; those sessions run through isolated actors with separate engines, message buffers, workspace boundaries, repository defaults, and locks.
 
@@ -553,7 +565,7 @@ without cursor-control escapes.
 
 Cagentic ships with its own character: warm, attentive, unflappable — the friend who keeps your calendar straight and remembers the small things, with a light dry humor and no lecturing. It takes action instead of narrating.
 
-You can amend it for a given workspace by dropping a `CAGENTIC.md` or `AGENTS.md` in any parent directory, or attach a skill from `~/.config/cagentic/skills/`. Tell it your name with `/name` (or `cagentic --name Alex`) and it'll use it naturally.
+You can amend it for a given workspace by dropping a `CAGENTIC.md` or `AGENTS.md` in it or in a folder above it, or attach a skill from `~/.config/cagentic/skills/`. Tell it your name with `/name` (or `cagentic --name Alex`) and it'll use it naturally.
 
 ## Cloud providers (OpenAI & Anthropic)
 

@@ -6,6 +6,7 @@ error, twice over, with advice (update, or another download) that couldn't have 
 
 import json
 import struct
+import threading
 import time
 
 import pytest
@@ -15,6 +16,7 @@ from cagentic.ollama_client import (
     CANT_RUN,
     PROBE_MODEL,
     OllamaClient,
+    OllamaError,
     _error_text,
     _explain_http_error,
     explain_unknown_architecture,
@@ -70,10 +72,13 @@ class _Ollama:
 
     def __init__(self, knows=("llama",), version=(0, 40, 25)):
         self.knows, self._version = knows, version
-        self.tries, self.deleted = 0, []
+        self.tries, self.deleted, self.inside = 0, [], []
 
     def version(self):
         return self._version
+
+    def loaded_models(self, strict, timeout):
+        return [{"name": name} for name in self.inside]
 
     def put_blob(self, _digest, data):
         assert data.startswith(b"GGUF") and len(data) < 200
@@ -108,6 +113,62 @@ def test_ollama_is_asked_once_per_version():
     assert old.tries == 2 and old.deleted == [PROBE_MODEL] * 2
     # An update may bring support, so the old answer doesn't outlive it.
     assert ollama_support.can_run(_Ollama(("dory2",), (0, 41, 0)), "dory2") is True
+
+
+def test_a_test_model_that_was_left_behind_is_deleted():
+    # Ollama was ended while it was asked. `ollama list` showed "cagentic-architecture-check" from
+    # then on, among the person's own models.
+    class Ended(_Ollama):
+        def delete_model(self, name):
+            raise OllamaError("Ollama isn't running.")
+
+    ollama_support.can_run(Ended(), "dory2")
+    ollama_support.known_kinds(Ended())  # it still can't
+    ollama = _Ollama()
+    ollama_support.known_kinds(ollama)
+    ollama_support.known_kinds(ollama)
+    assert ollama.deleted == [PROBE_MODEL]  # once, and never without a reason
+
+
+@pytest.mark.parametrize(
+    "told, inside, asks",
+    [
+        ("", 0, True),
+        ("", 1, True),
+        ("", 3, False),  # as many as Ollama keeps by itself
+        ("0", 1, True),
+        ("1", 0, True),
+        ("1", 1, False),
+        ("4", 3, True),
+    ],
+)
+def test_asking_costs_no_loaded_model_its_place(monkeypatch, told, inside, asks):
+    # With OLLAMA_MAX_LOADED_MODELS=1, Ollama 0.40.25 freed the 36 GB model somebody was chatting
+    # with for a test file of fifty bytes, because they had opened a repository on Hugging Face.
+    monkeypatch.setenv("OLLAMA_MAX_LOADED_MODELS", told)
+    ollama = _Ollama()
+    ollama.inside = [f"model-{n}" for n in range(inside)]
+    assert ollama_support.can_run(ollama, "dory2") is (False if asks else None)
+    assert ollama.tries == asks
+    ollama.inside = []  # what couldn't be asked isn't taken for an answer
+    assert ollama_support.can_run(ollama, "dory2") is False
+
+
+def test_what_another_computers_ollama_keeps_is_not_known(monkeypatch):
+    monkeypatch.setenv("OLLAMA_MAX_LOADED_MODELS", "4")
+    ollama = _Ollama()
+    ollama.host, ollama.inside = "http://192.168.1.20:11434", ["one"]
+    assert ollama_support.can_run(ollama, "dory2") is None and not ollama.tries
+
+
+def test_an_answer_about_another_file_is_no_answer():
+    # The app and a terminal asked at the same moment, under the same test name.
+    class Shared(_Ollama):
+        def load_error(self, _name, _options):
+            return "error loading model: unknown model architecture: 'dory2'"
+
+    assert ollama_support.can_run(Shared(), "llama") is None
+    assert ollama_support.can_run(Shared(), "dory2") is False
 
 
 def test_an_unclear_answer_never_blocks_a_model():
@@ -282,7 +343,7 @@ def test_the_architecture_comes_from_hugging_face(monkeypatch):
 
     def get(path, params=None):
         asked.append(path)
-        return {"gguf": {"architecture": "dory2"}}
+        return {"gguf": {"architecture": "dory2", "context_length": 262144}}
 
     model_hub.clear_cache()
     monkeypatch.setattr(model_hub, "_hf_get", get)
@@ -301,7 +362,7 @@ def _gguf_start(architecture):
     return head + struct.pack("<I", 8) + text(architecture) + text("general.name")
 
 
-@pytest.mark.parametrize("reported", ["dflash", "clip", "controlvector", ""])
+@pytest.mark.parametrize("reported", ["dflash", "clip", "controlvector", "deepseek4-vision", ""])
 def test_the_architecture_is_the_models_not_that_of_a_file_beside_it(monkeypatch, reported):
     # Hugging Face looks at one file of a repository, often the first. For
     # prism-ml/Ternary-Bonsai-2-9B-gguf (2.8 million downloads) that is a draft head, so all
@@ -325,3 +386,90 @@ def test_the_architecture_is_the_models_not_that_of_a_file_beside_it(monkeypatch
     assert model_hub.architecture("hf.co/prism/Bonsai-gguf:Q2_0") == "qwen35"
     assert len(read) == 1 and "DFlash" not in read[0][1]
     model_hub.clear_cache()
+
+
+# -- in every list -----------------------------------------------------------------------------
+
+
+@pytest.fixture
+def lists(monkeypatch, tmp_path):
+    """The menu, the Installed tab and the settings of an app beside an Ollama with four models."""
+    from cagentic import gateway as gateway_module
+    from cagentic import providers
+    from cagentic.agent import Agent
+    from cagentic.gateway import Gateway
+
+    def row(name, digest, family="llama"):
+        return {"name": name, "size": 10**9, "digest": digest, "details": {"family": family}}
+
+    class Lists:
+        rows = [
+            row("qwen3:8b", "sha256:a", "qwen3"),
+            row("dory9:7b", "sha256:b"),
+            row("copy-of-it:latest", "sha256:b"),
+            row("hf.co/a/new-GGUF:Q4_K_M", "sha256:c", "dory2"),
+        ]
+        version = (0, 40, 25)
+        asked: list[str] = []
+
+        def menu(self) -> dict[str, str]:
+            groups = self.gateway.model_catalog()["groups"]
+            return {m["spec"]: m["unsupported"] for g in groups for m in g["models"]}
+
+        def tab(self) -> dict[str, str]:
+            return {m["name"]: m["unsupported"] for m in self.gateway.installed_models()["models"]}
+
+    lists = Lists()
+    lists.asked = []
+
+    def probe(_client, architecture):
+        lists.asked.append(architecture)
+        return architecture != "dory2"
+
+    monkeypatch.setattr(ollama_support, "_probe", probe)
+    monkeypatch.setattr(gateway_module, "_warm_model_cache", lambda _cfg: None)
+    monkeypatch.setattr(providers, "_MODEL_CACHE", {})
+    monkeypatch.setattr(providers, "_OLLAMA_LIST", ("", None))
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda _self: list(lists.rows))
+    monkeypatch.setattr(OllamaClient, "version", lambda _self: lists.version)
+    monkeypatch.setattr("cagentic.local_models.installed", lambda *_a, **_k: [])
+    lists.client = OllamaClient()
+    agent = Agent(lists.client, "qwen3:8b", tmp_path)
+    lists.gateway = Gateway(agent, {"gateway": {"port": 19571}}, port=19571)
+    return lists
+
+
+def test_every_list_says_what_ollama_cannot_run(lists):
+    # The check after the download had found out, and one line further up, in the menu and on the
+    # Installed tab, the same model was offered with "Use". After a restart nothing said it.
+    why = f"{CANT_RUN}: it is built in a new way."
+    ollama_support.remember_failure(lists.client, "dory9:7b", why)
+    known = {"qwen3:8b": "", "dory9:7b": why, "copy-of-it:latest": why}
+    hub = "hf.co/a/new-GGUF:Q4_K_M"
+    # The menu asks Ollama nothing that could take time; the tab does, and then both know.
+    assert lists.menu() == {**known, hub: ""}
+    assert lists.asked == []
+    assert lists.tab() == {**known, hub: explain_unknown_architecture("dory2")}
+    assert lists.menu() == lists.tab()
+    assert lists.asked == ["dory2"]
+    # A repaired file under the same name doesn't pay for the old one.
+    lists.rows[1] = {**lists.rows[1], "digest": "sha256:new"}
+    assert lists.menu()["dory9:7b"] == "" and lists.menu()["copy-of-it:latest"] == why
+    # An update of Ollama may bring what was missing.
+    lists.version = (0, 41, 0)
+    assert set(lists.menu().values()) == {""}
+
+
+def test_a_busy_ollama_does_not_hold_up_the_lists(lists, monkeypatch):
+    # Asked what it can run, Ollama answers after the model it is loading: minutes for a big one.
+    # The Installed tab waited for that, and everything else that wanted to know after it.
+    release = threading.Event()
+    monkeypatch.setattr(ollama_support, "_probe", lambda *_a: release.wait(10))
+    lists.gateway.ASK_WHAT_RUNS = 0.2
+    try:
+        began = time.monotonic()
+        assert set(lists.tab().values()) == {""}
+        assert set(lists.menu().values()) == {""}
+        assert time.monotonic() - began < 2
+    finally:
+        release.set()

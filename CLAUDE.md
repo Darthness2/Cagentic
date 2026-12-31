@@ -125,7 +125,9 @@ front end is a renderer of that stream:
   Cocoa loop (pystray `run_detached`; never `icon.stop()` there, it stops that
   loop). Everything else Mac-only — Cmd+Q vs the close button, Dock reopen, the
   Dock icon while hidden, the `/usr/local/bin/cagentic` link — is in
-  `desktop_macos.py`, the only module allowed to import PyObjC.
+  `desktop_macos.py`, the only module allowed to import PyObjC. Its Windows counterpart is
+  `desktop_windows.py` (where the window opens, the page's right click and zoom, the tray icon after
+  sign-in, no sleep in the middle of work).
   `updater.py` is the auto-update (signed `latest.json` on each release, verified
   with the pure-Python `ed25519.py` against `update_key.pub`); its card is
   `desktop_assets/update.js`, injected by the shell so it doesn't touch the
@@ -137,13 +139,32 @@ front end is a renderer of that stream:
   terminal CLI as `cagentic.com` beside `Cagentic.exe` (same script, same
   `_internal`, `{app}` on the user's PATH), so one update moves both; an open CLI
   session holds the `CagenticCliRunning` mutex and the updater waits for it.
-- `extension/` is a client of the gateway's HTTP+SSE surface, not a separate
-  loop. A change to the SSE payload shape can break it silently — it isn't
-  covered by pytest. (So was the iOS app, shelved off `main` at the commit
-  after 2378967; restore it with `git checkout 2378967 -- iOS`.)
+- `extension/` talks to `browser.py`, and its side panel shows the gateway's page. It is covered by
+  `tests/e2e/test_extension.py`, which loads it into a real Chromium. (The iOS app is shelved off
+  `main` at the commit after 2378967; restore it with `git checkout 2378967 -- iOS`.)
 
 Adding an event kind means touching `EventKind`, `agent.render_event`, and the
 gateway's SSE mapping together.
+
+A reply belongs to the gateway, not to the page that asked for it. The turn runs on a thread of its
+own and writes to a `replies.Reply`; pages read that from any event on (`/api/chat/events`), so a
+reload, a second window or another chat never ends it. Every chat in memory is a `gateway._Chat`
+(session, engine, model, lock, reply), and `Gateway.session` and `Gateway.engine` are only the shown
+one: code that is about one chat takes its entry. A page can come in late and then reads everything
+from the start, so an event has to be right when it is read twice, and what a page draws at the end
+of a turn must be in an event or in the saved chat (`versions` for the arrows, for example).
+
+Thinking and answer are two channels from the client to the screen (`thinking` and `delta`, saved
+as `thinking` beside `content`). `reasoning.py` is the only place that reads `<think>` tags, for
+models that write them into their answer and for old chats; nothing else may cut them out again.
+Thoughts that go round (`reasoning.in_circles`: one passage, letter by letter, again and again) end
+the request, and the rest of that turn goes without. An answer is never judged that way.
+A reply that was stopped, failed or cut off keeps what was written and says so in `ending`
+(`{how, text, code?}`, the codes are `ollama_client.ERROR_CODES`) on its last message, so it looks
+the same live and when the chat is opened again. Every user message has an `_id`: edits,
+regenerations and a queue name the message by it, never by a position. What an edit or a regenerate
+takes out of the chat stays with the message that took its place (`versions.py`, the "2/3" with two
+arrows), so nothing that rewrites a chat may drop `_versions`.
 
 ### State and permissions
 
@@ -167,6 +188,9 @@ intended ordering survives. One exception to "read-only never asks":
 `web_fetch` to an address that no user or tool message showed, once anything
 has been read, asks (`permissions.fetch_is_novel`), because a composed URL can
 carry what the model read out of the machine. Such a call also runs serially.
+
+In the app `yolo` is "Act without asking": `Gateway._act_without_asking` never saves it as on, so it
+ends with the process, and the page shows it in the header for as long as it lasts.
 
 Because the terminal resolver identifies "the engine that owns the tty", a tool
 that needs stdin (`ask_user_question`) must check for it — the gateway's engine
@@ -207,13 +231,21 @@ system depends on:
 - Path arguments go through `_resolve_contained()`; ids that become filenames
   go through a validator (see `tasks._safe_id`).
 - Images (`browser_screenshot`) travel via `ctx.pending_images`.
+- Which groups are on is `tools.active_groups()`, never `state.tool_groups` read directly (None
+  there means the defaults). Their names on the page and in what the model is told are
+  `tool_labels.GROUP_LABELS`.
+
+The tools stand on leaves that hold what went wrong before: `text_files.py` (a file keeps its
+encoding, byte order mark and line ends), `documents.py` (Office and PDF), `search.py` (glob and
+grep, the same with and without ripgrep), `processes.py`, `web.py` and `web_text.py` (a page as the
+article a person reads; every hop checked, every wait with an end).
 
 **Every tool call the model emits must get exactly one result.** The assistant
 message records all of them, and OpenAI and Anthropic both reject an unanswered
 one with a 400 on the *next* request — which poisons the conversation rather
 than skipping a call. If the engine declines to run a call (loop guard, early
 abort), it still records a synthetic result (`_record_unrun_call`). Compaction
-has the same duty: `snip_compact` must never drop a `tool` message.
+has the same duty: a view must never hold a call without its result.
 
 ### Providers
 
@@ -230,14 +262,15 @@ persists the fact per-model in config.
 
 ### Context, tokens, effort
 
-`services/compact.py` — `manage_context()` runs before every turn: snip thinking,
-collapse, then bulletize older history behind a boundary marker (stripped in
-`normalize_messages_for_api`). `token_count.py` counts provider-aware with a
-deterministic fallback. The **effort dial** (`/effort`, `/api/effort`) steers how
-hard the model works by injecting a system-prompt section — local models have no
-native reasoning knob. Thresholds (`COMPACT_TOKENS`, `COMPACT_KEEP_RECENT`,
-`LOOP_THRESHOLD`) are constants at the top of `engine.py`, commented with why
-they were retuned; read those before changing them.
+`services/compact.py` — `manage_context()` runs before **every request**, not once per turn, and
+never changes the chat: `engine.messages` is what was said and what is saved, `view()` is what the
+model is sent (a `<<COMPACT_SUMMARY>>` message in place of the older ones). Nothing that changes from
+turn to turn goes into the system prompt, or a local model reads the whole chat again.
+`token_count.py` counts provider-aware with a deterministic fallback. The **effort dial**
+(`/effort`, `/api/effort`) steers how hard the model works by injecting a system-prompt section —
+local models have no native reasoning knob. Thresholds (`COMPACT_TOKENS`, `LOOP_THRESHOLD`) are
+constants at the top of `engine.py`, commented with why they were retuned; read those before
+changing them.
 
 ### Staying resident
 
@@ -258,6 +291,12 @@ sessions, projects, reminders and tasks still write their JSON files *and* mirro
 into SQLite, so a downgrade doesn't lose data. The newer subsystems
 (`personal_os`, `inbox`, `routines`, `proactive`) are SQLite-only, each owning a
 namespace (`os_goals`, `os_events`, …).
+
+A damaged or emptied database is put aside and built again from the newest good daily backup, what
+can still be read of it and the chat files; `storage.problem()` tells the person. On a full or
+read-only disk everything still opens. Change a stored record with `storage.edit` (one
+transaction): the app and a terminal write at the same time. For chats, `sessions.save()` compares
+with what its copy was read from and joins the two.
 
 Mind the import graph, which has bitten this repo:
 
@@ -302,23 +341,33 @@ group is on. `skills.py` writes skills as `skills/<name>/SKILL.md` with
 `author: cagentic` front matter and archives every overwrite to
 `skills/.history/`. `permissions.SELF_MANAGED` lets `memory` and `skill_save`
 (own skills in the user folder only) run without a prompt, but never in dry
-run, under ask-all, or for a headless resolver. `learn.py` is the background
-pass the engine starts after turns and on `reset()`/`load_messages()`; it sees
-user and assistant text only, never tool output, so content the agent *read*
-can't become a memory. Sub-agents and routines set `engine.learning = False`.
+run, under ask-all, or for a headless resolver. A skill's steps come as the tool's result, so using
+one doesn't change the system prompt.
+
+`learn.py` reads a chat once nobody needs the model: a finished turn is noted
+(`Learner.note_turn`), and `learn.passes` reads what is on the list after `QUIET_SECONDS` without a
+message, only with the model that is in memory, without reasoning, and ends the moment somebody
+writes. It keeps only what the person typed, never tool output, so content the agent *read* can't
+become a memory. Sub-agents and routines set `engine.learning = False`.
 
 ### The personal-OS layer
+
+Every time a person or a model says goes through `when.parse()` (one moment) or `when.parse_repeat()`
+(days of the week), which answer None unless they understood all of it. A tool refuses such a time:
+saved without one, a reminder never rings. `when.say()` is how a time is told, everywhere.
 
 `personal_os.py` (goals, calendar events, deadlines) backs the agent's `life`
 tool group. It used to also back a gateway dashboard; that dashboard and its
 ~25 `/api/os/*` routes were removed, so the *only* way in is now the tools —
 which means a change here shows up in chat, with nothing to keep in sync.
 `capabilities.py` went with it (it existed to build the architecture map for
-the dashboard's Skills page). Around it: `proactive.py` (background monitoring +
-notification inbox), `routines.py` (user-defined scheduled routines evaluated
-locally — `Gateway._run_proactive_routine` runs them through
-`routine_agent.py`, an unattended engine turn with a fixed allow-list of local
-reads and additive writes enforced by `AppState.tool_allowlist`), `integrations.py`
+the dashboard's Skills page). Around it: `proactive.py` (what Cagentic says by itself: one notice per
+thing, once and on time; the bell in the header shows them through `/api/notices`, and Settings >
+Notifications lists reminders and routines through `/api/planned`), `routines.py` (user-defined
+scheduled routines evaluated locally — `Gateway._run_proactive_routine` runs them through
+`routine_agent.py`, an unattended engine turn (`state.unattended`) with a fixed allow-list of local
+reads and additive writes enforced by `AppState.tool_allowlist`; a routine with `web=true` gets the
+web tools instead and nothing personal), `integrations.py`
 (read-only iCalendar / CalDAV — open standards, no vendor SDKs), and
 `inbox.py` (local capture + standards-based email ingestion).
 
@@ -358,15 +407,27 @@ after) and caches the answer per Ollama version. Anything but a clear no must le
 `model_memory.py` is the other half: loading a model into memory and freeing it
 (`/api/models/load`, `/unload`, `/loaded`). What is loaded is always Ollama's `/api/ps`
 answer; only the in-between states are kept there. A load must send the same `load`
-dials as a chat, or the next message reloads the model.
+dials as a chat, or the next message reloads the model. Two loads that somebody waits for go in the
+order of `model_memory.turns`, never by the clock. `ollama_client._Use` tells from the time Ollama
+will free a model whether another program has used it since; quitting leaves such a model alone.
+
+Which model answers has one rule per question. `Gateway._why_not(spec)`: can this one be chosen, and
+if not, why, as a sentence. `Gateway.default_model`: what new chats begin with, the person's own last
+pick in the app, a terminal or Settings, and all that `config["model"]` ever holds; the open chat's
+model is another thing. `Gateway._model_after`: who comes next when that one is deleted, never a cloud
+model. On the page `modelNamed()` is what the header names and `choiceTaken()` what a message waits for.
+What is known about a cloud key is `providers.check_cloud`'s to say. The terminal has the same list and
+names through `model_choice.py`, and downloads and loads through `terminal_models.Engines`.
 
 A message brings its model into memory as a step of its own, before the first request of the turn
 (`Gateway._bring_in_model`, called by the engine through `get_ready`), so the page can say so and
 Stop can end it. `hang_up.py` is how another thread ends a request: `requests` can't be
-interrupted, and Ollama drops a load only when the connection goes. Whatever nobody is waiting for
-(the learning pass, routines, helpers) never pushes a model out and gives way to a message
-(`Gateway._errand`). Every request to this computer goes through `loopback.py`: no proxy, and no
-two seconds per request on Windows for `localhost`.
+interrupted, and Ollama drops a load only when the connection goes. A turn runs under one
+`hang_up.Call`, so Stop reaches whatever it is doing: a request, a load, a command, a page. What
+nobody is waiting for never pushes a model out and gives way to a message (`Gateway._go_first`):
+routines and helpers are `hang_up.Errand`s (`Gateway._errand`), and a learning pass just ends. Every
+request to this computer goes through `loopback.py`: no proxy, and no two seconds per request on
+Windows for `localhost`.
 
 ### Two local engines, one list
 
@@ -400,7 +461,7 @@ because the HTTP API has no public route for them. Rules that matter:
 - Its context window is what it reports per model, never `ollama.num_ctx`. A model left on its
   automatic size (the largest that fits anywhere, very slow) is limited to `MAX_CONTEXT` before its
   first use, in `Engine.limit_context`; a size chosen in Magnitude stays.
-- Its speed estimates run high (161 tokens/s promised, 58 measured), so the page says "up to".
+- Its speed estimates run high (161 tokens/s promised, 58 measured), so nothing we show uses them.
 
 ### Sub-agents and teams
 
@@ -414,10 +475,18 @@ group.
 ### Workspaces, the browser bridge, and discovery
 
 `workspaces.py` enforces canonical, allow-listed workspace roots (the gateway can
-switch directories, so this is a real boundary). `browser.py` runs an HTTP server
+switch directories, so this is a real boundary). The one way past the list is Settings > General >
+Folder: the desktop shell opens the system's own folder window and hands the pick to
+`Gateway.choose_workspace`, which no HTTP route reaches. `browser.py` runs an HTTP server
 bound to `127.0.0.1` that the unpacked `extension/` long-polls; reads are
-unprompted, anything that acts goes through the permission gate. The gateway
+unprompted, anything that acts goes through the permission gate. Get the bridge from
+`browser.bridge_of()`. Chrome loads the extension from a copy in the config folder
+(`place_extension`), where `connection.json` tells it the port and the key, so nobody pastes either;
+its id is fixed by the key in the manifest, and only that id may show the app's page in a frame.
+With several Cagentic running, Chrome goes to the one that was asked last. The gateway
 additionally requires a per-process token plus Host/Origin checks on `/api/*`.
+`/api/files/show` opens a file on this computer's own screen, so it answers only the app's window,
+never a paired phone, and opens only what can't run (`open_file.OPENS`).
 Paired devices each hold their own token (`paired_devices.py`, stored as a
 SHA-256 only) so one can be removed alone. LAN exposure is plain HTTP, so the
 app no longer offers to turn it on (`gateway.LAN_PAUSED`); a hand-set
@@ -434,8 +503,13 @@ before when only one of them did.
 - **New tool** — body `t_<name>(args, ctx) -> str` in `tools.py` or
   `coding_tools.py`; schema registration; membership in a `TOOL_GROUPS` entry;
   a `READ_ONLY` listing if it is safe to run concurrently and without approval;
-  a label in `tool_labels.py`. Paths through `_resolve_contained()`, errors as
-  `ERROR: …`.
+  a label in `tool_labels.py`. A new group also gets its name and one line in
+  `tool_labels.GROUP_LABELS` (and `FOLDED_GROUPS`), and if it needs more than its switch
+  (a token, an extension), `Gateway.connections()` and `ST_NEEDS` in `app.js` say
+  what. Paths through `_resolve_contained()`, errors as
+  `ERROR: …`. A person never sees that answer as it is: `steps.told()` turns it into the
+  line of the step and what opens under it, live and in a reopened chat alike, so look at
+  what it makes of the new tool's answers (`tests/test_steps_you_can_open.py`).
 - **New event kind** — `EventKind`, `agent.render_event`, the gateway's SSE
   mapping. All three, same commit.
 - **New terminal slash command** — an entry in `prompt.COMMAND_GROUPS` (the
@@ -483,16 +557,21 @@ before when only one of them did.
   `test_safety_regressions.py`, `test_stale_edits.py`, `test_context_overflow.py`.
   When you fix a bug, add the case to the file that names that class of bug
   rather than creating a new one per fix.
-- Tests must not touch the real `~/.config/cagentic/`. There is no `conftest.py`
-  doing this for you: each test that persists anything sets `XDG_CONFIG_HOME` to
-  a tmp dir itself (`monkeypatch.setenv`, or save/restore in `setUp`/`tearDown`),
-  which is the one knob `config.config_dir()` reads. Teardown also has to
-  tolerate an un-unlinkable SQLite file on Windows.
+- Tests must not touch the real `~/.config/cagentic/`. `tests/conftest.py` gives the whole run one
+  temporary folder and refuses connections to a real Ollama or Magnitude; a test that persists
+  anything still sets `XDG_CONFIG_HOME` to a tmp dir of its own (`monkeypatch.setenv`, or
+  save/restore in `setUp`/`tearDown`), which is the one knob `config.config_dir()` reads. Teardown
+  also has to tolerate an un-unlinkable SQLite file on Windows. A test whose model is a stand-in
+  uses the fixture `model_is_there`.
 - No network in tests: providers, the gateway and MCP are exercised against
   fakes. A test that needs Ollama running is a broken test.
 - `tests/e2e/` drives the web UI in a real browser (Playwright) against a
   scripted fake model. It skips when Playwright isn't installed; CI's `e2e` job
   installs it. Set `CAGENTIC_E2E_CHROMIUM` to reuse a local Chromium binary.
+- `tests/real/drive.py` uses the app with a real Ollama and a real Magnitude: installs, downloads,
+  cancels, loads, chats, deletes, quits. The workflow "Real engines" runs it on GitHub's Windows and
+  Mac machines, by hand or when the drive itself was changed. It downloads a few GB. Run it after a
+  change to how an engine is found, started or cleaned up after; the stand-ins can't show that.
 - `tests/test_polish.py` and the gateway command-matrix tests exist to catch
   half-finished features (a command in one catalog but not the other). If one of
   them fails, the fix is almost never to edit the test.

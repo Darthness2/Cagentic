@@ -27,6 +27,17 @@ HERE = Path(__file__).resolve().parent
 DIST = ROOT / "dist"
 BUILD = ROOT / "build"
 
+# .NET doesn't load a library that Windows marks as downloaded (error 0x80131515), and Explorer
+# marks every file it unpacks from a downloaded zip: the portable app couldn't open its window
+# until its files were unblocked one by one. The exe's own settings file says that they are fine.
+NET_CONFIG = """<?xml version="1.0" encoding="utf-8"?>
+<configuration>
+  <runtime>
+    <loadFromRemoteSources enabled="true"/>
+  </runtime>
+</configuration>
+"""
+
 
 def version() -> str:
     sys.path.insert(0, str(ROOT))
@@ -62,6 +73,11 @@ def write_version_info(ver: str) -> Path:
     path = BUILD / "version_info.txt"
     path.write_text(text, encoding="utf-8")
     return path
+
+
+def let_net_load(app_dir: Path) -> None:
+    """It has to lie beside the exe under this name; PyInstaller puts data files elsewhere."""
+    (app_dir / "Cagentic.exe.config").write_text(NET_CONFIG, encoding="utf-8")
 
 
 def find_iscc() -> str | None:
@@ -110,6 +126,7 @@ def main() -> int:
         print("PyInstaller finished but cagentic-cli.exe is missing", file=sys.stderr)
         return 1
 
+    let_net_load(app_dir)
     archive = shutil.make_archive(
         str(DIST / f"Cagentic-{ver}-portable"), "zip", root_dir=DIST, base_dir="Cagentic"
     )

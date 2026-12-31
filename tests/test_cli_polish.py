@@ -9,16 +9,19 @@ same event; and leaving plan mode was a flag the model flipped for itself.
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pytest
 
+from cagentic import agent as agent_module
 from cagentic import ui
-from cagentic.agent import _tool_heading
+from cagentic.agent import Agent, _tool_heading
 from cagentic.permissions import PLAN_MODE_EXTRAS, can_use_tool
 from cagentic.state import AppState
 from cagentic.tool_labels import label_pair
 from cagentic.tools import ToolContext, t_exit_plan_mode
+from cagentic.typeahead import TypeAhead
 
 # ------------------------------------------------------------ tool labels --
 
@@ -183,11 +186,46 @@ def test_ctrl_d_still_exits_immediately():
     assert "press Ctrl-C again" in source
 
 
-def test_a_posix_interrupt_says_something():
-    import inspect
+class _Slow:
+    """A model that writes until somebody stops it."""
 
-    from cagentic import agent
+    host = "http://unused"
 
-    source = inspect.getsource(agent.Agent.turn)
-    # Both the POSIX poll and the Windows signal path acknowledge the stop.
-    assert source.count("turn interrupted") == 2
+    def list_models(self):
+        return ["test-model"]
+
+    def chat_stream_assembled(self, *_args, **_kwargs):
+        yield "delta", "The first words"
+        for _ in range(500):
+            time.sleep(0.01)
+            yield "delta", " and more"
+
+
+@pytest.mark.parametrize("by_signal", [False, True])
+def test_a_stopped_reply_says_so_where_it_ends(tmp_path, monkeypatch, capsys, by_signal):
+    """An interrupt with nothing typed looked exactly like the model going quiet. It says the same
+    as the chat does when it is opened again, here or in the app."""
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+
+    pressed = []
+    keys = TypeAhead()  # it sees Ctrl-C itself, except on Windows
+    keys.make_interrupt_check = lambda: lambda: bool(pressed)
+    keys.start_after_bar = lambda _bar: None
+    draw = agent_module.render_event
+
+    def render_event(event, state):
+        draw(event, state)
+        if event.kind == "delta":
+            pressed.append("Ctrl-C")
+            if by_signal:
+                raise KeyboardInterrupt
+
+    monkeypatch.setattr(agent_module, "render_event", render_event)
+    monkeypatch.setattr(TypeAhead, "can_run", True)
+    agent = Agent(_Slow(), "test-model", tmp_path)
+    agent.turn("write a lot", typeahead=None if by_signal else keys)
+    out = ui._strip_ansi(capsys.readouterr().out)
+    assert out.rstrip().endswith("! This reply was stopped.")
+    assert agent.last_turn_failed
+    assert agent.messages[-1]["ending"]["text"] == "This reply was stopped."

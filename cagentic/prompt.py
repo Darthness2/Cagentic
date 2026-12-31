@@ -10,10 +10,13 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import sys
 from pathlib import Path
 from typing import Any, Callable
 
+from . import ui
 from .config import is_secret_key
+from .text_files import decode
 
 # The one command catalog: (name, argument-spec, hint), grouped for /help.
 #
@@ -31,7 +34,7 @@ COMMAND_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
             ("/save", "[title]", "force-save the current conversation"),
             ("/rename", "<new title>", "rename the current conversation"),
             ("/delete", "<id|number>", "delete a saved conversation"),
-            ("/clear", "", "wipe history (the saved session stays)"),
+            ("/clear", "", "delete what was said in this chat (/new keeps it)"),
             ("/retry", "", "regenerate the most recent reply"),
         ],
     ),
@@ -47,7 +50,11 @@ COMMAND_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
     (
         "what I remember",
         [
-            ("/memory", "[all|forget <id>|learn on|off|clear]", "what I've learned about you"),
+            (
+                "/memory",
+                "[all|edit <id> <text>|forget <id>|undo|learn on|off|clear]",
+                "what I've learned about you",
+            ),
             ("/notes", "", "list saved notes (my knowledge base)"),
             ("/note", "<name>", "show a single note"),
             ("/remind", "[all|add|done|delete|clear]", "manage persistent reminders"),
@@ -73,7 +80,11 @@ COMMAND_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
             ("/plan", "[on|off]", "plan mode — read-only, no changes"),
             ("/accept", "[on|off]", "auto-approve file edits in the workspace"),
             ("/yolo", "[on|off]", "auto-approve tool calls"),
-            ("/rules", "[allow|deny <rule>|remove <rule>]", "pattern permission rules"),
+            (
+                "/rules",
+                "[allow|deny <rule>|remove <n>]",
+                "what runs, or never runs, without asking",
+            ),
         ],
     ),
     (
@@ -88,11 +99,19 @@ COMMAND_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
         ],
     ),
     (
+        "models",
+        [
+            ("/model", "[name|number]", "show or switch the model"),
+            ("/models", "", "list the models there are"),
+            ("/pull", "[name]", "download a model, or see which suit this computer"),
+            ("/load", "[name]", "put a model in memory now, so its first reply is quick"),
+            ("/unload", "[name]", "free the memory that models take up"),
+            ("/host", "[address]", "show or change where Ollama runs"),
+        ],
+    ),
+    (
         "system",
         [
-            ("/model", "[name]", "show or switch model"),
-            ("/models", "", "list available models"),
-            ("/host", "[url]", "show or change the Ollama host"),
             ("/stream", "[on|off]", "toggle live token streaming"),
             ("/config", "", "show current config (tokens redacted)"),
             ("/set", "<key> <value>", "set a config value"),
@@ -100,7 +119,7 @@ COMMAND_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
             ("/hooks", "", "lifecycle hooks configured for this install"),
             ("/diag", "", "model / workspace / tools / data status"),
             ("/help", "", "show this list"),
-            ("/quit", "", "leave Cagentic"),
+            ("/quit", "", "leave Cagentic (or press Ctrl-D)"),
         ],
     ),
 ]
@@ -112,8 +131,19 @@ SLASH_COMMANDS: list[tuple[str, str]] = [
     for name, args, hint in entries
 ]
 
+# On a line of their own: somebody on the way out, not a message.
+LEAVE_WORDS = frozenset({"exit", "quit", "exit()", "quit()", ":q", ":q!", ":wq", ":x"})
+
 # Every command name the REPL knows, for the "did you mean" hint.
-ALL_COMMANDS: list[str] = [name for name, _ in SLASH_COMMANDS] + ["/reminders"]
+ALL_COMMANDS: list[str] = [
+    *(name for name, _ in SLASH_COMMANDS),
+    "/reminders",
+    "/skills",
+    "/learn",
+    "/exit",
+    "/bye",
+    "/q",
+]
 
 
 def _toolbar_clean(value: object) -> str:
@@ -306,8 +336,10 @@ def _build_pt_session(
 ):
     try:
         from prompt_toolkit import PromptSession
+        from prompt_toolkit.application.current import get_app
         from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
         from prompt_toolkit.completion import Completer, Completion
+        from prompt_toolkit.filters import Condition
         from prompt_toolkit.history import FileHistory, InMemoryHistory
         from prompt_toolkit.key_binding import KeyBindings
         from prompt_toolkit.shortcuts import CompleteStyle
@@ -335,7 +367,8 @@ def _build_pt_session(
         def get_completions(self, document, complete_event):
             text = document.text_before_cursor
             if text.startswith("/") and " " not in text:
-                for name, hint in SLASH_COMMANDS:
+                also = [] if text in ("/", "/e") else [("/exit", "leave Cagentic")]
+                for name, hint in SLASH_COMMANDS + also:
                     if name.startswith(text):
                         yield Completion(
                             name,
@@ -401,32 +434,10 @@ def _build_pt_session(
         event.current_buffer.insert_text("\n")
 
     @bindings.add("c-o")
-    def _expand_last_output(event) -> None:
-        """Ctrl-O: reprint the last truncated tool result in full.
-
-        `_truncate` cut the output and the rest was simply gone — the model saw
-        the same clipped text, but the user had no way to look at what was
-        dropped. Printing goes through `run_in_terminal` so prompt_toolkit
-        tears down and redraws its own render rather than fighting it.
-        """
+    def _show_result(event) -> None:
         from prompt_toolkit.application import run_in_terminal
 
-        from . import ui
-        from .tools import last_truncated
-
-        def _show() -> None:
-            record = last_truncated()
-            if not record:
-                ui.meta("nothing truncated to expand")
-                return
-            total = int(record.get("total", 0))
-            print()
-            ui.meta(f"full output · {total:,} chars")
-            print(str(record.get("text", "")))
-            if record.get("clipped"):
-                ui.warn("output was too large to keep in full; showing the first part")
-
-        run_in_terminal(_show)
+        run_in_terminal(show_step_result)
 
     history: Any
     if persist_history:
@@ -446,6 +457,13 @@ def _build_pt_session(
             columns = shutil.get_terminal_size((80, 24)).columns
             return _toolbar_text(context, columns)
 
+        @Condition
+        def _writes_a_message() -> bool:
+            """Neither a command nor an @path: here the up key looks for how a line began."""
+            text = get_app().current_buffer.document.text_before_cursor
+            command = text.startswith("/") and " " not in text
+            return not command and _attachment_fragment(text) is None
+
         session: Any = PromptSession(
             completer=InputCompleter(),
             complete_while_typing=True,
@@ -454,9 +472,12 @@ def _build_pt_session(
             reserve_space_for_menu=10,
             history=history,
             auto_suggest=AutoSuggestFromHistory(),
-            enable_history_search=True,
+            # prompt_toolkit opens no menu while typing as long as this is on. It was on always,
+            # so "/ commands" in the toolbar was a promise that only Tab kept.
+            enable_history_search=_writes_a_message,
             search_ignore_case=True,
             key_bindings=bindings,
+            prompt_continuation="  ",  # a second line stands below the first, not below the "›"
             bottom_toolbar=_bottom_toolbar,
             style=style,
         )
@@ -486,9 +507,17 @@ def _install_readline_fallback() -> bool:
 
 
 class Prompt:
+    _piped = False  # nobody types here: the input is a file, a pipe or nothing
+
     def __init__(self, *, persist_history: bool = True) -> None:
         self._workspace_provider: Callable[[], Path] = Path.cwd
         self._context_provider: Callable[[], dict[str, object]] = lambda: {}
+        self._piped = not ui.keyboard_attached()
+        self._pt: Any = None
+        self._pt_error: str | None = None
+        if self._piped:
+            self._readline = False
+            return
         self._pt, self._pt_error = _build_pt_session(
             persist_history=persist_history,
             workspace_provider=lambda: self._workspace_provider(),
@@ -509,7 +538,7 @@ class Prompt:
 
     @property
     def status_note(self) -> str | None:
-        if self._pt is not None:
+        if self._pt is not None or self._piped:
             return None
         reason = self._pt_error or "prompt_toolkit unavailable"
         if self._readline:
@@ -528,6 +557,8 @@ class Prompt:
         """`default` pre-fills the input line, editable and with the cursor at
         its end. Used to hand back text the user was mid-typing when a turn
         finished under them (see `typeahead.partial_buffer`)."""
+        if self._piped:
+            return self._next_line(prompt)
         if self._pt is not None:
             rendered_prompt: Any
             try:
@@ -563,3 +594,75 @@ class Prompt:
             except (ImportError, OSError, ValueError):
                 pass
         return result
+
+    def remember(self, line: str) -> None:
+        """What was typed while a reply was written belongs into the history like the rest."""
+        if self._pt is not None and _safe_for_history(line):
+            self._pt.history.append_string(line)
+
+    @staticmethod
+    def _next_line(prompt: str) -> str:
+        """The next line of the file or pipe the program was given. Raises EOFError at its end."""
+        stdin = sys.stdin
+        if stdin is None:
+            raise EOFError
+        # Its bytes: read as text, a file in UTF-8 came in as cp1254 on a Turkish Windows.
+        try:
+            raw = getattr(stdin, "buffer", stdin).readline()
+        except (OSError, ValueError):  # closed, or not one to read from
+            raise EOFError from None
+        if not raw:
+            raise EOFError
+        line = decode(raw) if isinstance(raw, bytes) else raw
+        print(prompt + ui.sanitize(line).rstrip("\n"))
+        return line.lstrip("\ufeff")
+
+
+_looked_at: dict[str, Any] = {"newest": None, "back": 0}
+
+
+def show_step_result() -> None:
+    """Ctrl-O: all that came back from the last call; pressed again, from the one before it.
+
+    It only knew results that had been too long for the model. What an ordinary command had
+    printed could not be seen anywhere: "nothing truncated to expand".
+    """
+    from .agent import step_results
+
+    results = list(step_results)
+    if not results:
+        ui.meta("nothing to show yet: no command or tool has run")
+        return
+    if _looked_at["newest"] is not results[-1]:
+        _looked_at.update(newest=results[-1], back=0)
+    _looked_at["back"] = _looked_at["back"] % len(results) + 1
+    title, text = results[-_looked_at["back"]]
+    print()
+    ui.heading(title)
+    print(ui.sanitize(text).rstrip() or "(no output)")
+    if len(results) > _looked_at["back"]:
+        ui.meta("Ctrl-O again shows the one before it")
+
+
+def leave_open_prompt() -> bool:
+    """End the question that is on the screen, the way Ctrl-D does. False when there is none.
+
+    For a signal, which arrives in the middle of whatever runs. An exception out of its handler
+    tore through prompt_toolkit's event loop, and one time in three that waited for ever: the
+    window was closed and the program stayed behind.
+    """
+    try:
+        from prompt_toolkit.application.current import get_app_or_none
+    except ImportError:
+        return False
+    app = get_app_or_none()
+    loop = getattr(app, "loop", None)
+    if app is None or loop is None or not app.is_running:
+        return False
+
+    def end() -> None:
+        if not app.is_done:
+            app.exit(exception=EOFError())
+
+    loop.call_soon_threadsafe(end)
+    return True

@@ -9,22 +9,28 @@ hangs up on whom, and when, is most of the point.
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import select
 import socket
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from cagentic import desktop, sessions
+from cagentic import desktop, hang_up, learn, sessions, storage
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.engine import STOPPED
 from cagentic.gateway import Gateway
-from cagentic.ollama_client import OllamaClient, OllamaUnreachableError
+from cagentic.ollama_client import OllamaClient, OllamaError, OllamaUnreachableError
+from cagentic.replies import Reply
+from cagentic.tuning import in_seconds
+
+NEVER = datetime(2300, 1, 1, tzinfo=timezone.utc)
 
 
 class FakeOllama:
@@ -38,6 +44,7 @@ class FakeOllama:
             "index": {"capabilities": ["embedding"], "context": 2048},
         }
         self.loaded: dict[str, int] = {}
+        self.frees_at: dict[str, datetime] = {}  # not in here: never
         self.can_load = threading.Event()  # cleared: a load goes on until it is set
         self.can_load.set()
         self.can_answer = threading.Event()  # cleared: the prompt is being read, no word yet
@@ -53,7 +60,10 @@ class FakeOllama:
         self.hung_up: list[str] = []
         self.reply = ["Hello", " there."]
         self.tool_calls: list[dict] = []  # what the next reply asks for, instead of words
+        self.later_calls: list[list[dict]] = []  # and what it does after that, step by step
         self.work_calls: list[list[dict]] = []  # the same for a routine or a helper, step by step
+        self.one_at_a_time = False  # as the real one, which has several requests wait in line
+        self.line: list[threading.Event] = []
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -90,6 +100,12 @@ class FakeOllama:
                 fake.loads.append(model)
                 return True
 
+            def answered(self, body: dict) -> None:
+                """From the end of a request on, Ollama counts how long its model stays."""
+                stay = in_seconds(body.get("keep_alive", "5m")) or 0
+                frees = datetime.now(timezone.utc) + timedelta(seconds=min(stay, 1e9))
+                fake.frees_at[body["model"]] = frees
+
             def do_GET(self) -> None:  # noqa: N802
                 if self.path == "/api/ps" and not fake.tells_loaded:
                     return self.answer({"error": "404 page not found"}, 404)
@@ -100,7 +116,7 @@ class FakeOllama:
                             "size": 10,
                             "size_vram": 10,
                             "context_length": c,
-                            "expires_at": "2100-01-01T00:00:00Z",
+                            "expires_at": fake.frees_at.get(n, NEVER).isoformat(),
                         }
                         for n, c in fake.loaded.items()
                     ]
@@ -118,10 +134,29 @@ class FakeOllama:
                     return self.answer({"models": rows})
                 return self.answer({"version": "0.40.25"})
 
+            def do_DELETE(self) -> None:  # noqa: N802
+                gone = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["model"]
+                fake.loaded.pop(gone, None)
+                known = fake.models.pop(gone, None)
+                return self.answer({}, 200 if known else 404)
+
             def do_POST(self) -> None:  # noqa: N802
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                model = body.get("model", "")
                 fake.asked.append((self.path, body))
+                if not fake.one_at_a_time or self.path != "/api/chat":
+                    return self.respond(body)
+                turn = threading.Event()
+                fake.line.append(turn)
+                fake.line[0].set()
+                if self.wait(turn):
+                    self.respond(body)
+                fake.line.remove(turn)
+                for following in fake.line[:1]:
+                    following.set()
+                return None
+
+            def respond(self, body: dict) -> None:
+                model = body.get("model", "")
                 if self.path == "/v1/chat/completions":  # a cloud model, for once
                     if self.wait(fake.can_answer):
                         self.answer({"error": {"message": "no"}}, 400)
@@ -139,6 +174,7 @@ class FakeOllama:
                         fake.loaded.pop(model, None)
                         return self.answer({"done": True, "done_reason": "unload"})
                     if self.load(model, body):
+                        self.answered(body)
                         self.answer({"done": True, "done_reason": "load"})
                     return None
                 if "completion" not in known["capabilities"]:
@@ -152,12 +188,13 @@ class FakeOllama:
                     if wanted and ability not in known["capabilities"]:
                         return self.answer({"error": f"{model} does not support {ability}"}, 400)
                 gate = fake.can_answer
-                if "You maintain the long-term memory" in str(body["messages"][0]):
+                if "You look after the long-term memory" in str(body["messages"][0]):
                     gate = fake.can_learn
                 elif _for_an_errand(body):
                     gate = fake.can_work
                 if not self.load(model, body) or not self.wait(gate):
                     return None
+                self.answered(body)
                 if body.get("keep_alive") == 0:
                     fake.loaded.pop(model, None)
                 if not body.get("stream"):
@@ -172,7 +209,8 @@ class FakeOllama:
                     if calls:
                         fake.can_work.clear()  # the step after this one waits
                 else:
-                    calls, fake.tool_calls = fake.tool_calls, []
+                    calls = fake.tool_calls
+                    fake.tool_calls = fake.later_calls.pop(0) if fake.later_calls else []
                 if calls:
                     self.line(
                         {"message": {"role": "assistant", "content": "", "tool_calls": calls}}
@@ -207,7 +245,7 @@ class FakeOllama:
             for path, body in self.asked
             if path == "/api/chat"
             and "short title" not in str(body["messages"][-1])
-            and "You maintain the long-term memory" not in str(body["messages"][0])
+            and "You look after the long-term memory" not in str(body["messages"][0])
             and not _for_an_errand(body)
         ]
 
@@ -259,6 +297,11 @@ class Turn:
 
     def text(self, kind: str) -> str:
         return "".join(str(d.get("text") or "") for k, d in self.events if k == kind)
+
+    def told(self) -> list[tuple[str, str]]:
+        """What its page was told about the model: the state, and what or whom that waits for."""
+        told = [d for k, d in self.events if k == "model"]
+        return [(d["state"], d.get("chat") or d["waits_for"]) for d in told]
 
 
 def _until(check, seconds: float = 5) -> None:
@@ -314,28 +357,44 @@ def test_stop_also_ends_the_wait_for_a_cloud_model(gw, ollama) -> None:
     assert not turn.text("error")
 
 
-def test_new_chat_right_after_send_does_not_wait_for_the_reply(gw, ollama, monkeypatch) -> None:
-    # A Stop that came before the turn had begun was lost: New chat then waited 15 seconds, and
-    # said "still working on the previous message".
+def test_stop_right_after_send_is_not_lost(gw, ollama, monkeypatch) -> None:
+    # A Stop that came before the turn had begun was lost: the reply went on, and whatever waited
+    # for its end waited 15 seconds and said "still working on the previous message".
     begin = gw._begin_reply
 
-    def slowly(emit) -> None:
-        begin(emit)
+    def slowly(emit, chat=None) -> None:
+        begin(emit, chat)
         time.sleep(0.4)
 
     monkeypatch.setattr(gw, "_begin_reply", slowly)
     ollama.can_answer.clear()
+    reply = Reply(gw.session["id"], "Hello")
+    gw._write_reply(reply, lambda emit: gw.run_turn("Hello", emit))
+    _until(gw._turn_lock.locked)
+    gw.abort_generation()
+    _until(lambda: reply.over, seconds=3)
+    assert gw.engine.messages[-1] == {"role": "assistant", "content": "", "ending": STOPPED}
+
+
+def test_new_chat_right_after_send_leaves_the_reply_alone(gw, ollama) -> None:
+    # It stopped the reply and waited for its end first.
+    ollama.can_answer.clear()
     turn = Turn(gw)
     _until(gw._turn_lock.locked)
+    asked_in = gw.session["id"]
     began = time.monotonic()
-    assert not gw.new_chat().get("error")
-    assert time.monotonic() - began < 3
-    assert turn.ends_within(1)
+    assert gw.new_chat()["messages"] == []
+    assert time.monotonic() - began < 1
+    assert not turn.ends_within(0.2)
+    ollama.can_answer.set()
+    assert turn.ends_within(5)
+    assert turn.text("delta") == "Hello there."
+    assert [m["content"] for m in gw.load_chat(asked_in)["messages"]] == ["Hello", "Hello there."]
 
 
 def test_a_turn_that_fails_to_begin_does_not_lock_the_chat(gw, ollama, monkeypatch) -> None:
     use = gw._use_chosen_model
-    monkeypatch.setattr(gw, "_use_chosen_model", lambda: 1 / 0)
+    monkeypatch.setattr(gw, "_use_chosen_model", lambda _chat: 1 / 0)
     with pytest.raises(ZeroDivisionError):
         gw.run_turn("Hello", lambda *a: None)
     monkeypatch.setattr(gw, "_use_chosen_model", use)
@@ -371,13 +430,13 @@ def test_a_load_is_announced_and_is_over_before_the_reply(gw, ollama) -> None:
     # The page said "Thinking 185s" about a model that was still being read from the disk, and
     # the model menu didn't know about it either.
     ollama.can_load.clear()
-    turn = Turn(gw)
+    turn = Turn(gw, "What is a comet made of?")
     _until(lambda: turn.events and turn.events[-1][1].get("size") == 10)
     model = {"waits_for": "", "model": "big", "name": "big", "size": 10}
     assert turn.events[-1] == ("model", {"state": "loading", **model})
     # The message is in the chat already, and the chat in the list: leaving it costs nothing.
     assert [k for k, _ in turn.events][:3] == ["user", "chat_titled", "model"]
-    assert sessions.load(gw.session["id"])["messages"][-1]["content"] == "Hello"
+    assert sessions.load(gw.session["id"])["messages"][-1]["content"] == "What is a comet made of?"
     assert [(m["name"], m["state"]) for m in gw.memory_status()["models"]] == [("big", "loading")]
 
     ollama.can_load.set()
@@ -460,31 +519,6 @@ def test_unload_right_away_also_after_a_stop_before_the_first_word(gw, ollama) -
     _until(lambda: ollama.loaded == {})
 
 
-def test_a_page_that_is_gone_does_not_keep_the_next_message_out(gw, ollama) -> None:
-    # Reloaded while the model was loading, the page got "still working on the previous message"
-    # for every new one, until the whole load was over and its answer had nobody to go to.
-    ollama.can_load.clear()
-
-    class Page(list):
-        left = False
-
-        def __call__(self, kind: str, data: dict) -> None:
-            self.append(kind)
-
-        def gone(self) -> bool:
-            return self.left
-
-    page = Page()
-    turn = threading.Thread(target=gw.run_turn, args=("Hello", page), daemon=True)
-    turn.start()
-    _until(lambda: "model" in page)
-    page.left = True
-    turn.join(3)
-    assert not turn.is_alive()
-    _until(lambda: ollama.hung_up == ["/api/generate"])
-    assert [m["content"] for m in gw.engine.messages[-2:]] == ["Hello", ""]
-
-
 def test_a_slow_ollama_is_given_time_to_say_what_is_loaded(gw, ollama, monkeypatch) -> None:
     # Taken for one that never says, it was asked for the chat's name at once: that loads the
     # model all the same, but nobody can see it or cancel it.
@@ -502,6 +536,55 @@ def test_a_slow_ollama_is_given_time_to_say_what_is_loaded(gw, ollama, monkeypat
     assert turn.text("delta") == "Hello there."
 
 
+def test_an_answer_just_after_the_look_gave_up_is_not_taken_for_none(
+    gw, ollama, monkeypatch
+) -> None:
+    # A busy Ollama said what is loaded in the moment after we had stopped waiting for it. That
+    # counted as a server that never says, so the model was asked at once: it loaded all the same,
+    # but nobody could see it or cancel it.
+    status, late = gw.model_memory.status, [True]
+
+    def just_missed(wait: bool = True) -> dict:
+        said = status(wait)
+        return {**said, "models": [], "ollama": "slow"} if late and late.pop() else said
+
+    monkeypatch.setattr(gw.model_memory, "status", just_missed)
+    turn = Turn(gw)
+    assert turn.ends_within(10)
+    assert [d["state"] for k, d in turn.events if k == "model"][-1:] == ["ready"]
+
+
+@pytest.mark.parametrize("load_began", [False, True], ids=["before the load", "in the load"])
+def test_an_ollama_that_has_stopped_answering_is_what_the_message_waits_for(
+    gw, ollama, monkeypatch, load_began
+) -> None:
+    # "Loading X into memory" stood there for as long as Ollama hung, with not a byte of it on the
+    # way. Before the load nothing was told at all, and the page took that for loading.
+    monkeypatch.setattr("cagentic.model_memory.PATIENCE", 0.05)
+    monkeypatch.setattr("cagentic.model_memory.SILENT_AFTER", 0.2)
+    answers, ask = threading.Event(), OllamaClient.loaded_models
+
+    def loaded_models(self, *a, **kw):
+        assert load_began and not ollama.asked or answers.wait(10)
+        return ask(self, *a, **kw)
+
+    gw.engine.client.list_models_detailed()  # as the page has when it opens
+    ollama.can_load.clear()
+    monkeypatch.setattr(OllamaClient, "loaded_models", loaded_models)
+    monkeypatch.setattr(OllamaClient, "_show", lambda *_a, **_k: answers.wait(10) and {})
+    turn = Turn(gw)
+
+    def told() -> list[str]:
+        said = [d["waits_for"] or d["state"] for k, d in turn.events if k == "model"]
+        return [now for now, before in zip(said, ["", *said]) if now != before]
+
+    _until(lambda: told()[-1:] == ["silent"])
+    answers.set(), ollama.can_load.set()
+    assert turn.ends_within(10)
+    assert [now for now in told() if now != "loading"] == ["silent", "ready"]
+    assert turn.text("delta") == "Hello there."
+
+
 def test_a_load_cancelled_in_the_menu_is_not_begun_again(gw, ollama) -> None:
     # The message was sent all the same, which loads the model once more, now unseen.
     ollama.can_load.clear()
@@ -511,6 +594,52 @@ def test_a_load_cancelled_in_the_menu_is_not_begun_again(gw, ollama) -> None:
     assert turn.ends_within(2)
     assert "cancelled" in turn.text("error")
     assert ollama.chats() == []
+
+
+def test_cancel_pressed_twice_during_the_load_ends_the_wait(gw, ollama) -> None:
+    # The second press was an Unload of a model that wasn't there. It waited for the reply to end,
+    # and the reply for that to be over: for ever, with "Unloading" in the menu.
+    ollama.can_load.clear()
+    turn = Turn(gw)
+    _until(lambda: "/api/generate" in [path for path, _ in ollama.asked])
+    gw.unload_model("big")
+    gw.unload_model("big")
+    assert turn.ends_within(3)
+    assert "cancelled" in turn.text("error")
+    _until(lambda: gw.memory_status()["models"] == [])
+    assert ollama.chats() == [] and ollama.loads == []
+
+
+def _as_soon_as_it_is_in(gw, monkeypatch, act) -> None:
+    """Do *act* between the end of a load and the moment the message that waits for it looks."""
+    look, done = gw._in_memory, []
+
+    def looks(spec: str):
+        found = look(spec)
+        if done or found[0].get("state") != "loaded":
+            return found
+        done.append(act())
+        return look(spec)
+
+    monkeypatch.setattr(gw, "_in_memory", looks)
+
+
+def test_unload_pressed_as_the_load_ends_waits_for_the_answer(gw, ollama, monkeypatch) -> None:
+    # The unload waited for the reply, and the reply for the model to be anything but "unloading".
+    _as_soon_as_it_is_in(gw, monkeypatch, lambda: gw.unload_model("big"))
+    turn = Turn(gw)
+    assert turn.ends_within(5)
+    assert turn.text("delta") == "Hello there."
+    _until(lambda: ollama.loaded == {})
+
+
+def test_a_model_pushed_out_as_the_load_ends_was_not_cancelled(gw, ollama, monkeypatch) -> None:
+    # By "ollama run" in a terminal, say: "Loading big was cancelled", which nobody had done.
+    _as_soon_as_it_is_in(gw, monkeypatch, lambda: ollama.loaded.clear())
+    turn = Turn(gw)
+    assert turn.ends_within(5)
+    assert turn.text("error") == "" and turn.text("delta") == "Hello there."
+    assert ollama.loads == ["big", "big"]
 
 
 def test_a_model_chosen_during_the_load_answers_instead(gw, ollama) -> None:
@@ -527,6 +656,56 @@ def test_a_model_chosen_during_the_load_answers_instead(gw, ollama) -> None:
     told = [(d["state"], d["name"]) for k, d in turn.events if k == "model"]
     assert list(dict.fromkeys(told)) == [("loading", "big"), ("loading", "eyes"), ("ready", "eyes")]
     assert [c["model"] for c in ollama.chats()] == ["eyes"]
+
+
+def test_a_load_that_the_first_choice_began_ends_with_the_second(gw, ollama) -> None:
+    # Choosing a model loads it, and a message sent then only waits for that load. It wasn't the
+    # message's own, so it went on when another model was picked: "Waiting for another model to
+    # finish loading", two minutes long, for one that nobody wanted any more.
+    ollama.can_load.clear()
+    gw.model_memory.load("big")
+    turn = Turn(gw)
+    _until(lambda: "model" in [k for k, _ in turn.events])
+    assert "after_reply" not in gw.set_model("eyes")
+    _until(lambda: ollama.hung_up == ["/api/generate"])
+    ollama.can_load.set()
+    assert turn.ends_within(5)
+    assert [c["model"] for c in ollama.chats()] == ["eyes"]
+
+
+def test_a_model_is_not_deleted_from_under_its_reply(gw, ollama) -> None:
+    # Only the chosen model was protected. With another one picked for the next message, the one
+    # still writing could be deleted: it was freed in the middle of a sentence.
+    assert Turn(gw, "What is a comet?").ends_within(5)  # named after this, and not after the next
+    ollama.can_answer.clear()
+    turn = Turn(gw, "And now a long story")
+    _until(lambda: len(ollama.chats()) == 2)
+    assert gw.set_model("eyes") == {"model": "eyes", "after_reply": True}
+    for model in ("big", "eyes"):  # the second is what a message sent now would be answered by
+        said, status = gw.delete_local_model(model)
+        assert status == 409 and "message is being answered" in said["error"]
+    assert "big" in ollama.loaded and "big" in ollama.models
+    ollama.can_answer.set()
+    assert turn.ends_within(5)
+    assert turn.text("delta") == "Hello there."
+    assert gw.delete_local_model("big")[1] == 200
+    assert "big" not in ollama.models and gw._model_spec == "eyes"
+
+
+def test_a_model_is_not_deleted_from_under_a_reply_in_another_chat(gw, ollama) -> None:
+    gw.set_model("eyes")
+    ollama.can_answer.clear()
+    writing = Turn(gw)
+    _until(lambda: any(body["model"] == "eyes" for body in ollama.chats()))
+    gw.new_chat()
+    gw.set_model("big")
+    said, status = gw.delete_local_model("eyes")
+    assert status == 409 and "message is being answered" in said["error"]
+    assert "eyes" in ollama.models
+    ollama.can_answer.set()
+    assert writing.ends_within(5) and writing.text("delta") == "Hello there."
+    assert gw.delete_local_model("eyes")[1] == 200
+    assert "eyes" not in ollama.models and gw._model_spec == "big"
 
 
 def test_a_server_that_does_not_say_what_is_loaded_is_simply_asked(gw, ollama, monkeypatch) -> None:
@@ -575,19 +754,22 @@ def test_an_attachment_is_in_the_name_without_its_path(gw, ollama) -> None:
 # -- what the model learns from a chat ---------------------------------------------------------
 
 
+def _reads_the_chat(ollama) -> list[dict]:
+    return [b for _, b in ollama.asked if "You look after the long-term memory" in str(b)]
+
+
 @pytest.fixture
-def learning(gw, ollama):
-    """A chat whose next message is followed by a pass that finds nothing to say for now."""
+def learning(gw, ollama, monkeypatch):
+    """A chat whose last message was some time ago: a pass has begun that takes long to answer."""
+    monkeypatch.setattr(learn, "LEARN_EVERY_TURNS", 2)
     gw.engine.learning = True
     assert Turn(gw, "I have a dog").ends_within(5)
-    gw.engine.learner.turns = 9
-    asked = len(ollama.asked)
     ollama.can_learn.clear()
+    monkeypatch.setattr(learn, "QUIET_SECONDS", 0.0)
     assert Turn(gw, "She is called Rex").ends_within(5)
-    _until(
-        lambda: any("You maintain the long-term memory" in str(b) for _, b in ollama.asked[asked:])
-    )
-    assert gw.engine.learner.busy()
+    _until(lambda: _reads_the_chat(ollama))
+    monkeypatch.setattr(learn, "QUIET_SECONDS", 3600.0)
+    assert learn.passes.using()
 
 
 def test_a_message_does_not_wait_for_what_the_model_learns_from_the_last(
@@ -598,7 +780,7 @@ def test_a_message_does_not_wait_for_what_the_model_learns_from_the_last(
     assert following.ends_within(5)
     assert following.text("delta") == "Hello there."
     _until(lambda: "/api/chat" in ollama.hung_up)
-    [passed] = [b for _, b in ollama.asked if "You maintain the long-term memory" in str(b)]
+    [passed] = _reads_the_chat(ollama)
     assert passed["think"] is False  # it only has to fill in a form
 
 
@@ -618,18 +800,26 @@ def test_memory_does_not_wait_for_it_either(gw, ollama, learning, need) -> None:
     assert time.monotonic() - began < 2
 
 
-def test_unload_right_away_waits_for_it_and_does_not_load_twice(gw, ollama) -> None:
+def test_unload_right_away_waits_for_it_and_does_not_load_twice(gw, ollama, monkeypatch) -> None:
+    monkeypatch.setattr(learn, "LEARN_EVERY_TURNS", 1)
     gw.update_settings({"tuning": {"keep_alive": 0}})
     gw.engine.learning = True
-    gw.engine.learner.turns = 9
     ollama.can_learn.clear()
     assert Turn(gw).ends_within(5)
-    _until(lambda: any("You maintain the long-term memory" in str(b) for _, b in ollama.asked))
+    _until(lambda: _reads_the_chat(ollama))
     time.sleep(0.4)
     assert ollama.loaded  # it reads the chat, and would have been loaded again for that
     ollama.can_learn.set()
     _until(lambda: not ollama.loaded)
     assert ollama.loads == ["big"]
+
+
+def test_a_pass_that_unload_ended_does_not_begin_again(gw, ollama, learning) -> None:
+    gw.unload_model("big")
+    _until(lambda: not ollama.loaded and learn.passes.thread is None)
+    assert len(_reads_the_chat(ollama)) == 1 and ollama.loads == ["big"]
+    # Nothing is lost: it is read when there is a reply again.
+    assert len(storage.list_values(learn.NAMESPACE)) == 1
 
 
 # -- what nobody sits waiting for --------------------------------------------------------------
@@ -646,7 +836,8 @@ class Routine:
 
     def _run(self, gw: Gateway) -> None:
         try:
-            routine = {"id": "u1", "name": "Morning", "prompt": "ERRAND: plan my day"}
+            # Asked for by hand, so it doesn't wait for minutes of silence after a message.
+            routine = {"id": "u1", "name": "Morning", "prompt": "ERRAND: plan my day", "asked": 1.0}
             self.said = gw._run_proactive_routine(routine)
         except Exception as exc:
             self.error = str(exc)
@@ -670,6 +861,17 @@ def test_a_routine_loads_its_model_where_it_can_be_seen_and_cancelled(gw, ollama
     following = Routine(gw)
     assert following.ends_within(5)
     assert following.said == "All done."
+    assert ollama.loads == ["big"]
+
+
+def test_loading_the_model_a_routine_is_loading_ends_neither(gw, ollama) -> None:
+    ollama.can_load.clear()
+    routine = Routine(gw)
+    _until(lambda: [m["state"] for m in gw.memory_status()["models"]] == ["loading"])
+    gw.load_model("big")
+    ollama.can_load.set()
+    assert routine.ends_within(5)
+    assert routine.said == "All done." and ollama.hung_up == []
     assert ollama.loads == ["big"]
 
 
@@ -720,6 +922,22 @@ def test_a_routine_ends_for_a_message_to_another_model(gw, ollama) -> None:
     assert ollama.loads == ["big", "eyes"]
 
 
+def test_a_routine_that_ends_does_not_speak_for_the_waiting_message(gw, ollama) -> None:
+    # Its end took back that the chat is still waiting for its model, so another choice was said
+    # to count from the next message on, and answered this one.
+    ollama.can_load.clear()
+    routine = Routine(gw)
+    _until(lambda: ollama.asked)
+    gw.set_model("eyes")
+    turn = Turn(gw)
+    assert routine.ends_within(3)
+    _until(lambda: "model" in [k for k, _ in turn.events])
+    assert "after_reply" not in gw.set_model("small")
+    ollama.can_load.set()
+    assert turn.ends_within(5)
+    assert [c["model"] for c in ollama.chats()] == ["small"]
+
+
 def test_what_a_routine_has_changed_is_told_however_it_ends(gw, ollama) -> None:
     note = {"name": "note_write", "arguments": {"name": "plan", "content": "Call Ada"}}
     ollama.work_calls = [[{"function": note}]]
@@ -753,14 +971,64 @@ def test_a_message_goes_before_a_helper(gw, ollama) -> None:
     assert "All done." in str(ollama.chats()[-1]["messages"])
 
 
+def _call(name: str, **arguments) -> list[dict]:
+    return [{"function": {"name": name, "arguments": arguments}}]
+
+
+def _reply_with_a_helper(gw, ollama, *steps: list[dict]) -> Turn:
+    """A reply that sends a helper off and then takes these *steps*."""
+    ollama.one_at_a_time = True
+    gw.engine.state.permissions["agent_call_async"] = "always"
+    ollama.can_work.clear()
+    ollama.tool_calls = _call("agent_call_async", prompt="ERRAND: read it all")
+    ollama.later_calls = list(steps)
+    return Turn(gw)
+
+
+def test_a_helper_does_not_get_between_two_steps_of_a_reply(gw, ollama) -> None:
+    # Ollama answers one request after the other. The reply stood still for as long as the whole
+    # answer of the helper took, and that at every step.
+    turn = _reply_with_a_helper(gw, ollama, _call("list_dir", path="."), _call("glob", pattern="*"))
+    assert turn.ends_within(3), "it waits for the helper"
+    assert turn.text("delta") == "Hello there."
+    _until(lambda: ollama.worked())  # now it is the helper's turn
+
+
+def test_a_helper_works_while_a_step_of_the_reply_takes_its_time(gw, ollama, monkeypatch) -> None:
+    monkeypatch.setattr(gateway_module, "LONG_STEP", 0.1)
+    turn = _reply_with_a_helper(gw, ollama, _call("sleep", seconds=2))
+    _until(lambda: ollama.worked())
+    assert not turn.ends_within(0)
+    ollama.can_work.set()
+    assert turn.ends_within(5)
+
+
+def test_a_helper_is_not_held_back_for_ever(gw, ollama, monkeypatch) -> None:
+    # A reply that asks again and again whether its helper is done would never hear that it is.
+    monkeypatch.setattr(gateway_module, "HELD_BACK", 0.3)
+    ollama.can_answer.clear()
+    ollama.loaded["big"] = 32768
+    turn = Turn(gw, "Is a heat pump loud?")
+    _until(lambda: gw._needed_by_a_reply())
+    with gw._background_errand(gw.session["id"]) as errand:
+        assert errand._busy()
+        began = time.monotonic()
+        _until(lambda: not errand._busy())
+        assert time.monotonic() - began >= 0.3
+        assert errand._busy(), "the next one waits again"
+    ollama.can_answer.set()
+    assert turn.ends_within(5)
+    assert not gw._needed_by_a_reply()
+
+
 def test_a_helper_does_not_load_its_model_again(gw, ollama) -> None:
     _start_helper(gw, ollama)
     gw.unload_model("big")
     _until(lambda: not gw._errands and not ollama.loaded)
     time.sleep(0.3)
     assert ollama.loads == ["big"]
-    [told] = gw.engine.background.drain_notifications(gw.session["id"])
-    assert told["status"] == "failed" and "unloaded" in told["result"]
+    told = gw.engine.messages[-1]
+    assert told["_job"]["status"] == "failed" and "unloaded" in told["content"]
 
 
 def test_what_a_helper_found_stays_in_its_chat(gw, ollama) -> None:
@@ -788,7 +1056,7 @@ def test_stop_also_ends_helpers_that_work_side_by_side(gw, ollama) -> None:
         {
             "function": {
                 "name": "agent_call",
-                "arguments": {"prompt": f"ERRAND {n}", "tools": ["interaction"]},
+                "arguments": {"prompt": f"ERRAND {n}", "tools": ["web"]},
             }
         }
         for n in range(2)
@@ -800,6 +1068,25 @@ def test_stop_also_ends_helpers_that_work_side_by_side(gw, ollama) -> None:
     assert len(ollama.worked()) == 2
 
 
+def test_whoever_ends_a_call_also_ends_a_reply_that_comes_in_one_piece(ollama) -> None:
+    # The summary of a long chat is asked for that way. After Stop, New chat or Quit, Ollama went on
+    # writing it for nobody, and the next message waited behind that.
+    ollama.can_answer.clear()
+    call, client = hang_up.Call(), OllamaClient(ollama.url)
+
+    def ask() -> None:
+        with hang_up.on(call), contextlib.suppress(OllamaError):
+            client.chat("big", [{"role": "user", "content": "Sum it up"}])
+
+    asking = threading.Thread(target=ask, daemon=True)
+    asking.start()
+    _until(lambda: len(ollama.chats()) == 1)
+    call.hang_up()
+    asking.join(3)
+    assert not asking.is_alive()
+    _until(lambda: ollama.hung_up == ["/api/chat"])
+
+
 def test_a_summary_is_not_worth_loading_a_model(gw, ollama) -> None:
     ollama.loaded = {"small": 8192}
     chat = [{"role": "user", "content": "Hello"}]
@@ -807,6 +1094,143 @@ def test_a_summary_is_not_worth_loading_a_model(gw, ollama) -> None:
     assert ollama.loaded == {"small": 8192}
     ollama.loaded = {"big": 32768}
     assert gw._summarize_compaction(chat, "big") == "A short name"
+
+
+# -- two chats at once ------------------------------------------------------------------------
+
+
+def _elsewhere(gw: Gateway, message: str, model: str = "") -> Turn:
+    """Leave the chat that is being answered, and ask something in a new one."""
+    _until(gw._turn_lock.locked)
+    gw.new_chat()
+    if model:
+        assert "error" not in gw.set_model(model)
+    return Turn(gw, message)
+
+
+def test_a_second_chat_says_whose_reply_comes_first(gw, ollama, monkeypatch) -> None:
+    # Ollama answers one request after the other. The second chat said "Reading your message" for
+    # as long as the first reply took. Its name counted as too slow, and no chat got one any more.
+    monkeypatch.setattr(gateway_module, "TITLE_PATIENCE", 0.2)
+    assert Turn(gw, "Is a heat pump loud?").ends_within(5)
+    ollama.one_at_a_time = True
+    ollama.can_answer.clear()
+    first, asked_in = Turn(gw, "And in winter?"), gw.session["id"]
+    _until(lambda: ollama.line)
+    second = _elsewhere(gw, "What is a comet made of?")
+    _until(second.told)
+    assert second.told() == [("queued", asked_in)]
+    [told] = [d for k, d in second.events if k == "model"]
+    assert told["title"] == "A short name"
+    time.sleep(0.6)
+
+    ollama.can_answer.set()
+
+    assert first.ends_within(5) and second.ends_within(5)
+    assert first.told() == [], "nobody came before the first one"
+    assert second.told() == [("queued", asked_in), ("ready", "")]
+    assert first.text("delta") == second.text("delta") == "Hello there."
+    assert gw.session["title"] == "A short name"
+    assert not gw._slow_to_name
+    assert dict(second.events)["done"]["stats"]["seconds"] < 0.5, "that time was another reply's"
+
+
+def test_stop_in_a_chat_that_waits_leaves_the_other_reply_alone(gw, ollama) -> None:
+    ollama.one_at_a_time = True
+    assert Turn(gw, "Is a heat pump loud?").ends_within(5)
+    ollama.can_answer.clear()
+    first = Turn(gw, "And in winter?")
+    _until(lambda: ollama.line)
+    second = _elsewhere(gw, "What is a comet made of?")
+    _until(second.told)
+    gw.abort_generation()
+    assert second.ends_within(2)
+    assert gw.engine.messages[-1] == {"role": "assistant", "content": "", "ending": STOPPED}
+    assert not first.ends_within(0.2)
+    ollama.can_answer.set()
+    assert first.ends_within(5)
+    assert first.text("delta") == "Hello there."
+
+
+def test_two_chats_do_not_push_out_each_others_model(gw, ollama) -> None:
+    # Between two steps of a reply Ollama takes its model for free. So each step of both chats
+    # began with loading: minutes, every time.
+    ollama.can_answer.clear()
+    ollama.tool_calls = [{"function": {"name": "list_dir", "arguments": {"path": "."}}}]
+    first, asked_in = Turn(gw, "What is in here?"), gw.session["id"]
+    _until(lambda: ollama.loads == ["big"])
+    second = _elsewhere(gw, "What is a comet made of?", model="small")
+    _until(second.told)
+    assert second.told() == [("queued", asked_in)]
+    # Or the first one's model would have to wait for somebody who waits for it.
+    assert gw._at_work("big") and not gw._at_work("small")
+    time.sleep(0.6)
+    assert ollama.loads == ["big"]
+
+    ollama.can_answer.set()
+
+    assert first.ends_within(5) and second.ends_within(5)
+    assert ollama.loads == ["big", "small"]
+    assert [state for state, _ in second.told()] == ["queued", "ready", "loading", "ready"]
+    assert first.text("delta") == second.text("delta") == "Hello there."
+
+
+def test_models_that_are_both_in_memory_answer_side_by_side(gw, ollama) -> None:
+    assert Turn(gw, "Is a heat pump loud?").ends_within(5)
+    ollama.can_answer.clear()
+    first = Turn(gw, "And in winter?")
+    _until(lambda: len(ollama.chats()) == 2)
+    ollama.loaded["small"] = 8192
+    second = _elsewhere(gw, "What is a comet made of?", model="small")
+    _until(lambda: ollama.chats()[-1]["model"] == "small" or _named(ollama) == 2)
+    assert not first.ends_within(0)
+    ollama.can_answer.set()
+    assert first.ends_within(5) and second.ends_within(5)
+    assert second.told() == []
+    assert ollama.loads == ["big"]
+
+
+def test_a_reply_that_waits_for_the_person_lets_the_other_chat_go_first(gw, ollama) -> None:
+    ollama.tool_calls = [{"function": {"name": "run_bash", "arguments": {"command": "echo 1"}}}]
+    first, asked_in = Turn(gw, "Count to one"), gw.session["id"]
+    _until(lambda: first.events and first.events[-1][0] == "permission")
+    ollama.can_answer.clear()
+    second = _elsewhere(gw, "What is a comet made of?", model="small")
+    _until(lambda: ollama.loads == ["big", "small"])
+    assert "queued" not in dict(second.told())
+
+    # The answer comes while the other chat is being written: now that one goes first.
+    before = len(first.told())
+    assert gw.deliver_permission("yes", first.events[-1][1]["id"])
+    _until(lambda: len(first.told()) > before)
+    assert first.told()[before:] == [("queued", gw.session["id"])]
+    time.sleep(0.6)
+    assert ollama.loads == ["big", "small"]
+    ollama.can_answer.set()
+
+    assert first.ends_within(5) and second.ends_within(5)
+    assert ollama.loads == ["big", "small", "big"]
+    states = [state for state, _ in first.told()[before:]]
+    assert states == ["queued", "ready", "loading", "ready"]
+    assert first.text("delta") == second.text("delta") == "Hello there."
+    said = gw.load_chat(asked_in)["messages"]
+    assert said[-1]["content"] == "Hello there."
+
+
+def test_a_reply_keeps_its_model_when_that_has_to_be_loaded_again(gw, ollama) -> None:
+    # A model that is chosen during a reply is for the next message, also after a wait in which
+    # another chat had the memory.
+    ollama.tool_calls = [{"function": {"name": "run_bash", "arguments": {"command": "echo 1"}}}]
+    turn = Turn(gw, "Count to one")
+    _until(lambda: turn.events and turn.events[-1][0] == "permission")
+    ollama.loaded.clear()
+    assert gw.set_model("small") == {"model": "small", "after_reply": True}
+    assert gw.deliver_permission("yes", turn.events[-1][1]["id"])
+    assert turn.ends_within(5)
+    assert ollama.loads == ["big", "big"]
+    assert [body["model"] for body in ollama.chats()] == ["big", "big"]
+    assert Turn(gw, "Next").ends_within(5)
+    assert ollama.chats()[-1]["model"] == "small"
 
 
 # -- a model that can't do everything ---------------------------------------------------------
@@ -926,6 +1350,50 @@ def test_the_request_after_stop_is_answered(gw, path, body, token) -> None:
     finally:
         page.close()
         gw.stop()
+
+
+@pytest.mark.parametrize("path, body", [("/api/models/pulls", None), ("/api/models/load", "{}")])
+def test_a_question_that_goes_wrong_is_answered_all_the_same(
+    gw, monkeypatch, path, body, caplog
+) -> None:
+    # It was answered by hanging up, which the page takes for an app that is gone: "Cagentic isn't
+    # answering. If the app was closed, open it again." And the reason was in no log.
+    def full(*_a, **_k):
+        raise RuntimeError("database or disk is full")
+
+    monkeypatch.setattr(gw, "list_pulls", full)
+    monkeypatch.setattr(gw, "load_model", full)
+    assert gw.start()
+    page = http.client.HTTPConnection("127.0.0.1", gw.port, timeout=10)
+    try:
+        page.request("POST" if body else "GET", path, body, headers={"X-Cagentic-Token": gw.token})
+        reply = page.getresponse()
+        assert reply.status == 500
+        assert json.loads(reply.read())["error"].startswith("Something went wrong in Cagentic")
+    finally:
+        page.close()
+        gw.stop()
+    assert "disk is full" in caplog.text and gw.token not in caplog.text
+
+
+def test_an_answer_is_not_kept_back_until_the_page_confirms_its_beginning(gw) -> None:
+    # Head and body of an answer are two packets, and the system held the second one until the
+    # first was confirmed. So everything the page asked took 40 ms, and a click asks several times.
+    assert gw.start()
+    page = http.client.HTTPConnection("127.0.0.1", gw.port, timeout=10)
+    took = []
+    try:
+        for _ in range(30):
+            asked = time.perf_counter()
+            page.request("GET", "/api/models/pulls", headers={"X-Cagentic-Token": gw.token})
+            page.getresponse().read()
+            took.append(time.perf_counter() - asked)
+    finally:
+        page.close()
+        gw.stop()
+    # The first ones are confirmed at once whatever is done. One of the others being quick is
+    # enough: a computer that is busy with something else makes some of them wait.
+    assert min(took[15:]) < 0.025
 
 
 def test_a_message_says_why_ollama_cannot_be_started(gw, monkeypatch) -> None:

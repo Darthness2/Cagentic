@@ -101,6 +101,19 @@ jobs:
           $log = Join-Path $env:USERPROFILE '.config\cagentic\logs\desktop.log'
           if (Test-Path $log) { Get-Content $log -Tail 40 }
           if ($p.ExitCode -ne 0) { throw "self-test exited $($p.ExitCode)" }
+      # The portable zip as Explorer unpacks it: every library in it is marked as downloaded, and
+      # .NET loads none of them without Cagentic.exe.config.
+      - name: Self-test a copy that came from the internet
+        shell: pwsh
+        run: |
+          Copy-Item dist\Cagentic marked -Recurse
+          Get-ChildItem marked -Recurse -Filter *.dll | ForEach-Object {
+            Set-Content -LiteralPath $_.FullName -Stream Zone.Identifier -Value "[ZoneTransfer]`r`nZoneId=3"
+          }
+          $p = Start-Process -FilePath marked\Cagentic.exe -ArgumentList '--self-test' -Wait -PassThru
+          $log = Join-Path $env:USERPROFILE '.config\cagentic\logs\desktop.log'
+          if ($p.ExitCode -ne 0) { Get-Content $log -Tail 40; throw "self-test exited $($p.ExitCode)" }
+          Remove-Item marked -Recurse -Force
       # The terminal CLI ships in the same folder and must report the same version, or one update
       # wouldn't move both. --doctor --json exercises the CLI's imports without a model.
       - name: Self-test the bundled CLI
@@ -115,6 +128,10 @@ jobs:
           # 1 is "something to fix" (no model on a CI runner); only a crash fails the step.
           if ($LASTEXITCODE -gt 1) { throw "cagentic.com --doctor exited $LASTEXITCODE" }
           exit 0
+      # In, updated from within the app, and out again while it runs. Nothing else runs the
+      # installer before people do.
+      - name: Install, update and uninstall
+        run: python packaging/windows/try_installer.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cagentic-windows
@@ -123,6 +140,18 @@ jobs:
             dist/Cagentic-*-portable.zip
           if-no-files-found: error
           retention-days: 14
+      # The app in a real window with the real WebView2, and the tray icon's tests, which the
+      # Tests workflow skips because pystray isn't there. Written where neither could run (Dec
+      # 2026): take continue-on-error away once this has passed.
+      - name: Try the window and the tray icon
+        if: needs.prepare.outputs.publish != 'true'
+        continue-on-error: true
+        timeout-minutes: 12
+        env:
+          CAGENTIC_REAL_WINDOW: "1"
+        run: |
+          python -m pip install -c packaging/windows/requirements-build.txt -e ".[dev]"
+          python -m pytest -q -rA tests/test_desktop_real_window.py tests/test_desktop_app.py tests/test_desktop_updates.py
 
   # The Mac app, on both kinds of Mac.
   macos:

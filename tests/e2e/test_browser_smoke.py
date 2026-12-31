@@ -178,7 +178,8 @@ def test_a_tool_asks_and_runs_once_approved(page, app):
     pg, errors = page
     _gw, workspace = app
     send(pg, "please write the file")
-    box = pg.wait_for_selector(".perm-box", timeout=15000)
+    # A click in its first moment was meant for what stood there before.
+    box = pg.wait_for_selector(".perm-box:not(.fresh)", timeout=15000)
     box.query_selector("button:has-text('Approve')").click()
     pg.wait_for_selector(".msg-body:has-text('Wrote hello.txt.')", timeout=15000)
     assert (Path(workspace) / "hello.txt").read_text() == "hi from the browser\n"
@@ -203,7 +204,7 @@ def test_a_finished_tool_reads_used_with_its_plain_name(page):
     pg, errors = page
     send(pg, "please read the notes")
     pg.wait_for_selector(".msg-body:has-text('Wrote hello.txt.')", timeout=15000)
-    pg.wait_for_selector(".tool-summary:text-is('Read a file')", timeout=5000)
+    pg.wait_for_selector(".tool-summary .tname:text-is('Read')", timeout=5000)
     names = pg.eval_on_selector_all(".tool-row .tname", "els => els.map(e => e.textContent)")
     assert names and "read_file" not in names
     assert errors == []
@@ -235,7 +236,7 @@ def test_reasoning_and_tools_fold_into_the_reply_they_belong_to(page):
     assert "Check the folder first." in row.query_selector(".think-body").text_content()
     assert "<think" not in row.inner_text()
     assert "list_dir" not in row.query_selector(".tname").text_content()
-    assert row.query_selector(".tool-summary").text_content() == "Looked in a folder"
+    assert row.query_selector(".tool-summary").text_content().startswith("Looked in ")
     assert errors == []
 
 
@@ -252,10 +253,17 @@ def test_a_model_that_mentions_the_tags_does_not_think_out_loud(page, ask):
     def check() -> None:
         row = pg.query_selector_all(".msg-row.assistant")[-1]
         said = row.query_selector(".msg-body").inner_text().strip()
-        assert said == ("Hello! <b>How</b> can I help?" if ask == "quote the rules" else "Hello!")
+        # The model writes "<b>How</b>", which is another tag and means bold.
+        assert said == ("Hello! How can I help?" if ask == "quote the rules" else "Hello!")
+        assert [b.inner_text() for b in row.query_selector_all(".msg-body b")] == (
+            ["How"] if ask == "quote the rules" else []
+        )
+        # Thoughts are drawn like a reply, so the model's <i> is slanted there too.
+        assert [i.text_content() for i in row.query_selector_all(".think-body i")] == ["wrap"]
         thought = row.query_selector(".think-body").text_content()
         # An engine that cut at the tag swallowed the tag; everything around it is there.
-        assert thought.replace("</think>", "") == QUOTED_RULE.replace("</think>", "")
+        rule = QUOTED_RULE.replace("<i>wrap</i>", "wrap")
+        assert thought.replace("</think>", "") == rule.replace("</think>", "")
         assert row.query_selector(".think-label").inner_text() == "Thought for 1s"
 
     check()
@@ -274,7 +282,7 @@ def test_a_new_chat_is_named_first_and_frees_the_composer_when_the_reply_ends(pa
     gw, _workspace = app
     gw.engine.client.title_delay = 1.0
     gw.engine.client.reply_delay = 3.0
-    send(pg, "hi there")
+    send(pg, "say hello to me, please")
     # Listed under its title while the reply is still on its way.
     pg.wait_for_selector("#sessionList >> text=Greeting the fake model", timeout=10000)
     assert pg.query_selector(".msg-body:has-text('Hello from the fake model.')") is None
@@ -287,6 +295,7 @@ def test_tuning_saves_each_dial_and_refuses_a_bad_one(page, app):
     pg, errors = page
     gw, _workspace = app
     pg.evaluate("openSettings('tuning')")
+    pg.click("#tnMore > summary")
     pg.fill("#tn-top_k", "25")
     pg.press("#tn-top_k", "Tab")
     pg.wait_for_selector("#settingsStatus:has-text('Saved')", timeout=5000)
@@ -325,6 +334,19 @@ def test_the_tuning_page_names_the_model_and_who_runs_it(page):
     assert errors == []
 
 
+def test_a_notice_uses_the_width_of_a_narrow_window(page):
+    # It got half of the window at most, so a sentence became a tall column over the composer.
+    pg, errors = page
+    pg.set_viewport_size({"width": 390, "height": 740})
+    pg.evaluate(
+        "toast('This page lost its connection. Reload it to go on, what you typed is kept.')"
+    )
+    box = pg.locator(".app-toast").bounding_box()
+    assert box["width"] > 300
+    assert box["x"] >= 0 and box["x"] + box["width"] <= 390
+    assert errors == []
+
+
 def test_every_settings_section_is_in_reach_in_a_small_window(page):
     # At the app's smallest window the sections became one row that was cut off after "Tools".
     pg, errors = page
@@ -345,6 +367,45 @@ def test_every_settings_section_is_in_reach_in_a_small_window(page):
     assert errors == []
 
 
+def test_the_page_works_as_narrow_as_chromes_side_panel(page):
+    # The extension shows the whole app there. The chat's menu had fallen out of the top line, the
+    # buttons under an edited question had no words, and a tab of the Models window was out of sight.
+    pg, errors = page
+    pg.set_viewport_size({"width": 360, "height": 740})
+    send(pg, "hi")
+    pg.wait_for_selector(".msg-row.assistant [data-act=regen]")
+
+    def inside(inner, around: str) -> bool:
+        # Both in one look: a window grows a little while it opens.
+        return inner.evaluate(
+            "(n, around) => { const a = n.getBoundingClientRect(),"
+            " b = n.closest(around).getBoundingClientRect(); return a.width > 0 && b.left <= a.left"
+            " && a.right <= b.right && b.top <= a.top && a.bottom <= b.bottom; }",
+            around,
+        )
+
+    assert inside(pg.locator("#headerMenuBtn"), ".hud-header")
+    name = pg.locator("#msName")
+    assert name.evaluate("n => n.scrollWidth <= n.clientWidth"), "there is room for the whole name"
+    pg.locator(".msg-row.user [data-act=edit]").click()
+    for word in ("Cancel", "Send"):
+        words = pg.locator(".msg-act-btn span", has_text=word)
+        assert words.bounding_box()["width"] > 20
+    pg.keyboard.press("Escape")
+    pg.evaluate("() => openModels('installed')")
+    # How much of the row its tabs need, with the number that comes with the list. They were a pixel
+    # too wide without it, which showed only where letters stand on whole pixels.
+    needs, has = pg.evaluate(
+        "() => { const row = document.querySelector('.mb-tabs');"
+        " document.querySelector('#mbInstalledCount').textContent = '12';"
+        " for (const t of row.children) t.style.flex = 'none';"
+        " return [[...row.children].at(-1).getBoundingClientRect().right"
+        " - row.firstElementChild.getBoundingClientRect().left, row.clientWidth - 6]; }"
+    )
+    assert needs + 8 < has
+    assert errors == []
+
+
 def test_a_cloud_key_leads_to_a_model_or_says_what_is_wrong_with_it(page, app, monkeypatch):
     # A refused key said "Check the…" in small gray letters, cut off, and after a good one the
     # person was left in Settings with no model chosen.
@@ -355,14 +416,27 @@ def test_a_cloud_key_leads_to_a_model_or_says_what_is_wrong_with_it(page, app, m
     gw._select_no_model()
     listed: list[str] = []
     monkeypatch.setattr(providers, "_MODEL_CACHE", {})
-    monkeypatch.setattr(providers, "_cloud_models", lambda _cfg, _provider: list(listed))
-    monkeypatch.setattr(providers, "on_this_computer", lambda _cfg, **_k: {})
+    monkeypatch.setattr(providers, "_CLOUDS", {})
+    monkeypatch.setattr(
+        providers,
+        "_ask_cloud",
+        lambda *_a: (
+            providers.Cloud("works", models=tuple(listed))
+            if listed
+            else providers._refused("OpenAI", "openai", "sk-half-a-k")
+        ),
+    )
     pg.reload()
     pg.click(".qcard:has-text('Use ChatGPT or Claude')")
     pg.wait_for_selector("#setOpenaiKey:focus")
+    # The same words on the start screen lead here too, once (see DesktopApp.skip_setup). The page
+    # asked for Ollama again, and had this as its last line.
+    pg.goto(pg.url.split("?")[0] + "?shell=desktop&open=keys")
+    pg.wait_for_selector("#setOpenaiKey:focus")
+    assert pg.url.endswith("?shell=desktop")
     pg.keyboard.type("sk-half-a-k")
     pg.keyboard.press("Enter")
-    pg.wait_for_selector("[data-provider=openai] .st-problem:has-text('copied all of it')")
+    pg.wait_for_selector("[data-provider=openai] .st-problem:has-text('Copy it again, all of it')")
     assert pg.evaluate("document.activeElement.id") == "setOpenaiKey"
 
     listed.append("openai:gpt-5.5")
@@ -408,6 +482,22 @@ def test_a_failed_reply_is_put_right_where_it_failed(page, app):
     pg.wait_for_selector(".msg-row.assistant:has-text('Hello from the fake model')", timeout=15000)
     assert pg.locator(".ending").count() == 0
     assert pg.locator(".msg-row.user").count() == 1, "the message was not sent a second time"
+    assert errors == []
+
+
+def test_a_model_magnitude_runs_is_not_sent_to_a_setting_that_does_nothing(page):
+    # Magnitude chooses the context length itself; the one in Tuning is Ollama's.
+    pg, errors = page
+    ways = pg.evaluate(
+        """specs => specs.map(spec => { state.settings.model=spec;
+          return waysOut({how:'failed',code:'no_memory',text:'This model ran out of memory.'})
+            .map(w => w[0]); })""",
+        ["magnitude:hf:unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_M.gguf", "qwen4:35b"],
+    )
+    assert ways == [
+        ["Try another model", "Try again"],
+        ["Try another model", "Lower the context length", "Try again"],
+    ]
     assert errors == []
 
 
@@ -506,7 +596,8 @@ def test_a_failed_download_explains_itself_and_a_pasted_command_is_understood(ap
     pg.click(".mb-direct [data-pull]")
     # A server with problems is waited out, because ending here would delete what has arrived.
     pg.wait_for_selector(".mb-dl-running .mb-dl-meta:has-text('having problems')")
-    assert pg.is_visible(".mb-dl [data-cancel]") and not pg.is_visible(".mb-dl [data-pull]")
+    assert pg.is_visible(".mb-dl [data-cancel]")
+    assert pg.inner_text(".mb-dl [data-pull]") == "Try now"
     again.set()
     pg.wait_for_selector(".mb-dl-error")
     assert "in a way Ollama doesn't accept" in pg.inner_text(".mb-dl-error .mb-dl-meta")
@@ -590,8 +681,8 @@ def test_the_page_says_when_ollama_is_off_and_when_it_is_starting(app, page, mon
     up.clear()
     installed = None
     pg.evaluate("memPoll()")
-    sync_api.expect(strip).to_have_text("Ollama isn't installed on this computer.Start Ollama")
-    sync_api.expect(strip.locator("button")).to_be_hidden()
+    sync_api.expect(strip.locator("span")).to_have_text("Ollama isn't installed on this computer.")
+    sync_api.expect(strip.locator("button:visible")).to_have_text("Get Ollama")
     sync_api.expect(header).to_have_text("Ollama is off")
     assert errors == []
 
@@ -627,7 +718,7 @@ def test_a_model_is_loaded_and_unloaded_from_the_menu(app, page, monkeypatch) ->
     button.click()
     sync_api.expect(button).to_have_text("Cancel")
     sync_api.expect(button).to_have_text("Unload")
-    sync_api.expect(pg.locator("#mmList .mem-detail").first).to_contain_text("In memory · 6 GB")
+    sync_api.expect(pg.locator("#mmList .mem-detail").first).to_contain_text("Loaded · 6 GB")
     # Pressing Load is not choosing the model: the menu stays open.
     sync_api.expect(pg.locator("#modelMenu")).to_be_visible()
     # One model in memory has its own Unload; "Unload all" is for two or more.
@@ -640,6 +731,7 @@ def test_a_model_is_loaded_and_unloaded_from_the_menu(app, page, monkeypatch) ->
 def test_a_model_bigger_than_the_card_works_like_any_other(app, page, monkeypatch):
     # Mete, Dec 2026: Magnitude's models had their own tab, list, buttons and menu group.
     from cagentic import hardware, local_models, magnitude
+    from cagentic.model_memory import Answer
 
     gw, _ = app
     pg, errors = page
@@ -651,7 +743,7 @@ def test_a_model_bigger_than_the_card_works_like_any_other(app, page, monkeypatc
         base = {**magnitude.simplify({"modelId": big}), "name": "Big", "size": 22 * 1024**3}
         return {**base, "state": state, "fit": "yes", "gpu": 9, "ram": 1, **over}
 
-    def act(action, _model):
+    def act(action, _model, _wanted=None):
         if action == "pull":
             shown[:] = [row("downloading", stage="downloading", completed=1, total=2)]
         elif action in ("load", "stop"):
@@ -667,16 +759,17 @@ def test_a_model_bigger_than_the_card_works_like_any_other(app, page, monkeypatc
     monkeypatch.setattr(engine, "install", lambda: here.update(program=True))
     monkeypatch.setattr(engine, "ensure", lambda: True)
     monkeypatch.setattr(engine, "rows", lambda: list(shown))
+    monkeypatch.setattr(engine, "look", lambda _patience: Answer(1, list(shown), None))
     monkeypatch.setattr(engine, "follow", lambda _model: shown[0])
     monkeypatch.setattr(engine, "act", act)
     monkeypatch.setattr(engine, "delete", lambda _model: shown.clear())
     monkeypatch.setattr(engine, "discard", lambda _model: True)
-    pick = {"id": big, "name": "Big <b>model</b>", "size": 22 * 1024**3, "desc": "", "speed": 12.3}
+    pick = {"id": big, "name": "Big <b>model</b>", "size": 22 * 1024**3, "desc": "Quick."}
     monkeypatch.setattr(engine, "picks", lambda: [pick])
 
     pg.click("#sidebarModelsBtn")
     card = pg.locator(".mb-pick", has_text="Big <b>70B A3B")
-    sync_api.expect(card).to_contain_text("Up to 12.3 tokens a second")
+    sync_api.expect(card).to_contain_text("Quick.")
     assert pg.locator(".mb-tab").count() == 4
     # The first one brings the program that runs it, and says so before installing anything.
     card.get_by_role("button", name="Download").click()
@@ -693,7 +786,7 @@ def test_a_model_bigger_than_the_card_works_like_any_other(app, page, monkeypatc
     listed.locator("[data-dots]").click()
     pg.click("#ctxMenu >> text=Load into memory")
     sync_api.expect(listed.locator("[data-mem]")).to_have_text("Unload")
-    sync_api.expect(listed).to_contain_text("In memory · 6 GB")
+    sync_api.expect(listed).to_contain_text("Loaded · 6 GB")
     listed.locator("[data-mem]").click()
     sync_api.expect(listed.locator("[data-mem]")).to_be_hidden()
     listed.locator("[data-dots]").click()
@@ -809,9 +902,9 @@ def test_the_selected_model_can_be_deleted_while_idle(page, app, monkeypatch):
     pg.click("#modelsModal [id$=Close]")
     pg.fill("#input", "hello")
     pg.keyboard.press("Enter")
-    # Sending without a model leads to the one suggested above, and the message stays in the box.
+    # Sending without a model leads to the one suggested above, and the message waits for it.
     pg.wait_for_selector("#firstModel [data-pull]:focus")
-    assert pg.input_value("#input") == "hello"
+    assert pg.inner_text("#queueBox").split("\n\n") == ["Sent when you have a model", "hello"]
     _shot(pg, "no-model")
     pg.click("#modelSwitch")
     pg.wait_for_selector("#modelMenu:not(.hidden) >> text=No models yet")

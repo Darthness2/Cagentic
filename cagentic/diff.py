@@ -110,30 +110,49 @@ def render(
             for line in diff_lines
         ]
 
-    out = []
     shown = _shorten(diff_lines[:max_lines])
-    for line in shown:
-        line = ui.sanitize(line)
-        if not colorize:
-            out.append(line)
-            continue
-        if line.startswith("+++") or line.startswith("---"):
-            rendered = ui.color(line, ui.BOLD)
-        elif line.startswith("@@"):
-            rendered = ui.color(line, ui.DUSK)
-        elif line.startswith("+"):
-            rendered = ui.color(line, ui.GREEN)
-        elif line.startswith("-"):
-            rendered = ui.color(line, ui.RED)
-        else:
-            rendered = ui.color(line, ui.SOFT)
-        out.append(ui.truncate(rendered, ui.width()))
-
     remaining = len(diff_lines) - len(shown) + hidden
+    if colorize:
+        return "\n".join(_drawn(shown, remaining))
+    out = [ui.sanitize(line) for line in shown]
     if remaining > 0:
-        note = f"  … +{remaining} more diff line(s) (truncated)"
-        out.append(note if not colorize else ui.truncate(ui.color(note, ui.SOFT), ui.width()))
+        out.append(f"  … +{remaining} more diff line(s) (truncated)")
     return "\n".join(out)
+
+
+def _drawn(lines: list[str], remaining: int) -> list[str]:
+    """A patch the way the app shows it (`changeView` in app.js), below the name of the file.
+
+    "Line 12" instead of "@@ -12,7 +12,9 @@", a new file as the text it is, and the sign apart from
+    the line: "+- Passport" is a list item that was added."""
+    fresh = any(line.startswith("@@ -0,0 ") for line in lines)
+    out: list[str] = []
+    for line in lines[2:]:
+        line = ui.sanitize(line).expandtabs(4)
+        if at := re.match(r"@@ -\d+(?:,\d+)? \+(\d+)", line):
+            if out or at[1] not in ("0", "1"):
+                out.append(ui.color(f"Line {at[1]}", ui.DUSK))
+        elif fresh:
+            out.append(ui.color(line[1:], ui.MUTED))
+        else:
+            tone = {"+": ui.GREEN, "-": ui.RED}.get(line[:1], ui.SOFT)
+            out.append(ui.color(f"{line[:1] or ' '} {line[1:]}", tone))
+    if remaining > 0:
+        out.append(
+            ui.color(f"… and {remaining:,} more line{'' if remaining == 1 else 's'}", ui.SOFT)
+        )
+    return [ui.truncate(f"    {line}", ui.width()) for line in out]
+
+
+def title(path: str, old: str, new: str) -> str:
+    """The line above a patch in the terminal: which file, and how much of it changes."""
+    adds, dels = stats(old, new)
+    if old:
+        size = ui.color(f"+{adds}", ui.GREEN) + " " + ui.color(f"-{dels}", ui.RED)
+    else:
+        size = ui.color(f"new, {adds:,} line{'' if adds == 1 else 's'}", ui.MUTED)
+    name = ui.truncate(ui.single_line(path), max(8, ui.width() - ui._vlen(size) - 4))
+    return f"  {ui.color(name, ui.SURFACE)}  {size}"
 
 
 def stats(old: str, new: str) -> tuple[int, int]:

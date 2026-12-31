@@ -109,6 +109,24 @@ def frees_at_once(keep_alive: Any) -> bool:
     return not isinstance(keep_alive, bool) and keep_alive == 0
 
 
+def never_frees(keep_alive: Any) -> bool:
+    """Whether *keep_alive* is "until Ollama quits": anything below zero."""
+    if isinstance(keep_alive, str):
+        return keep_alive.strip().startswith("-") and not frees_at_once(keep_alive)
+    return isinstance(keep_alive, (int, float)) and keep_alive < 0
+
+
+def in_seconds(keep_alive: Any) -> float | None:
+    """How long *keep_alive* is; infinity for "until Ollama quits", None when it says nothing."""
+    if never_frees(keep_alive):
+        return float("inf")
+    if isinstance(keep_alive, str):
+        units = {"ms": 0.001, "s": 1, "m": 60, "h": 3600}
+        parts = re.findall(r"(\d+(?:\.\d+)?)(ms|s|m|h)", keep_alive)
+        return sum(float(n) * units[unit] for n, unit in parts) if parts else None
+    return None if keep_alive is None else float(keep_alive)
+
+
 def problem(dial: Dial, value: Any) -> str | None:
     """Why *value* can't be used for *dial*, or None when it can."""
     if value is None and dial.default is None:
@@ -120,7 +138,7 @@ def problem(dial: Dial, value: Any) -> str | None:
             return None
         if isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) <= 1e9:
             return None
-        if isinstance(value, str) and _DURATION.fullmatch(value.strip()):
+        if isinstance(value, str) and _DURATION.fullmatch(value):
             return None
         return f"{dial.key} must be a duration like 30m or 1h, a number of seconds, or null"
     if dial.type is bool:

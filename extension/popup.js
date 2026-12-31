@@ -1,23 +1,10 @@
-// Cagentic Bridge popup — a live status dashboard.
-//
-// Polls the local bridge's /status endpoint and shows whether Cagentic is
-// connected, which AI model is loaded, what it's currently doing, and the
-// most recent browser actions it took.
+// Cagentic's popup: whether it is connected, what it is doing, and which sites it may use.
+// connection.js, loaded before this, knows where Cagentic is.
 
 const POLL_MS = 1500;
-let port = 8765;
-let token = "";
-let timer = null;
-
 const $ = (id) => document.getElementById(id);
-
-async function loadSettings() {
-  const r = await chrome.storage.local.get(["port", "token"]);
-  port = r.port || 8765;
-  token = r.token || "";
-  $("port").value = port;
-  $("token").value = token;
-}
+const show = (id, on) => $(id).classList.toggle("hidden", !on);
+let to = null;
 
 function ago(ts) {
   const d = Date.now() / 1000 - ts;
@@ -32,207 +19,188 @@ function cap(s) {
   return s ? s[0].toUpperCase() + s.slice(1) : s;
 }
 
-function renderActivity(activity) {
-  const wrap = $("vActivity");
-  const idle = !activity || activity === "idle";
-  wrap.innerHTML = "";
-  if (!idle) {
-    const p = document.createElement("span");
-    p.className = "pulse";
-    wrap.appendChild(p);
-  }
-  const t = document.createElement("span");
-  t.textContent = idle ? "Idle" : cap(activity);
-  t.style.color = idle ? "var(--cag-text-2)" : "var(--cag-warn)";
-  wrap.appendChild(t);
+function put(tag, className, text) {
+  // Always as text, never as HTML: names and addresses come from web pages.
+  const el = document.createElement(tag);
+  el.className = className;
+  el.textContent = text;
+  return el;
 }
+
+function renderActivity(activity) {
+  const idle = !activity || activity === "idle";
+  const text = put("span", "", idle ? "Idle" : cap(activity));
+  text.style.color = idle ? "var(--cag-text-2)" : "var(--cag-warn)";
+  $("vActivity").replaceChildren(...(idle ? [] : [put("span", "pulse", "")]), text);
+}
+
+const DONE = {
+  open: "Opened", navigate: "Went to", read: "Read", click: "Clicked", click_at: "Clicked at",
+  fill: "Filled in", scroll: "Scrolled", screenshot: "Took a picture", links: "Looked for links",
+  tabs: "Listed the tabs", eval: "Ran a script", download: "Downloaded", close: "Closed",
+};
 
 function renderRecent(recent) {
-  const box = $("recent");
-  box.innerHTML = "";
-  if (!recent || !recent.length) {
-    box.innerHTML = '<div class="empty">No browser actions yet.</div>';
-    return;
-  }
-  recent.forEach((r) => {
-    const row = document.createElement("div");
-    row.className = "act " + (r.ok ? "ok" : "bad");
-    // Build with textContent (never innerHTML): r.action / r.summary are
-    // influenced by the bridge / page content, so interpolating them as HTML
-    // would be an XSS sink in the popup.
-    const mk = document.createElement("span");
-    mk.className = "mk";
-    mk.textContent = r.ok ? "✓" : "✗";
-    const name = document.createElement("span");
-    name.className = "name";
-    name.textContent = r.action || "?";
-    const sum = document.createElement("span");
-    sum.className = "sum";
-    sum.textContent = r.summary || "";
-    const when = document.createElement("span");
-    when.className = "when";
-    when.textContent = ago(r.ts);
-    row.append(mk, name, sum, when);
-    box.appendChild(row);
+  const rows = (recent || []).map((r) => {
+    const row = put("div", "act " + (r.ok ? "ok" : "bad"), "");
+    const sum = put("span", "sum", r.summary || "");
+    sum.title = r.summary || "";
+    row.append(
+      put("span", "mk", r.ok ? "✓" : "✗"),
+      put("span", "name", DONE[r.action] || r.action || "?"), sum, put("span", "when", ago(r.ts))
+    );
+    return row;
   });
+  $("recent").replaceChildren(...(rows.length ? rows : [put("div", "empty", "Nothing yet.")]));
 }
 
-// ---- site permissions -----------------------------------------------------
-// Mirrors the bridge's rules and lets the user change them for the tab they're
-// looking at. Deny wins; a non-empty allow list turns it into an allow-list.
-let siteRules = { allow: [], deny: [] };
+// ---- which sites it may use ------------------------------------------------
+// What is blocked wins. As soon as one site is allowed, all others are not.
+let rules = { allow: [], deny: [] };
+let host = "";  // of the page behind the popup
+let shown = "";
 
+// A rule for a site goes for everything below it as well, so "www." says too little: with
+// www.bank.com blocked, login.bank.com was still open.
 async function currentHost() {
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (!tab || !tab.url) return "";
-    return new URL(tab.url).hostname.toLowerCase();
+    const url = new URL(tab.url);
+    return /^https?:$/.test(url.protocol) ? url.hostname.toLowerCase().replace(/^www\./, "") : "";
   } catch (e) {
     return "";
   }
 }
 
-function renderSites(rules) {
-  siteRules = { allow: (rules && rules.allow) || [], deny: (rules && rules.deny) || [] };
-  const box = $("sites");
-  box.innerHTML = "";
-  if (!siteRules.allow.length && !siteRules.deny.length) {
-    const d = document.createElement("div");
-    d.className = "empty";
-    d.textContent = "Any site (no restrictions set).";
-    box.appendChild(d);
-    return;
-  }
-  const add = (host, kind) => {
-    const row = document.createElement("div");
-    row.className = "site " + kind;
-    const mk = document.createElement("span");
-    mk.className = "mk";
-    mk.textContent = kind === "deny" ? "\u2717" : "\u2713";
-    const name = document.createElement("span");
-    name.className = "name";
-    name.textContent = host;
-    const x = document.createElement("button");
-    x.className = "site-x";
-    x.textContent = "Remove";
-    x.title = "Remove " + host;
-    x.setAttribute("aria-label", "Remove " + host + " permission");
-    x.addEventListener("click", () => {
-      siteRules[kind] = siteRules[kind].filter((h) => h !== host);
-      saveSites();
-    });
-    row.append(mk, name, x);
-    box.appendChild(row);
+const covers = (rule, name) => name === rule || name.endsWith("." + rule);
+
+function renderSites(now) {
+  rules = { allow: (now && now.allow) || [], deny: (now && now.deny) || [] };
+  // Drawn anew every second, a button was gone between pressing and letting go of the mouse.
+  const key = JSON.stringify([rules, host]);
+  if (key === shown) return;
+  shown = key;
+  const row = (site, kind) => {
+    const remove = put("button", "site-x", "Remove");
+    remove.setAttribute("aria-label", `Remove the rule for ${site}`);
+    remove.onclick = () => save({ ...rules, [kind]: rules[kind].filter((s) => s !== site) });
+    const el = put("div", "site " + kind, "");
+    el.append(put("span", "mk", kind === "deny" ? "✗" : "✓"), put("span", "name", site), remove);
+    return el;
   };
-  siteRules.deny.forEach((h) => add(h, "deny"));
-  siteRules.allow.forEach((h) => add(h, "allow"));
-  if (siteRules.allow.length) {
-    const note = document.createElement("div");
-    note.className = "empty";
-    note.textContent = "Allow-list active: every other site is blocked.";
-    box.appendChild(note);
-  }
+  const note = rules.allow.length ? "Cagentic can only use the sites with a tick."
+    : rules.deny.length ? "Cagentic can use every other site." : "Cagentic can use every site.";
+  $("sites").replaceChildren(
+    ...rules.deny.map((site) => row(site, "deny")), ...rules.allow.map((site) => row(site, "allow")),
+    put("div", "empty", note)
+  );
+  const blocked = rules.deny.some((rule) => covers(rule, host));
+  const allowed = rules.allow.some((rule) => covers(rule, host));
+  show("siteActions", !!host);
+  $("denySite").textContent = blocked ? "Unblock this site" : "Block this site";
+  $("denySite").classList.toggle("danger", !blocked);
+  $("denySite").onclick = () => save(blocked
+    ? { ...rules, deny: rules.deny.filter((rule) => !covers(rule, host)) }
+    : { allow: rules.allow.filter((site) => site !== host), deny: [...rules.deny, host] });
+  // "Allow this site" shut Cagentic out of all others, and nothing said so before it was pressed.
+  show("allowSite", !blocked && !allowed);
+  $("allowSite").textContent = rules.allow.length ? "Allow this site too" : "Only allow this site";
+  $("allowSite").onclick = () => save({ ...rules, allow: [...rules.allow, host] });
 }
 
-async function saveSites() {
+async function save(next) {
   try {
-    const res = await fetch("http://127.0.0.1:" + port + "/sites", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Cagentic-Token": token },
-      body: JSON.stringify(siteRules),
-    });
-    const j = await res.json();
-    renderSites(j.sites || siteRules);
+    const res = await ask(to, "/sites", next);
+    renderSites((await res.json()).sites);
   } catch (e) {
-    console.warn("Cagentic: could not save site rules", e);
+    poll();
   }
 }
 
-async function setCurrentSite(kind) {
-  const host = await currentHost();
-  if (!host) return;
-  siteRules.allow = siteRules.allow.filter((h) => h !== host);
-  siteRules.deny = siteRules.deny.filter((h) => h !== host);
-  siteRules[kind].push(host);
-  await saveSites();
-}
+// ---- how it stands ---------------------------------------------------------
 
-// Opening the side panel must happen synchronously inside the click handler —
-// Chrome rejects sidePanel.open() once the call stack loses its user gesture.
-$("openPanel").addEventListener("click", async () => {
-  try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    await chrome.sidePanel.open({ windowId: tab.windowId });
-    window.close();
-  } catch (e) {
-    console.warn("Cagentic: could not open the side panel", e);
-  }
-});
-
-$("allowSite").addEventListener("click", () => setCurrentSite("allow"));
-$("denySite").addEventListener("click", () => setCurrentSite("deny"));
-
-function renderOnline(s) {
-  $("dot").className = "dot on";
-  $("statusText").textContent = "Connected";
-  $("statusSub").textContent = ":" + port;
-  $("details").classList.remove("hidden");
-  $("vModel").textContent = s.model || "not loaded yet";
-  renderActivity(s.activity);
-  renderSites(s.sites);
-  renderRecent(s.recent);
-  $("ver").textContent = "Cagentic v" + (s.version || "?") + " · bridge on 127.0.0.1:" + port;
-}
-
-function renderOffline(msg) {
-  $("dot").className = "dot off";
-  $("statusText").textContent = msg || "Cagentic not running";
-  $("statusSub").textContent = "";
-  $("details").classList.add("hidden");
-  $("ver").textContent = "Start Cagentic; this connects automatically.";
+function renderState(dot, text, help = "") {
+  $("dot").className = "dot " + dot;
+  $("statusText").textContent = text;
+  $("statusHelp").textContent = help;
+  show("statusHelp", !!help);
+  show("details", dot === "on");
+  show("useHere", false);
 }
 
 async function poll() {
-  if (!token) {
-    // Not paired: /status would 403, so prompt the user to paste the token
-    // Cagentic printed instead of showing a misleading "not running".
-    renderOffline("Paste the bridge token below to connect");
+  to = await connection();
+  show("pairing", !to.byFile);
+  if (!to.token) {
+    renderState("off", "Not connected yet", "Easiest is to add the extension from the folder that " +
+      "Cagentic shows under Settings > Tools > Browser: the key is in it. Or paste the key here.");
     return;
   }
+  let s;
   try {
-    const res = await fetch("http://127.0.0.1:" + port + "/status", {
-      method: "GET",
-      headers: { "X-Cagentic-Token": token },
-    });
+    const res = await askWhoeverIsThere(to, "/status");
     if (res.status === 403) {
-      renderOffline("Bridge token rejected — re-paste it");
+      renderState("off", "This extension has an old key", to.byFile
+        ? "Remove it on chrome://extensions, and add it again. Cagentic shows how under Settings > " +
+          "Tools > Browser."
+        : "Paste the new one here.");
       return;
     }
-    if (!res.ok) throw new Error("bad status");
-    renderOnline(await res.json());
+    s = await res.json();
   } catch (e) {
-    console.warn("Cagentic: status poll failed", e);
-    renderOffline();
+    renderState("off", "Cagentic isn’t running", "Open the app, or start it in a terminal. This connects by itself.");
+    return;
   }
+  if (s.connected) {
+    renderState("on", "Connected");
+  } else {
+    // Chrome has put the worker behind this popup to sleep.
+    chrome.runtime.sendMessage("wake").catch(() => {});
+    renderState("wait", "Connecting…");
+  }
+  if (!s.in_use) {
+    renderState("wait", "Connected, but not in use", "Cagentic is using another browser at the moment.");
+    show("useHere", true);
+    return;
+  }
+  $("vModel").textContent = s.model || "None yet";
+  renderActivity(s.activity);
+  renderSites(s.sites);
+  renderRecent(s.recent);
+  $("ver").textContent = "Cagentic " + (s.version || "");
 }
 
-$("save").addEventListener("click", async () => {
-  const save = $("save");
-  save.disabled = true;
-  save.textContent = "Saving…";
-  port = parseInt($("port").value, 10) || 8765;
-  token = $("token").value.trim();
+$("useHere").onclick = async () => {
+  await ask(to, "/use", {}).catch(() => {});
+  poll();
+};
+
+$("save").onclick = async () => {
+  const port = parseInt($("port").value, 10) || DEFAULT_PORT;
+  await chrome.storage.local.set({ port, token: $("token").value.trim() });
+  poll();
+};
+
+// The panel is opened with the click itself. Asked for the window first, Chrome no longer took it
+// for something a person did.
+let windowId = null;
+$("openPanel").onclick = async () => {
   try {
-    await chrome.storage.local.set({ port, token });
-    await poll();
-  } finally {
-    save.disabled = false;
-    save.textContent = "Save";
+    await chrome.sidePanel.open({ windowId });
+    window.close();
+  } catch (e) {
+    console.debug("Cagentic: could not open the side panel", e);
   }
-});
+};
 
 (async () => {
-  await loadSettings();
-  poll();
-  timer = setInterval(poll, POLL_MS);
+  const saved = await chrome.storage.local.get(["port", "token"]);
+  $("port").value = saved.port || DEFAULT_PORT;
+  $("token").value = saved.token || "";
+  windowId = (await chrome.windows.getCurrent()).id;
+  host = await currentHost();
+  for (;;) {
+    await poll();
+    await new Promise((done) => setTimeout(done, POLL_MS));
+  }
 })();

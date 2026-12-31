@@ -13,6 +13,7 @@ from pathlib import Path
 
 from cagentic.project_scope import (
     MAX_BODY_BYTES,
+    command_in,
     command_summary,
     discover_commands,
     find_skill,
@@ -70,14 +71,16 @@ class TestDiscovery(_Repo):
         self.command("review", "Review $ARGUMENTS carefully.")
         self.assertEqual(set(discover_commands(self.root)), {"review"})
 
-    def test_unusable_names_are_skipped(self) -> None:
-        """A filename that can't be typed as a slash command is not a command."""
-        d = self.root / ".cagentic" / "commands"
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "has space.md").write_text("x", encoding="utf-8")
-        (d / "-leading.md").write_text("x", encoding="utf-8")
-        (d / "ok.md").write_text("x", encoding="utf-8")
-        self.assertEqual(set(discover_commands(self.root)), {"ok"})
+    def test_a_command_is_named_after_its_file_as_far_as_that_can_be_typed(self) -> None:
+        """A name with a space or an accent in it was left out, and nothing said so."""
+        for name in ("Release notes", "code_review", "özet", "отчёт", "ok", "!"):
+            self.command(name, "x")
+        names = {"release-notes", "code-review", "ozet", "отчет", "ok"}
+        self.assertEqual(set(discover_commands(self.root)), names)
+        for typed in ("/release-notes", "/Code_Review x", "/özet", "/отчёт за май"):
+            self.assertIsNotNone(command_in(self.root, typed), typed)
+        for typed in ("/ok/then", "/nothing", "ok", "/", "say /ok"):
+            self.assertIsNone(command_in(self.root, typed), typed)
 
     def test_oversized_bodies_are_skipped(self) -> None:
         """A stray binary in commands/ must not be pasted into the context."""
@@ -112,6 +115,11 @@ class TestRendering(unittest.TestCase):
     def test_bare_description_line_is_stripped(self) -> None:
         body = "description: Review a file\nReview it."
         self.assertEqual(render_command(body, ""), "Review it.")
+
+    def test_only_what_a_file_says_about_itself_is_stripped(self) -> None:
+        # The first line that began with "description:" went, wherever it was.
+        body = "\ufeff---\r\ndescription: File a bug\r\n---\r\nFill in:\ntitle: …\ndescription: …"
+        self.assertEqual(render_command(body, ""), "Fill in:\ntitle: …\ndescription: …")
 
 
 class TestSummaries(unittest.TestCase):

@@ -65,11 +65,13 @@ def fmt_tokens(n: int) -> str:
 
 
 def fmt_bytes(n: float) -> str:
-    """ "36.0 GB", "167 MB", "12 KB". Decimal, as Ollama and Hugging Face count."""
-    for unit, name, digits in ((1e9, "GB", 1), (1e6, "MB", 0), (1e3, "KB", 0)):
+    """ "5.2 GB", "36 GB", "167 MB", "12 KB". Decimal, as Ollama and Hugging Face count, and
+    written as in the page (`fmtSize` in app.js)."""
+    for unit, name in ((1e9, "GB"), (1e6, "MB"), (1e3, "KB")):
         # What rounds up to the next unit belongs to it: never "1000 MB".
         if n >= unit * 0.9995:
-            return f"{n / unit:.{digits}f} {name}"
+            digits = 1 if unit == 1e9 and n < 1e11 else 0
+            return f"{n / unit:.{digits}f}".removesuffix(".0") + f" {name}"
     return f"{int(n)} bytes"
 
 
@@ -85,28 +87,24 @@ def fmt_cost(usd: float | None) -> str:
     return f"${usd:,.2f}"
 
 
-def fmt_usage_line(usage: dict, cost: dict | None = None) -> str:
-    """The per-turn footer: '↑1.2k ↓340 · 11.1k cached · $0.011'.
+def fmt_reply_line(stats: dict) -> str:
+    """The line under a reply, "28 tokens/s · 1m 4s · $0.01 (saved $0.03)", as in the app.
 
-    Cache tokens get their own segment because they are the visible proof that
-    prompt caching is working — folded into the input count they'd be invisible.
-    """
-    parts = [f"↑{fmt_tokens(usage.get('input', 0))} ↓{fmt_tokens(usage.get('output', 0))}"]
-    cached = int(usage.get("cache_read", 0) or 0)
-    if cached:
-        parts.append(f"{fmt_tokens(cached)} cached")
-    if cost:
-        spent = cost.get("spent")
-        if spent is not None:
-            money = fmt_cost(spent)
-            saved = cost.get("saved") or 0.0
-            # Only claim a saving worth a cent — rounding noise reads as spin.
-            if saved >= 0.005:
-                money += f" (saved {fmt_cost(saved)})"
-            parts.append(money)
-    ms = int(usage.get("ms", 0) or 0)
-    # Below a second `fmt_duration` renders "0s", which is noise rather than
-    # information — a turn that fast doesn't need a timing at all.
-    if ms >= 1000:
-        parts.append(fmt_duration(ms / 1000.0))
+    The speed counts the writing only, not the loading and reading before it. No price for a
+    model that runs on this computer, and none where the rate isn't known."""
+    parts = []
+    written, writing = int(stats.get("output") or 0), int(stats.get("write_ms") or 0) / 1000
+    if written >= 20 and writing >= 0.2:
+        speed = written / writing
+        parts.append(f"{speed:.1f} tokens/s" if speed < 10 else f"{speed:.0f} tokens/s")
+    seconds = float(stats.get("seconds") or 0)
+    if seconds >= 1:
+        minutes, rest = divmod(round(seconds), 60)
+        parts.append(" ".join(f"{n}{unit}" for n, unit in ((minutes, "m"), (rest, "s")) if n))
+    cost = stats.get("cost") or {}
+    if (cost.get("spent") or 0) > 0:
+        saved = cost.get("saved") or 0.0
+        # Only claim a saving worth a cent — rounding noise reads as spin.
+        less = f" (saved {fmt_cost(saved)})" if saved >= 0.005 else ""
+        parts.append(fmt_cost(cost["spent"]) + less)
     return " · ".join(parts)

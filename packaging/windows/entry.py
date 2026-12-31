@@ -25,7 +25,24 @@ def is_cli(executable: str) -> bool:
     return False
 
 
+def keep_our_libraries() -> None:
+    """Don't hand the app's own libraries to the programs it starts.
+
+    PyInstaller's launcher has Windows look for libraries in _internal before its own folder, and
+    a program started from here inherits that. A Python of the person's own can end up with our
+    OpenSSL, and Ollama, which stays when Cagentic closes, with our C++ runtime: a file that an
+    update has to replace. For this process alone the folder is named in another way.
+    """
+    folder = getattr(sys, "_MEIPASS", "")
+    if sys.platform == "win32" and folder:
+        import ctypes
+
+        os.add_dll_directory(folder)
+        ctypes.windll.kernel32.SetDllDirectoryW(None)
+
+
 if __name__ == "__main__":
+    keep_our_libraries()
     if is_cli(sys.executable):
         from cagentic import cli, updater
 

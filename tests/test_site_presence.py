@@ -143,3 +143,37 @@ def test_site_origins_normalises_case_and_trailing_slash():
     assert _site_origins("https://cagentic.vercel.app:8443") == frozenset(
         {"https://cagentic.vercel.app:8443"}
     )
+
+
+def _post(gw: Gateway, path: str, headers: dict[str, str]) -> int:
+    url = f"http://127.0.0.1:{gw.port}{path}"
+    req = urllib.request.Request(url, data=b'{"code": "000000"}', headers=headers)
+    try:
+        with urllib.request.urlopen(req) as resp:
+            return resp.status
+    except urllib.error.HTTPError as exc:
+        return exc.code
+
+
+@pytest.mark.parametrize("origin", ["null", "file://", "http://", "chrome-extension://abc"])
+def test_a_page_without_an_address_is_not_a_page_of_this_computer(gateway, origin: str) -> None:
+    # Any website can put a sandboxed frame in its page. Its requests carry "Origin: null", and
+    # that counted as local: the frame read which models are installed, and could try pairing codes.
+    gw = gateway()
+    status, headers, body = _get(gw, "/api/presence", {"Origin": origin})
+    assert status == 403 and b"cagentic" not in body
+    assert "Access-Control-Allow-Origin" not in headers
+    assert _get(gw, "/", {"Origin": origin})[0] == 403
+    gw.begin_pairing()
+    assert _post(gw, "/api/pair", {"Origin": origin}) == 403
+    assert _post(gw, "/api/pair", {"Host": "attacker.example"}) == 403
+    assert gw.pairing_status()["attempts_left"] == gw.PAIR_MAX_TOTAL_ATTEMPTS
+
+
+def test_another_site_can_not_load_anything_from_here(gateway) -> None:
+    # The icon as a picture or the script as a script told any website that Cagentic is running.
+    gw = gateway()
+    for path in ("/", "/app.js", "/app.css", "/favicon.svg", "/api/presence", "/nothing"):
+        assert _get(gw, path)[1].get("Cross-Origin-Resource-Policy") == "same-origin", path
+    policy = _get(gw, "/")[1]["Content-Security-Policy"]
+    assert "base-uri 'none'" in policy and "form-action 'none'" in policy

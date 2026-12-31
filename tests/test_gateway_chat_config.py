@@ -59,9 +59,9 @@ def test_an_unknown_mode_falls_back_rather_than_erroring(tmp_path, monkeypatch):
 def test_the_mode_applies_during_a_turn(tmp_path, monkeypatch):
     gw = make_gateway(tmp_path, monkeypatch)
     gw.set_chat_config(gw.session["id"], mode="unrestricted")
-    state = gw.agent.state
+    state = gw.engine.state
 
-    with gw._chat_settings_applied(gw.session, gw.engine, state):
+    with gw._chat_settings_applied(gw._open):
         allowed, reason = can_use_tool("write_file", {"path": "a.txt"}, state, always_deny)
         assert allowed and reason == "yolo mode"
 
@@ -70,11 +70,12 @@ def test_the_mode_is_put_back_afterwards(tmp_path, monkeypatch):
     # The whole safety argument for per-chat modes rests on this.
     gw = make_gateway(tmp_path, monkeypatch)
     gw.set_chat_config(gw.session["id"], mode="unrestricted")
-    state = gw.agent.state
+    state = gw.engine.state
     assert not state.yolo
 
-    with gw._chat_settings_applied(gw.session, gw.engine, state):
+    with gw._chat_settings_applied(gw._open):
         assert state.yolo
+        assert not gw.agent.state.yolo, "other chats go by this one, and at the same time"
 
     assert not state.yolo, "an unrestricted chat left approvals disarmed for everything else"
     allowed, _ = can_use_tool("write_file", {"path": "a.txt"}, state, always_deny)
@@ -84,10 +85,10 @@ def test_the_mode_is_put_back_afterwards(tmp_path, monkeypatch):
 def test_the_mode_is_put_back_even_when_the_turn_raises(tmp_path, monkeypatch):
     gw = make_gateway(tmp_path, monkeypatch)
     gw.set_chat_config(gw.session["id"], mode="unrestricted")
-    state = gw.agent.state
+    state = gw.engine.state
 
     try:
-        with gw._chat_settings_applied(gw.session, gw.engine, state):
+        with gw._chat_settings_applied(gw._open):
             raise RuntimeError("the model blew up mid-turn")
     except RuntimeError:
         pass
@@ -98,9 +99,9 @@ def test_the_mode_is_put_back_even_when_the_turn_raises(tmp_path, monkeypatch):
 def test_ask_all_applies_and_restores(tmp_path, monkeypatch):
     gw = make_gateway(tmp_path, monkeypatch)
     gw.set_chat_config(gw.session["id"], mode="ask_all")
-    state = gw.agent.state
+    state = gw.engine.state
 
-    with gw._chat_settings_applied(gw.session, gw.engine, state):
+    with gw._chat_settings_applied(gw._open):
         allowed, _ = can_use_tool("read_file", {"path": "a.txt"}, state, always_deny)
         assert not allowed, "ask-all should send even a read to the resolver"
 
@@ -117,7 +118,7 @@ def test_a_profile_reaches_the_prompt_and_is_removed_again(tmp_path, monkeypatch
     )
     before = gw.engine.system_suffix
 
-    with gw._chat_settings_applied(gw.session, gw.engine, gw.agent.state):
+    with gw._chat_settings_applied(gw._open):
         assert "careful clinician" in gw.engine.system_suffix
 
     # The suffix is rebuilt per turn, so what matters is that the persona is not still in it.
@@ -133,7 +134,7 @@ def test_a_profile_replaces_the_standing_prompt_rather_than_stacking(tmp_path, m
         gw.session["id"], profile={"name": "Doctor", "system_prompt": "Be a clinician."}
     )
 
-    with gw._chat_settings_applied(gw.session, gw.engine, gw.agent.state):
+    with gw._chat_settings_applied(gw._open):
         suffix = gw.engine.system_suffix
 
     # A profile is a persona, not an addition to one.
@@ -149,12 +150,14 @@ def test_temperature_and_effort_are_restored(tmp_path, monkeypatch):
         gw.session["id"], profile={"name": "Precise", "temperature": 0.05, "effort": "high"}
     )
 
-    with gw._chat_settings_applied(gw.session, gw.engine, gw.agent.state):
+    with gw._chat_settings_applied(gw._open):
         assert gw.engine.temperature == 0.05
-        assert gw.agent.state.effort == "high"
+        assert gw.engine.state.effort == "high"
+        # And nowhere else, not even in Settings while this chat is answered.
+        assert gw.agent.state.effort == "medium" and gw.get_settings()["temperature"] == 0.4
 
     assert gw.engine.temperature == 0.4
-    assert gw.agent.state.effort == "medium"
+    assert gw.engine.state.effort == "medium"
 
 
 def test_an_out_of_range_temperature_is_ignored(tmp_path, monkeypatch):
@@ -162,7 +165,7 @@ def test_an_out_of_range_temperature_is_ignored(tmp_path, monkeypatch):
     gw.engine.temperature = 0.4
     gw.set_chat_config(gw.session["id"], profile={"name": "Broken", "temperature": 99})
 
-    with gw._chat_settings_applied(gw.session, gw.engine, gw.agent.state):
+    with gw._chat_settings_applied(gw._open):
         assert gw.engine.temperature == 0.4
 
 
@@ -200,26 +203,26 @@ def test_auto_approve_in_settings_reaches_an_ordinary_chat(tmp_path, monkeypatch
     # The page has no per-chat mode at all, so every chat ran as "restricted" and the
     # Auto-approve switch did nothing: Settings said on, and every tool still asked.
     gw = make_gateway(tmp_path, monkeypatch)
-    state = gw.agent.state
+    state = gw.engine.state
 
     gw.update_settings({"yolo": True})
 
-    with gw._chat_settings_applied(gw.session, gw.engine, state):
+    with gw._chat_settings_applied(gw._open):
         allowed, reason = can_use_tool("write_file", {"path": "a.txt"}, state, always_deny)
         assert allowed and reason == "yolo mode"
     assert gw.chat_config(gw.session)["mode"] == "unrestricted"
 
     gw.update_settings({"yolo": False})
 
-    with gw._chat_settings_applied(gw.session, gw.engine, state):
+    with gw._chat_settings_applied(gw._open):
         assert not can_use_tool("write_file", {"path": "a.txt"}, state, always_deny)[0]
 
 
 def test_a_setting_changed_during_a_reply_is_not_put_back(tmp_path, monkeypatch):
     gw = make_gateway(tmp_path, monkeypatch)
-    state = gw.agent.state
+    state = gw.engine.state
 
-    with gw._chat_settings_applied(gw.session, gw.engine, state):
+    with gw._chat_settings_applied(gw._open):
         gw.update_settings({"yolo": True, "temperature": 1.1, "effort": "high"})
         # At once, too: the rest of this reply already runs under it.
         assert state.yolo
@@ -231,10 +234,10 @@ def test_a_setting_changed_during_a_reply_is_not_put_back(tmp_path, monkeypatch)
 
 def test_a_chats_own_mode_holds_while_auto_approve_changes(tmp_path, monkeypatch):
     gw = make_gateway(tmp_path, monkeypatch)
-    state = gw.agent.state
+    state = gw.engine.state
     gw.set_chat_config(gw.session["id"], mode="restricted")
 
-    with gw._chat_settings_applied(gw.session, gw.engine, state):
+    with gw._chat_settings_applied(gw._open):
         gw.update_settings({"yolo": True})
         assert not state.yolo, "this chat was told to ask"
         assert gw.get_settings()["yolo"], "but the switch in Settings is on"
@@ -242,7 +245,7 @@ def test_a_chats_own_mode_holds_while_auto_approve_changes(tmp_path, monkeypatch
     assert state.yolo
 
     gw.set_chat_config(gw.session["id"], mode="unrestricted")
-    with gw._chat_settings_applied(gw.session, gw.engine, state):
+    with gw._chat_settings_applied(gw._open):
         gw.update_settings({"yolo": False})
 
     assert not state.yolo
@@ -258,17 +261,15 @@ def test_a_profile_does_not_pin_the_approval_mode(tmp_path, monkeypatch):
 
 
 def test_a_chat_on_its_own_engine_follows_the_switch_as_it_is_now(tmp_path, monkeypatch):
-    from cagentic.state import AppState
-
-    # A saved chat's engine is built once and kept, with the switches of that moment.
+    # A saved chat's engine was built once and kept, with the switches of that moment.
     gw = make_gateway(tmp_path, monkeypatch)
-    own_state = AppState(workspace=gw.agent.state.workspace, home=tmp_path, yolo=True)
+    gw.update_settings({"yolo": True})
+    one, other = gw._open, gw._begin_chat()
+    gw.update_settings({"yolo": False})
+    with gw._chat_settings_applied(other):
+        assert not other.engine.state.yolo
 
-    with gw._chat_settings_applied({"id": "other"}, gw.engine, own_state):
-        assert not own_state.yolo
-
-    # Another chat with its own mode is running on the shared state: that is not the switch.
-    gw.set_chat_config(gw.session["id"], mode="unrestricted")
-    with gw._chat_settings_applied(gw.session, gw.engine, gw.agent.state):
-        with gw._chat_settings_applied({"id": "other"}, gw.engine, own_state):
-            assert not own_state.yolo
+        # Another chat with its own mode is answered at the same time: that is not the switch.
+        gw.set_chat_config(one.id, mode="unrestricted")
+        with gw._chat_settings_applied(one):
+            assert one.engine.state.yolo and not other.engine.state.yolo

@@ -37,6 +37,8 @@ _log = logging.getLogger("cagentic.desktop")
 AUTOSTART_NAME = "Cagentic"
 BACKGROUND_FLAG = "--background"
 _RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+# Task Manager and Windows' Settings leave a Run entry where it is and note here that it is off.
+_APPROVED_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 LAUNCH_AGENT_LABEL = "app.cagentic.desktop"
 
 
@@ -96,16 +98,54 @@ def autostart_supported() -> bool:
     return sys.platform == "win32" or sys.platform.startswith("linux")
 
 
+def _windows_value(key_name: str) -> Any:
+    """What Windows' registry has under Cagentic's name in one of the two keys; None for nothing."""
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_name) as key:  # type: ignore[attr-defined]
+            return winreg.QueryValueEx(key, AUTOSTART_NAME)[0]  # type: ignore[attr-defined]
+    except OSError:
+        return None
+
+
+def _delete_windows_value(key_name: str) -> None:
+    import winreg
+
+    try:
+        with winreg.OpenKey(  # type: ignore[attr-defined]
+            winreg.HKEY_CURRENT_USER,  # type: ignore[attr-defined]
+            key_name,
+            0,
+            winreg.KEY_SET_VALUE,  # type: ignore[attr-defined]
+        ) as key:
+            winreg.DeleteValue(key, AUTOSTART_NAME)  # type: ignore[attr-defined]
+    except FileNotFoundError:
+        pass
+
+
+def _write_run_value() -> None:
+    import winreg
+
+    # Created if need be: an account in which nothing has ever started with Windows has no such key.
+    with winreg.CreateKeyEx(  # type: ignore[attr-defined]
+        winreg.HKEY_CURRENT_USER,  # type: ignore[attr-defined]
+        _RUN_KEY,
+        0,
+        winreg.KEY_SET_VALUE,  # type: ignore[attr-defined]
+    ) as key:
+        command = _windows_command_line(launch_command())
+        winreg.SetValueEx(key, AUTOSTART_NAME, 0, winreg.REG_SZ, command)  # type: ignore[attr-defined]
+
+
 def autostart_enabled() -> bool:
     if sys.platform == "win32":
-        try:
-            import winreg
-
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY) as key:  # type: ignore[attr-defined]
-                winreg.QueryValueEx(key, AUTOSTART_NAME)  # type: ignore[attr-defined]
-            return True
-        except OSError:
+        if _windows_value(_RUN_KEY) is None:
             return False
+        # Switched off in Task Manager, it used to be shown as on, and turning it off and on again
+        # changed nothing. An odd first byte is off.
+        approved = _windows_value(_APPROVED_KEY)
+        return not (isinstance(approved, bytes) and approved and approved[0] & 1)
     if sys.platform.startswith("linux"):
         return _xdg_autostart_file().is_file()
     if sys.platform == "darwin":
@@ -117,27 +157,12 @@ def set_autostart(enabled: bool) -> bool:
     """Turn starting at sign-in on or off. True if the change took."""
     try:
         if sys.platform == "win32":
-            import winreg
-
-            with winreg.OpenKey(  # type: ignore[attr-defined]
-                winreg.HKEY_CURRENT_USER,  # type: ignore[attr-defined]
-                _RUN_KEY,
-                0,
-                winreg.KEY_SET_VALUE,  # type: ignore[attr-defined]
-            ) as key:
-                if enabled:
-                    winreg.SetValueEx(  # type: ignore[attr-defined]
-                        key,
-                        AUTOSTART_NAME,
-                        0,
-                        winreg.REG_SZ,  # type: ignore[attr-defined]
-                        _windows_command_line(launch_command()),
-                    )
-                else:
-                    try:
-                        winreg.DeleteValue(key, AUTOSTART_NAME)  # type: ignore[attr-defined]
-                    except FileNotFoundError:
-                        pass
+            if enabled:
+                _write_run_value()
+            else:
+                _delete_windows_value(_RUN_KEY)
+            # Either way it is the person's newest word on it, and without a note it is on.
+            _delete_windows_value(_APPROVED_KEY)
             return True
         if sys.platform.startswith("linux"):
             path = _xdg_autostart_file()
@@ -174,11 +199,8 @@ def _stored_command() -> str | None:
     """What the sign-in entry launches now, in the form set_autostart writes it; None if off."""
     try:
         if sys.platform == "win32":
-            import winreg
-
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY) as key:  # type: ignore[attr-defined]
-                value, _kind = winreg.QueryValueEx(key, AUTOSTART_NAME)  # type: ignore[attr-defined]
-            return str(value)
+            value = _windows_value(_RUN_KEY)
+            return None if value is None else str(value)
         if sys.platform.startswith("linux"):
             path = _xdg_autostart_file()
             if not path.is_file():
@@ -212,7 +234,8 @@ def repair_autostart() -> bool:
     Sign-in then starts the wrong copy or a file that is gone (a "might have been moved or
     deleted" report on Windows, Dec 2026, is what sent us looking), while the toggle still shows
     on because it only asks whether an entry exists. Only the packaged app repairs: a source checkout opened once must
-    not take sign-in away from the installed app. Off stays off; this never turns it on.
+    not take sign-in away from the installed app. Off stays off, in Task Manager as well; this
+    never turns it on.
     """
     if not getattr(sys, "frozen", False) or not autostart_supported():
         return False
@@ -226,7 +249,14 @@ def repair_autostart() -> bool:
     if same:
         return False
     _log.info("start-at-sign-in pointed at %r; pointing it at this app", stored)
-    return set_autostart(True)
+    if sys.platform != "win32":
+        return set_autostart(True)
+    try:
+        _write_run_value()
+        return True
+    except OSError:
+        _log.warning("could not repair start-at-sign-in", exc_info=True)
+        return False
 
 
 # ------------------------------------------------------------------------------ the tray ----
@@ -251,12 +281,19 @@ class Tray:
         on_quit: Callable[[], None],
         on_check_updates: Callable[[], None] | None = None,
         on_install_cli: Callable[[], None] | None = None,
+        on_session_end: Callable[[], None] = lambda: None,
     ) -> None:
         self._icon_path = icon_path
         self._on_open = on_open
         self._on_quit = on_quit
         self._on_check_updates = on_check_updates
         self._on_install_cli = on_install_cli
+        self._on_session_end = on_session_end
+        self._clicked = on_open  # what a click on the last message does (Windows)
+        self._stopped = threading.Event()
+        # Messages for when Windows has taken the icon; it shows none before. None: it has.
+        self._held: list[tuple] | None = [] if sys.platform == "win32" else None
+        self._holding = threading.Lock()
         self._icon: Any = None
         self._detached = sys.platform == "darwin"
 
@@ -312,8 +349,22 @@ class Tray:
                 except Exception:
                     _log.debug("menu-bar icon left as a plain image", exc_info=True)
                 return True
-            self._icon = pystray.Icon("cagentic", image, "Cagentic", menu)
-            threading.Thread(target=self._icon.run, name="cagentic-tray", daemon=True).start()
+            self._icon = icon = pystray.Icon("cagentic", image, "Cagentic", menu)
+            setup: Callable[[Any], None] | None = None
+            if sys.platform == "win32":
+                from . import desktop_windows
+
+                desktop_windows.teach_tray_icon(icon, self._on_session_end, self._message_clicked)
+                icon._icon_handle = desktop_windows.small_icon(self._icon_path.with_suffix(".ico"))
+                gone = self._stopped = threading.Event()
+
+                def setup(icon: Any) -> None:
+                    if desktop_windows.show_tray_icon(icon, gone):
+                        self._came_up()
+
+            threading.Thread(
+                target=icon.run, args=(setup,), name="cagentic-tray", daemon=True
+            ).start()
             return True
         except Exception:
             _log.warning("tray icon unavailable; closing the window will quit", exc_info=True)
@@ -324,14 +375,54 @@ class Tray:
     def running(self) -> bool:
         return self._icon is not None
 
-    def notify(self, message: str) -> None:
+    def notify(
+        self, message: str, title: str = "Cagentic", clicked: Callable[[], None] | None = None
+    ) -> None:
+        """Show a message of the system. A click on it opens the app, or does *clicked*; only on
+        Windows, as nowhere else pystray would hear of it."""
+        with self._holding:
+            if self._held is not None:
+                self._held.append((message, title, clicked))
+                return
+        self._clicked = clicked or self._on_open
         try:
             if self._icon is not None:
-                self._icon.notify(message, "Cagentic")
+                if sys.platform == "win32":
+                    from .desktop_windows import message_fits
+
+                    message, title = message_fits(message, 255), message_fits(title, 63)
+                self._icon.notify(message, title)
         except Exception:
-            _log.debug("tray notification failed", exc_info=True)
+            _log.warning("could not show a message at the tray icon", exc_info=True)
+
+    def _came_up(self) -> None:
+        """Right after sign-in that takes a while, and the first reminders of the day were lost."""
+        with self._holding:
+            held, self._held = self._held, None
+        for message in held or ():
+            self.notify(*message)
+
+    def _message_clicked(self) -> None:
+        # Not here: the icon's window answers nobody until this returns.
+        threading.Thread(target=self._clicked, name="cagentic-tray-action", daemon=True).start()
+
+    def refresh(self) -> None:
+        """Draw the menu again after something it shows was changed elsewhere."""
+        icon = self._icon
+        if icon is None:
+            return
+        try:
+            if self._detached:
+                from . import desktop_macos
+
+                desktop_macos.on_main_thread(icon.update_menu)
+            else:
+                icon.update_menu()
+        except Exception:
+            _log.debug("could not refresh the tray menu", exc_info=True)
 
     def stop(self) -> None:
+        self._stopped.set()
         icon, self._icon = self._icon, None
         if icon is None:
             return

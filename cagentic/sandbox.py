@@ -108,6 +108,22 @@ def describe(config: object = None) -> str:
     return "none"
 
 
+def unconfined(config: object = None) -> str:
+    """What it means for the person that commands aren't confined here; "" when they are."""
+    shell = config.get("shell") if isinstance(config, dict) else None
+    off = isinstance(shell, dict) and str(shell.get("sandbox", "auto")).lower() == "off"
+    if not off and _kind(config) != "none":
+        return ""
+    text = "Commands are not confined here: one that runs can change any file you can."
+    if off:
+        return text  # their own choice, so nothing to advise
+    if os.name == "nt":
+        return f'{text} "Confine commands" in the app, Settings > Tools, keeps them to this folder.'
+    if sys.platform.startswith("linux"):
+        return f"{text} With bubblewrap installed they are kept to this folder."
+    return text
+
+
 def _quote_profile_path(path: str) -> str:
     """Escape a path for a Seatbelt profile string literal."""
     return path.replace("\\", "\\\\").replace('"', '\\"')

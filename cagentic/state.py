@@ -7,7 +7,9 @@ record, observers register a callback and get notified on every update.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import MISSING, dataclass, field, fields
 from pathlib import Path
 from typing import Any, Callable
 
@@ -104,6 +106,10 @@ class AppState:
     # (permissions.tool_is_enabled), not just in the schemas offered.
     tool_allowlist: frozenset[str] | None = None
 
+    # Nobody reads along or can answer: a routine, or a helper of another agent. Its prompt then
+    # doesn't speak of a chat, and doesn't send the user to Settings for what only it lacks.
+    unattended: bool = False
+
     # Edit history for /undo, /diff and /rewind: list of
     #   {"ts", "path", "before", "after", "op", "turn"}
     # `turn` groups edits by the user turn that caused them, which is what
@@ -177,3 +183,58 @@ class AppState:
             "workspace_boundary": self.workspace_boundary,
             "insecure_ssl": self.insecure_ssl,
         }
+
+
+# What is the same in every chat of the app: who the person is, what they allow, which tools there
+# are, and the connections that are open.
+_THE_APPS = (
+    *("home", "user_name", "github_token", "insecure_ssl", "dry_run", "approval_mode"),
+    *("permissions", "permission_rules", "tool_groups", "models", "mcp", "browser"),
+)
+# The same as well, unless a chat has an answer of its own for the length of a reply.
+_UNLESS_ITS_OWN = ("yolo", "ask_all", "effort", "panels_enabled")
+
+
+class ChatState(AppState):
+    """The state of one chat in the app, where several can be answered at once.
+
+    Its folder, its model, its to-dos and what was read and changed in it are its own. With one
+    state for all of them, a chat that was opened during a reply took the folder away from it.
+    What the chats have in common is read from the app's state and written there, so a setting
+    counts in all of them from the moment it is changed.
+    """
+
+    def __init__(self, app: AppState, workspace: Path) -> None:
+        self._app = app
+        self._own: dict[str, Any] = {}
+        for each in fields(AppState):
+            if each.name in _THE_APPS + _UNLESS_ITS_OWN:
+                continue
+            if each.default_factory is not MISSING:
+                setattr(self, each.name, each.default_factory())
+            elif each.default is not MISSING:
+                setattr(self, each.name, each.default)
+        self.workspace = workspace
+        self.plan_mode, self.tools_enabled = app.plan_mode, app.tools_enabled
+        self._listeners = app._listeners
+
+    @contextmanager
+    def own(self, **answers: Any) -> Iterator[None]:
+        """Have this chat go by *answers* for now, whatever the app's are or become meanwhile."""
+        before, self._own = self._own, {**self._own, **answers}
+        try:
+            yield
+        finally:
+            self._own = before
+
+
+def _shared(name: str) -> property:
+    def read(chat: ChatState) -> Any:
+        own = chat._own  # another thread can end them in between
+        return own[name] if name in own else getattr(chat._app, name)
+
+    return property(read, lambda chat, value: setattr(chat._app, name, value))
+
+
+for _name in _THE_APPS + _UNLESS_ITS_OWN:
+    setattr(ChatState, _name, _shared(_name))

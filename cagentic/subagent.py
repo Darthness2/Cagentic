@@ -23,16 +23,87 @@ from __future__ import annotations
 
 import copy
 import logging
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from . import hang_up
-from .permissions import auto_deny_resolver, session_rules
+from .permissions import NOBODY_TO_ASK, auto_deny_resolver, runs_unasked, session_rules
 from .state import AppState
+from .steps import HELPER_DID, STOPPED
 
 if TYPE_CHECKING:  # pragma: no cover
     from .engine import QueryEngine
 
 logger = logging.getLogger(__name__)
+
+_STEPS_TOLD = 20
+# A chat may go on for a thousand steps, with somebody who can stop it. A helper that is lost was
+# lost for hours, and a local model answers nobody else meanwhile.
+MOST_STEPS = 50
+# Said about its answer to the chat that sent it. The texts of the engine speak to a person, who
+# can say "continue".
+_ENDED = {
+    "length": "The answer reached its length limit, and the rest is missing.",
+    "cut": "The connection closed before the answer was finished.",
+}
+_TOO_LONG = (
+    "The job was more than the model can read at once. Give it in smaller parts, or give the "
+    "model a longer context length."
+)
+
+
+class Trace:
+    """What a helper did, a line for each step, from its events.
+
+    It says how each step ended. It used to name the calls alone, so a file that the helper was
+    not allowed to write stood there as "Wrote file out.txt", and the chat went by that.
+    """
+
+    def __init__(self) -> None:
+        self.steps: list[str] = []
+        self.now = ""  # the step it is at, or the last one it took
+        self._about: dict[str, str] = {}
+        self._undone: set[int] = set()
+        self._for_the_chat = False
+
+    def note(self, kind: str, data: dict) -> None:
+        if kind == "tool_call":
+            self._about[str(data.get("id"))] = about = str(data.get("summary") or "")
+            doing = str(data.get("doing") or "")
+            self.now = f"{doing}: {about}" if about not in ("", ".") else doing
+        elif kind == "tool_denied":
+            self._for_the_chat |= data.get("reason") == NOBODY_TO_ASK
+        elif kind == "tool_result":
+            step, outcome = str(data.get("step") or ""), str(data.get("outcome") or "")
+            about = " ".join(self._about.pop(str(data.get("id")), "").split())
+            if about == ".":  # the folder it works in
+                about = Path(str(data.get("ctx_root") or "")).name
+            what = f"{step} {about}".strip()
+            if data.get("went") == "ok" and not outcome[:1].isupper():
+                what += f", {outcome}" if outcome else ""  # "Read notes.txt, 3 lines"
+            else:
+                if data.get("went") == "unrun":
+                    self._undone.add(len(self.steps))
+                    what = f"Not done: {what[:1].lower()}{what[1:]}"
+                what += f". {outcome.rstrip('.')}." if outcome else ""
+            self.steps.append(what)
+            self.now = what
+
+    def __str__(self) -> str:
+        """For the chat that sent it, after the answer. Empty when it used no tools."""
+        if not self.steps:
+            return ""
+        # Not more than a screen of them, and what was not done is among them in any case.
+        order = sorted(range(len(self.steps)), key=lambda i: (i not in self._undone, i))
+        lines = [self.steps[i] for i in sorted(order[:_STEPS_TOLD])]
+        if left := len(self.steps) - len(lines):
+            lines.append(f"\u2026 and {left} more step{'' if left == 1 else 's'}")
+        if self._for_the_chat:
+            lines.append(
+                "[A helper can't ask the user for a yes, and you can: if a step that was not done "
+                "is needed, take it yourself.]"
+            )
+        return "\n".join([HELPER_DID, *lines])
 
 
 def parallel_safe_groups() -> frozenset[str]:
@@ -144,6 +215,92 @@ def _model_for(parent: "QueryEngine", wanted: str | None) -> tuple[Any, str, str
     return own_client(parent), parent.model, own, f"{wanted} wasn't used: {why}. This is {own}."
 
 
+# Nobody is there to answer a question or to look at a plan or a chart. The task list and the
+# memory are the chat's own, and nobody would read what a command prints after the helper has
+# ended. One that sends helpers itself never comes to an end.
+_NOT_FOR_A_HELPER = frozenset(
+    {"bash_async", "config_get", "config_set", "skill_save", "sleep", "tool_search"}
+)
+_GROUPS_NOT_FOR_A_HELPER = frozenset(
+    {"interaction", "planning", "tasks", "teams", "subagent", "memory", "widgets"}
+)
+
+
+def _rules(chat: AppState, wanted: set[str] | None) -> dict[str, Any]:
+    """What a helper of this *chat* may do: what the chat may without asking, and never more.
+
+    `yolo` was once the only one of these that was copied, so a helper of a `--dry-run` or a
+    plan-mode chat could write files, and a project's deny rule did not hold inside one. Later a
+    helper that was given `tools=["web"]` had the web also where the person had switched it off,
+    and one of a chat that acts without asking ran the commands they had said never to.
+    """
+    from .tools import TOOL_GROUPS, active_groups
+
+    groups = active_groups(chat.tool_groups) - _GROUPS_NOT_FOR_A_HELPER
+    if chat.mcp is None or not getattr(chat.mcp, "names", lambda: True)():
+        groups.discard("mcp")  # no server is set up, so there is nothing these could list
+    if wanted is not None:
+        groups &= wanted
+    helper = AppState(
+        workspace=chat.workspace,
+        home=chat.home,
+        tool_groups=groups,
+        tool_allowlist=chat.tool_allowlist,
+        yolo=chat.yolo,
+        # Documented as a gate that yolo cannot open.
+        dry_run=chat.dry_run,
+        plan_mode=chat.plan_mode,
+        approval_mode=chat.approval_mode,
+        ask_all=chat.ask_all,
+        permission_rules={
+            **chat.permission_rules,
+            # The narrow ones the person approved at a prompt ("git status \u2026")
+            # hold for a helper too: it has nobody to ask, so without them it is
+            # refused what was already allowed.
+            "allow": [*(chat.permission_rules.get("allow") or []), *session_rules(chat)],
+        },
+        # A yes that was given in the chat ("always allow any command") was given with the person
+        # looking on, so it isn't handed on. A never is.
+        permissions={name: said for name, said in chat.permissions.items() if said == "never"},
+    )
+    helper.tool_allowlist = frozenset(
+        name
+        for group in groups
+        for name in TOOL_GROUPS[group]
+        if name not in _NOT_FOR_A_HELPER and runs_unasked(name, helper)
+    )
+    return {name: getattr(helper, name) for name in _RULES}
+
+
+_RULES = (
+    "tool_groups",
+    "tool_allowlist",
+    "yolo",
+    "dry_run",
+    "plan_mode",
+    "approval_mode",
+    "ask_all",
+    "permission_rules",
+    "permissions",
+)
+
+
+def why_no_helper(chat: AppState, wanted: set[str] | None) -> str:
+    """Why a helper of this *chat* could do nothing at all, or "". It could still write, so a
+    small model made its report up."""
+    if _rules(chat, wanted)["tool_allowlist"]:
+        return ""
+    if chat.ask_all:
+        return (
+            "the user wants to be asked about every step, and a helper can't ask. Do this "
+            "yourself, step by step."
+        )
+    return (
+        "a helper can't use any of these tools: they are switched off, or the user has to approve "
+        "each call, and a helper can't ask. Do this yourself."
+    )
+
+
 def fork_subagent(
     parent: "QueryEngine",
     prompt: str,
@@ -155,7 +312,7 @@ def fork_subagent(
     on_event: "Callable[[str, dict], None] | None" = None,
     stop_asked: "Callable[[], bool] | None" = None,
 ) -> str:
-    """Run a sub-agent and return its final answer.
+    """Run a sub-agent and return its final answer, or "ERROR: " and why there is none.
 
     `role` (optional) is appended to the system prompt — used by the team
     coordinator to give each teammate a persistent persona without
@@ -169,6 +326,7 @@ def fork_subagent(
     """
     from .engine import QueryEngine  # local import — avoids circular at module load
     from .providers import takes_tools
+    from .tools import MAX_EDIT_HISTORY
 
     client, name, spec, instead = _model_for(parent, model)
     sub_state = AppState(
@@ -177,7 +335,6 @@ def fork_subagent(
         github_token=parent.state.github_token,
         default_repository=parent.state.default_repository,
         workspace_boundary=parent.state.workspace_boundary,
-        yolo=parent.state.yolo,
         insecure_ssl=parent.state.insecure_ssl,
         # Without its spec the child took every model for one of Ollama's, and shortened what it
         # had read to fit a window that wasn't its own.
@@ -187,39 +344,17 @@ def fork_subagent(
             if name == parent.model
             else takes_tools(spec, parent.config or {})
         ),
-        # Every restriction the parent is under has to come across too. This
-        # used to copy `yolo` and nothing else, so the one permissive flag
-        # propagated while `dry_run`, the deny rules, plan mode and the enabled
-        # tool groups all silently reset to their permissive defaults — a
-        # sub-agent forked from a `--dry-run` or plan-mode session could write
-        # files, and a project `deny` rule did not apply inside one. dry_run in
-        # particular is documented as a gate that yolo cannot open.
-        dry_run=parent.state.dry_run,
-        plan_mode=parent.state.plan_mode,
-        approval_mode=parent.state.approval_mode,
-        ask_all=parent.state.ask_all,
-        permission_rules={
-            **parent.state.permission_rules,
-            # The narrow ones the person approved at a prompt ("git status …")
-            # hold for a helper too: it has nobody to ask, so without them it is
-            # refused what was already allowed.
-            "allow": [
-                *(parent.state.permission_rules.get("allow") or []),
-                *session_rules(parent.state),
-            ],
-        },
-        tool_groups=(
-            set(tool_groups)
-            if tool_groups
-            else (None if parent.state.tool_groups is None else set(parent.state.tool_groups))
-        ),
-        tool_allowlist=parent.state.tool_allowlist,
-        # Fresh permission cache — a black-box sub-agent must not inherit or
-        # mutate the parent's approvals. Unlike the fields above this one is a
-        # record of answers already given, not a restriction, so starting empty
-        # is the conservative choice.
-        permissions={},
+        unattended=True,
+        user_name=parent.state.user_name,
+        effort=parent.state.effort,
+        # What the chat is connected to. A helper started every MCP server a second time, and
+        # found the port of the Chrome extension taken.
+        mcp=parent.state.mcp,
+        browser=parent.state.browser,
+        # The number its one turn gets: /rewind takes back what it changed with the chat's own turn.
+        turn_index=parent.state.turn_index - 1,
     )
+    sub_state.update(**_rules(parent.state, tool_groups))
     sub = QueryEngine(
         client=client,
         state=sub_state,
@@ -232,15 +367,19 @@ def fork_subagent(
         # is in yolo mode, sub_state.yolo carries that through and approves.)
         permission_resolver=auto_deny_resolver,
         stream=False,
+        sent_from=list(getattr(parent, "messages", None) or []),
     )
     # A helper's transcript is mostly what it read, not what the user said.
     sub.learning = False
     sub.stop_asked = stop_asked
+    sub.most_steps = MOST_STEPS
 
-    if role:
-        # Not onto the message itself: the prompt is written again when the helper changes
-        # folder or its model turns out to have no tools, and the role was gone from then on.
-        sub.system_suffix = "=== ROLE ===\n" + role
+    # Not onto the message itself: the prompt is written again when the helper changes
+    # folder or its model turns out to have no tools, and the role was gone from then on.
+    sub.system_suffix = "=== ROLE ===\n" + role if role else ""
+    sub.project_system_prompt = getattr(parent, "project_system_prompt", "")
+    sub.project_context = getattr(parent, "project_context", "")
+    if sub.system_suffix or sub.project_system_prompt or sub.project_context:
         sub.refresh_system_prompt()
 
     # Several helpers at once run on threads of their own, where Stop didn't reach them: the turn
@@ -248,7 +387,15 @@ def fork_subagent(
     call = hang_up.current() or hang_up.turns.get(parent)
     if call is not None:
         hang_up.turns[sub] = call
-    final = ""
+
+    def follow(_whose: AppState, changed: str, _value: Any) -> None:
+        # "Act without asking" switched off, or Web, also stops what is under way. In the app this
+        # hears of the other chats too, and what they changed there is their own.
+        if changed in _RULES:
+            sub_state.update(**_rules(parent.state, tool_groups))
+
+    unfollow = parent.state.subscribe(follow)
+    final = failed = cut = ""
     try:
         with hang_up.on(call):
             for ev in sub.submit_message(prompt):
@@ -259,15 +406,28 @@ def fork_subagent(
                         # Reporting progress must never be what kills the child.
                         logger.debug("sub-agent '%s' on_event raised", title, exc_info=True)
                 if ev.kind in ("assistant", "done"):
-                    text = ev.data.get("text") or ""
-                    if text:
-                        final = text
-                elif ev.kind == "error":
-                    return f"sub-agent error: {ev.data.get('text', '')}"
+                    final = ev.data.get("text") or final
+                if ev.kind == "error":
+                    too_long = ev.data.get("code") == "too_long"
+                    failed = _TOO_LONG if too_long else str(ev.data.get("text") or "")
+                elif ending := ev.kind == "done" and ev.data.get("ending"):
+                    cut = _ENDED.get(ending["how"], "")
+                    failed = "" if cut else ending["text"]
     except Exception as e:
         # A raised provider/engine exception must not crash the parent turn —
         # the caller only handles a returned string.
         logger.warning("sub-agent '%s' crashed", title, exc_info=True)
-        return f"sub-agent error: {type(e).__name__}: {e}"
-    answer = final or "(sub-agent returned no answer)"
+        failed = f"{type(e).__name__}: {e}"
+    finally:
+        unfollow()
+        if sub_state.edit_history:
+            # /undo and /rewind knew nothing of the files a helper had changed.
+            edits = [*parent.state.edit_history, *sub_state.edit_history]
+            parent.state.update(edit_history=edits[-MAX_EDIT_HISTORY:])
+    if failed or not final:
+        # Without "ERROR:" it read as an answer, and the model told the person that all was well.
+        if not failed and (call is not None and call.ended or stop_asked and stop_asked()):
+            return f"ERROR: {STOPPED}"
+        return f"ERROR: the helper ended without an answer: {failed or 'It said nothing.'}"
+    answer = f"{final}\n\n[{cut}]" if cut else final
     return f"({instead})\n\n{answer}" if instead else answer

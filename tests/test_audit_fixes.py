@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-from cagentic import projects, reminders, sessions
+import pytest
+
+from cagentic import projects, reminders, sessions, storage
 from cagentic.background import BackgroundExecutor
 from cagentic.browser import BrowserBridge
 from cagentic.coding_tools import t_push_workspace
@@ -12,17 +14,13 @@ from cagentic.teams import TeamRegistry
 from cagentic.tools import ToolContext, t_set_workspace
 
 
-def test_background_bash_with_task_graph(tmp_path):
-    tasks = TaskGraph(root=tmp_path / "tasks")
-    executor = BackgroundExecutor(tasks)
+def test_background_bash(tmp_path):
+    executor = BackgroundExecutor()
     job_id = executor.submit_bash("printf audit-ok", tmp_path)
     job = executor.wait(job_id, timeout=5)
     assert job is not None
     assert job.status == "done"
     assert "audit-ok" in job.result
-    task = tasks.get(job.task_id or "")
-    assert task is not None
-    assert task.status == "done"
 
 
 def test_session_ids_cannot_escape_storage(tmp_path, monkeypatch):
@@ -59,7 +57,7 @@ def test_reminder_prefix_must_be_unique(tmp_path, monkeypatch):
     second = reminders.add("second")
     first.id = "rabc1111"
     second.id = "rabc2222"
-    reminders._save_all([first, second])
+    storage.put("reminders", "all", [first.to_dict(), second.to_dict()])
     assert reminders.update("rabc", status="done") is None
     assert reminders.delete("rabc") is False
     assert len(reminders.list_all(include_done=True)) == 2
@@ -94,7 +92,11 @@ def test_browser_result_delivery_round_trip():
     assert bridge._results[7] == {"ok": True, "result": {"title": "ok"}}
 
 
-def test_coordinator_marks_subagent_errors_failed(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "answer, status",
+    [("ERROR: the helper ended without an answer: boom", "failed"), ("Errors? None.", "done")],
+)
+def test_coordinator_marks_subagent_errors_failed(tmp_path, monkeypatch, answer, status):
     import cagentic.coordinator as coordinator
 
     tasks = TaskGraph(root=tmp_path / "tasks")
@@ -102,9 +104,7 @@ def test_coordinator_marks_subagent_errors_failed(tmp_path, monkeypatch):
     teams = TeamRegistry(root=tmp_path / "teams")
     teams.add_teammate("audit", "worker")
     engine = SimpleNamespace(teams=teams, task_graph=tasks)
-    monkeypatch.setattr(
-        coordinator, "fork_subagent", lambda *_args, **_kwargs: "sub-agent error: boom"
-    )
+    monkeypatch.setattr(coordinator, "fork_subagent", lambda *_args, **_kwargs: answer)
     results = tick(engine, team="audit", auto_claim=True, max_per_teammate=0)
     assert len(results) == 1
-    assert tasks.get(task.id).status == "failed"
+    assert tasks.get(task.id).status == status

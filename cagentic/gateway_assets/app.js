@@ -24,11 +24,24 @@ function sayRestarted(){
 }
 let state = {
   chats: [], currentId: null, settings: {}, busy: false, bootReady: false, creatingChat: false,
-  voiceOut: false, voiceName: '', renderedPanels: new Set(), closedWindows: [],
+  voiceOut: false, voiceName: '', renderedPanels: new Map(), closedWindows: [],
   projects: [], activeProjectId: null,
   userName: '',
-  _openProjects: new Set(), _openUnaffiliated: true, _openProjectsRoot: true,
+  _openProjects: new Set(), _openUnaffiliated: true, _openProjectsRoot: true, startedIn: '',
 };
+
+// ---- KEYS ---------------------------------------------------------------------
+// One way to write a shortcut, wherever it stands: "Ctrl Shift O", and "⌘ ⇧ O" on a Mac. The
+// sidebar said "Ctrl Shift O", its tooltip "Ctrl+Shift+O", and a menu on a Mac had a third order.
+const IS_MAC=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent||'');
+const KEY_NAMES=IS_MAC?{Mod:'\u2318',Shift:'\u21e7',Alt:'\u2325'}:{Mod:'Ctrl'};
+function keyList(combo){ return combo.split(' ').map(k=>KEY_NAMES[k]||k); }
+function keyText(combo){ return keyList(combo).join(' '); }
+function keyCaps(combo){ return '<span class="st-combo">'+keyList(combo).map(k=>'<kbd>'+esc(k)+'</kbd>').join('')+'</span>'; }
+function sendKey(){ return keyText(prefs.sendKey==='mod'?'Mod Enter':'Enter'); }
+// What a button does and the keys for it: "Hide the sidebar (Ctrl B)".
+function keyTitle(el,what){ el.title=what+' ('+keyText(el.dataset.keys)+')'; }
+document.querySelectorAll('[data-keys]').forEach(el=>{ if(el.title) keyTitle(el,el.title); else el.textContent=keyText(el.dataset.keys); });
 
 // ---- PREFERENCES (this device) ------------------------------------------------
 // How the app looks and feels on this screen: text size, width, density, the
@@ -37,6 +50,22 @@ let state = {
 // share a text size. Applied as data attributes on <html>, which app.css reads.
 const PREF_DEFAULTS={textSize:'default',width:'default',density:'comfortable',codeWrap:false,
   showStats:true,reduceMotion:false,sendKey:'enter',starters:true,voiceRate:'1'};
+// The browser keeps localStorage per port. After the port was changed in Settings, or on a day another
+// program had it, the app came up with the default theme, text size, send key and voice. A cookie is
+// the same on every port, so these are kept in one as well. It holds the last choice made on any port,
+// so it goes first.
+const LOOK_KEYS=['cagentic_prefs','cagentic_theme','cagentic_sidebar_collapsed','cagentic_voice','cagentic_voiceout'];
+try{
+  const kept=/(?:^|; )cagentic_look=([^;]*)/.exec(document.cookie), look=kept?JSON.parse(decodeURIComponent(kept[1])):{};
+  for(const key of LOOK_KEYS) if(typeof look[key]==='string') localStorage.setItem(key,look[key]);
+}catch(e){}
+function keepLook(key,value){
+  try{
+    localStorage.setItem(key,value);
+    const look={}; for(const k of LOOK_KEYS){ const v=localStorage.getItem(k); if(v!==null) look[k]=v; }
+    document.cookie='cagentic_look='+encodeURIComponent(JSON.stringify(look))+'; path=/; max-age=34560000; SameSite=Strict';
+  }catch(e){}
+}
 let prefs={...PREF_DEFAULTS};
 try{
   const saved=JSON.parse(localStorage.getItem('cagentic_prefs')||'{}');
@@ -56,7 +85,7 @@ function applyPrefs(){
 function setPref(key,value){
   if(!(key in PREF_DEFAULTS)) return;
   prefs[key]=value;
-  try{ localStorage.setItem('cagentic_prefs',JSON.stringify(prefs)); }catch(e){}
+  keepLook('cagentic_prefs',JSON.stringify(prefs));
   applyPrefs();
 }
 applyPrefs();
@@ -71,7 +100,9 @@ function setOrbLabel(){ /* no-op: the orb label is gone */ }
 
 
 // ---- HELPERS ----------------------------------------------------------------
-function esc(s){ return (s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+// Takes anything: a model that wrote {"columns":["Shop",2026]} ended the reply with "Cagentic isn't
+// responding", and the chat could never be opened again.
+function esc(s){ return (s||s===0?asText(s):'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 /* Mirrors fmt.fmt_tokens / fmt.fmt_cost so the two front ends read the same. */
 function fmtTokens(n){
   n=Number(n)||0;
@@ -89,6 +120,36 @@ function fmtCost(v){
 // Allow only http(s) (and data:image for <img>) URLs into href/src attributes;
 // anything else (javascript:, data:text/html, etc.) is dropped to '#'.
 function safeUrl(u){ u=(u||'').trim(); return /^https?:\/\//i.test(u)?u:'#'; }
+// What is said for a value, whatever a model put there: a year, a list, a whole record.
+function asText(v){ return v&&typeof v==='object'?Object.values(v).filter(x=>x!==null&&typeof x!=='object').join(' \u00b7 '):String(v??''); }
+// "$1,200", "42%", "241,30 €" and "3.5M" are numbers to the model that wrote them: a chart of them was
+// drawn full of "NaN", and a price with a decimal comma came out a hundred times too high. Without
+// `other`, what is no number is an error. Nothing at all is not 0, and a date is no number.
+const _FACTOR=[[/^(?:[kK]\b|\s?(?:[Tt]sd|[Tt]housand|bin)\b)/,1e3],[/^(?:M\b|\s?(?:[Mm]io|[Mm]ln|[Mm]n|[Mm]illion(?:s|en)?|[Mm]ilyon)\b)/,1e6],[/^(?:B\b|\s?(?:[Mm]rd|[Bb]n|[Bb]illions?|[Mm]illiarden?|[Mm]ilyar)\b)/,1e9],[/^(?:T\b|\s?[Tt]rillions?\b)/,1e12]];
+function asNumber(v,other){
+  let n=typeof v==='number'?v:NaN;
+  if(typeof v==='string'&&(v=v.trim())){
+    n=Number(v);
+    const m=isFinite(n)?null:/^([+\u2212\u2013-]?)\s*(?:[A-Z]{0,3}[$\u20ac\u00a3\u00a5\u20ba\u20b9\u20bd\u20a9\u20bf~\u2248<>\u2264\u2265]|(?:[A-Z]{3}|TL|kr|Rs\.?)(?=\s?\d))?\s*([+\u2212\u2013-]?)(\d{1,3}(?:[ \u00a0\u202f'\u2019]\d{3})+(?:[.,]\d+)?(?!\d)|\d[\d.,]*|[.,]\d+)(.*)$/.exec(v);
+    if(m){
+      let digits=m[3].replace(/[ \u00a0\u202f'\u2019]|[.,]$/g,''); const rest=m[4];
+      const comma=digits.lastIndexOf(','), dot=digits.lastIndexOf('.');
+      if(comma>=0&&dot>=0) digits=comma>dot?digits.replace(/\./g,'').replace(',','.'):digits.replace(/,/g,'');
+      else if(comma>=0) digits=/^[1-9]\d{0,2}(?:,\d{2,3})*,\d{3}$/.test(digits)?digits.replace(/,/g,''):digits.replace(',','.');
+      // "1.200 €": with the sign behind it, the dot is the one of a thousand.
+      else if(/^[1-9]\d{0,2}(?:\.\d{3}){2,}$/.test(digits)||(/^[1-9]\d{0,2}\.\d{3}$/.test(digits)&&/^\s?(?:\u20ac|\u20ba|TL|EUR|TRY|kr)/.test(rest))) digits=digits.replace(/\./g,'');
+      const minutes=/^(?::|\s?h(?:ours?|rs?)?\s?)(\d\d?)(?!\d)/.exec(rest);
+      n=/^\s?[-\u2013\/.]\s?\d/.test(rest)?NaN:(Number(digits)+(minutes?minutes[1]/60:0))*((_FACTOR.find(([word])=>word.test(rest))||[])[1]||1)*(m[1]||m[2]?(/[+]/.test(m[1]+m[2])?1:-1):1);
+    }
+  }
+  if(typeof n==='number'&&isFinite(n)) return n;
+  if(other===undefined) throw new Error('not a number: '+asText(v));
+  return other;
+}
+// A colour or a kind that a model names goes into a style or a class. Anything else in its place can
+// load an address, which carries off what the model has read, or draw over the app.
+function safeColor(c,other){ c=String(c||'').trim(); return /^(?:#[\da-f]{3,8}|[a-z]+|var\(--[\w-]+\)|(?:rgb|hsl)a?\((?:[\d\s.,%/-]|deg)+\))$/i.test(c)&&CSS.supports('color',c)?c:other; }
+function safeWord(w){ return String(w||'').toLowerCase().replace(/[^\w-]/g,''); }
 function safeImgUrl(u){ u=(u||'').trim(); return (/^https?:\/\//i.test(u)||/^data:image\//i.test(u))?u:''; }
 // A remote image in a reply loads only when the person asks for it. Loading it
 // is a request to whatever host the model named, and a model that has read an
@@ -113,7 +174,7 @@ document.addEventListener('click',e=>{
   img.className=gate.dataset.cls||'md-img';
   img.alt=gate.dataset.alt||'';
   // An inline onerror= would be dead under the page's CSP (script-src 'self').
-  img.addEventListener('error',()=>{ img.replaceWith(document.createTextNode(img.alt||'Image could not load')); });
+  img.addEventListener('error',()=>{ img.replaceWith(document.createTextNode(img.alt||'Picture not available')); });
   img.src=gate.dataset.src;
   gate.replaceWith(img);
 });
@@ -133,6 +194,8 @@ const HL_KEYWORDS={
   sh:/\b(if|then|else|elif|fi|for|while|do|done|case|esac|function|return|export|local|echo|cd|set|source|sudo|exit)\b/g,
   sql:/\b(SELECT|FROM|WHERE|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|TABLE|DROP|ALTER|JOIN|LEFT|RIGHT|INNER|OUTER|ON|GROUP|BY|ORDER|HAVING|LIMIT|AS|AND|OR|NOT|NULL|DISTINCT|UNION|INDEX|PRIMARY|KEY|FOREIGN|REFERENCES)\b/gi,
 };
+// 0x8769, 1_000, 2.5e-3 and 10n are numbers too. The minus in "a -1" is not part of one.
+const _HL_NUMBER=/\b(?:0[xX][\da-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|\d[\d_]*(?:\.\d+)?(?:[eE][+-]?\d+)?)[a-zA-Z]{0,3}\b/g;
 // Ordered: whichever pattern matches earliest wins, so a keyword inside a
 // string is never highlighted as a keyword.
 function _hlRules(lang){
@@ -151,7 +214,7 @@ function _hlRules(lang){
   r.push([/\/\*[\s\S]*?\*\/|(?:^|\s)(?:\/\/|#).*$/gm,'hc']);
   r.push([/"(?:[^"\\\n]|\\.)*?"|'(?:[^'\\\n]|\\.)*?'|`(?:[^`\\]|\\.)*?`/g,'hs']);
   if(HL_KEYWORDS[lang]) r.push([HL_KEYWORDS[lang],'hk']);
-  r.push([/\b-?\d+(?:\.\d+)?\b/g,'hn']);
+  r.push([_HL_NUMBER,'hn']);
   r.push([/\b([A-Za-z_$][\w$]*)(?=\s*\()/g,'hf']);
   return r;
 }
@@ -191,11 +254,13 @@ function highlight(escaped, lang){
 // ---- MARKDOWN ---------------------------------------------------------------
 function _codeBlockHTML(lang, code){
   const clean=code.replace(/\n$/,'');
-  const label=esc((lang||'text').toLowerCase());
+  // Without a language there is nothing to say above the code ("text" says nothing either), so
+  // Copy stands beside it instead of in an empty bar.
+  const label=/^(?:te?xt|plain(?:text)?|none)$/i.test(lang||'')?'':esc((lang||'').toLowerCase());
   // data-raw carries the *unhighlighted* source so COPY yields real code, not
   // markup, no matter what the highlighter did to it.
-  return '<div class="codeblock" data-raw="'+esc(clean)+'">'+
-    '<div class="cb-head"><span class="cb-lang">'+label+'</span>'+
+  return '<div class="codeblock'+(label?'':' bare')+'" data-raw="'+esc(clean)+'">'+
+    '<div class="cb-head">'+(label?'<span class="cb-lang">'+label+'</span>':'')+
     '<button class="cb-copy" title="Copy code">'
       +'<svg class="ico sm" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button></div>'+
     '<pre><code>'+highlight(escText(clean),lang)+'</code></pre></div>';
@@ -241,8 +306,45 @@ function _tex(s){
   swap(new RegExp('([\\^_])(?:'+arg+'|(&\\w+;|[^\\s{}<]))','g'),(m,k,a,b)=>{ const t=k==='^'?'sup':'sub'; return '<'+t+'>'+(a!==undefined?a:b)+'</'+t+'>'; });
   return s.replace(/[{}]/g,'').replace(/\x02/g,'{').replace(/\x03/g,'}').replace(/^(?:\s|<br>)+|(?:\s|<br>)+$/g,'');
 }
+// The full stop, quote or bracket after an address is the sentence's, not the address's: [address, rest].
+function _urlEnd(u){
+  let end=''; for(let t;(t=/(?:[.,;:!?*_~'"\]]|&quot;|&#39;|&gt;|&lt;.*|\))$/.exec(u))&&!(t[0]===')'&&u.split('(').length>=u.split(')').length);){ end=t[0]+end; u=u.slice(0,-t[0].length); }
+  return [u,end];
+}
+// What a number in an answer stands for: "a storm is coming [1]", and below it "[1]: https://…",
+// "[1] Lake News, https://…" or "1. [Lake News](https://…)". Such numbers led nowhere.
+let _refs=new Map();
+function _refsIn(lines){
+  const said=new Map(), listed=new Map();
+  for(let i=0;i<lines.length;i++){
+    if(_FENCE.test(lines[i])){ i=_fenceEnd(lines,i); continue; }
+    const m=/^[\s>]*(?:[-*+•]\s+)?(?:\*\*)?(?:\[\^?([^\[\]\s]{1,20})\](?:\*\*)?:?|(\d{1,3})[.)])\s+(\S.*)$/.exec(lines[i]); if(!m) continue;
+    const at=/\]\(\s*<?(https?:\/\/(?:[^()\s<>]|\([^()\s]*\))+)|<?(https?:\/\/[^\s<>]+)/i.exec(m[3]);
+    // A footnote that is only words leads nowhere, and is a footnote all the same.
+    if(!at){ if(/^\s*\[\^[^\]]+\]:/.test(lines[i])&&!said.has(m[1].toLowerCase())) said.set(m[1].toLowerCase(),''); continue; }
+    const url=at[1]||_urlEnd(at[2])[0];
+    // A step of a recipe that holds a link is no source: that is a link, or a title and one.
+    if(m[1]){ if(!said.has(m[1].toLowerCase())) said.set(m[1].toLowerCase(),url); }
+    else if(/^(?:\*\*|["\u201c])?(?:\[|<?https?:)/i.test(m[3])||/^[)>\s.*]*$/.test(m[3].slice(at.index+at[0].length))) listed.set(m[2],url);
+  }
+  return new Map([...listed,...said]);
+}
+// Its own line below the answer. Markdown's way to write it down, `[1]: https://… "Lake News"`,
+// stood there as it was; it reads as "[1] Lake News", with the link on the words.
+function _sourceLine(line){
+  const m=/^\[\^?([^\[\]\s]{1,20})\]:\s+(\S.*)$/.exec(line); if(!m||!_refs.has(m[1].toLowerCase())) return line;
+  const at=/^<?(https?:\/\/(?:[^()\s<>]|\([^()\s]*\))+)>?(?:\s+(?:"(.+)"|'(.+)'|\((.+)\)))?$/i.exec(m[2]);
+  const said=at&&((at[2]||at[3]||at[4]||'').replace(/[\[\]]/g,'').trim()||at[1].replace(/^https?:\/\/(?:www\.)?/i,'').replace(/\/$/,''));
+  return '['+m[1]+'] '+(at?'['+(said.length>80?said.slice(0,79)+'\u2026':said)+']('+at[1]+')':m[2]);
+}
 // Inline formatting only. Takes escaped text. What must not be read as markup again (code, maths,
 // addresses) is set aside first: `a*b*c` used to lose its stars and go italic inside the code.
+// Models write H<sub>2</sub>O and <kbd>Ctrl</kbd>, for which Markdown has no sign of its own. Only
+// these, in pairs and without attributes; everything else stays the text it is.
+function _fewTags(s){
+  for(let i=0,was='';i<3&&was!==s;i++){ was=s; s=s.replace(/&lt;(sub|sup|kbd|b|i|u|em|strong|mark|small)&gt;((?:(?!&lt;\1&gt;)[\s\S])*?)&lt;\/\1&gt;/gi,(m,t,inner)=>'<'+t.toLowerCase()+'>'+inner+'</'+t.toLowerCase()+'>'); }
+  return s;
+}
 function _inline(s){
   const held=[], hold=h=>'\x01'+(held.push(h)-1)+'\x01';
   // Inside an attribute only text may stand: markup in there would close it.
@@ -255,20 +357,25 @@ function _inline(s){
   s=s.replace(/(^|[^\w$\\])\$(?=\S)([^$\n]*?[^\s$\\])\$(?![\w$])/g,(m,p,t)=>/[\\^_=]|^[A-Za-z]$|^[A-Za-z]\W/.test(t)?p+hold('<span class="tex">'+_tex(t)+'</span>'):m);
   s=s.replace(/\\([\\`*_{}\[\]()#+\-.!|~$])/g,(m,c)=>hold(c));
   s=s.replace(/&amp;(nbsp|lt|gt|amp|quot|#\d{1,6}|#x[\da-f]{1,6});/gi,'&$1;').replace(/&lt;br\s*\/?&gt;/gi,'<br>');
+  s=_fewTags(s);
   // An address may hold a pair of brackets: …/wiki/Lira_(currency)
   const to='\\(\\s*((?:[^()\\s]|\\([^()\\s]*\\))+)(?:\\s+(?:&quot;|&#39;)[\\s\\S]*?(?:&quot;|&#39;))?\\s*\\)';
-  const link=(u,t)=>hold('<a href="'+esc(safeUrl(plainly(u).replace(/&amp;/g,'&')))+'" target="_blank" rel="noopener noreferrer">')+t.replace(/https?:\/\/[^\s<\x01]+/g,m=>hold(m))+hold('</a>');
+  // Where it leads is said on it when its words don't: the app's window has no line at the bottom for that.
+  const link=(u,t)=>{ const to=esc(safeUrl(plainly(u).replace(/&amp;/g,'&'))); return hold('<a href="'+to+'"'+(plainly(t)===to?'':' title="'+to+'"')+' target="_blank" rel="noopener noreferrer">')+t.replace(/https?:\/\/[^\s<\x01]+|[\[\]]/g,m=>hold(m))+hold('</a>'); };
   // Images before links — otherwise the link rule eats the ](…) and leaves a
   // stray "!". safeImgUrl drops anything that isn't http(s) or a data:image.
   s=s.replace(new RegExp('!\\[([^\\]]*)\\]'+to,'g'),(m,alt,u)=>hold(gatedImgHTML(plainly(u).replace(/&amp;/g,'&'),plainly(alt),'md-img')));
   // A link to a file on this computer can't be opened from the page, so its name and place are shown.
   s=s.replace(new RegExp('\\[((?:[^\\[\\]]|\\[[^\\[\\]]*\\])+)\\]'+to,'g'),(m,t,u)=>/^https?:/i.test(u)?link(u,t):(t===u||held[+t.slice(1,-1)]==='<code>'+u+'</code>'?t:t+' ('+hold(u.replace(/^mailto:/i,''))+')'));
   s=s.replace(/&lt;(https?:\/\/[^\s<]+?)&gt;/g,(m,u)=>link(u,hold(u)));
-  // The full stop, quote or bracket after an address is the sentence's, not the address's.
-  s=s.replace(/(^|[^\w\/"=])(https?:\/\/[^\s<\x01]+)/g,(m,p,u)=>{
-    let end=''; for(let t;(t=/(?:[.,;:!?*_~'\]]|&quot;|&#39;|&gt;|&lt;.*|\))$/.exec(u))&&!(t[0]===')'&&u.split('(').length>=u.split(')').length);){ end=t[0]+end; u=u.slice(0,-t[0].length); }
-    return p+link(u,hold(u))+end;
-  });
+  if(_refs.size){
+    const to=n=>_refs.get(n.toLowerCase()), num=n=>to(n)?link(to(n),n):n;
+    // [Lake News][1]. But [1][2] are two numbers, and [1][1] is one said twice.
+    s=s.replace(/\[([^\[\]]+)\]\[\^?([^\[\]\s\x01]+)\]/g,(m,t,n)=>!to(n)||(t!==n&&to(t))?m:t===n?link(to(n),'['+n+']'):link(to(n),t));
+    s=s.replace(/\[(\d+(?:\s*[,;\u2013-]\s*\d+)+)\]/g,(m,all)=>all.match(/\d+/g).every(to)?hold('[')+all.replace(/\d+/g,num)+hold(']'):m);
+    s=s.replace(/(?:\[\^?([^\[\]\s\x01]+)\]|\u3010(\d+)(?:\u2020[^\u3010\u3011]*)?\u3011)(?!:)/g,(m,a,b)=>to(a||b)?link(to(a||b),'['+(a||b)+']'):_refs.has((a||b).toLowerCase())?'['+(a||b)+']':m);
+  }
+  s=s.replace(/(^|[^\w\/"=])(https?:\/\/[^\s<\x01]+)/g,(m,p,u)=>{ const [at,end]=_urlEnd(u); return p+link(at,hold(at))+end; });
   // A marker opens before a letter and closes after one, so 5 * 3 * 2 keeps its stars, and any
   // script may follow it directly: **kelime**si, **重要**です.
   s=s.replace(/\*\*\*(?=\S)([\s\S]*?\S)\*\*\*/g,'<strong><em>$1</em></strong>');
@@ -281,8 +388,12 @@ function _inline(s){
   return s;
 }
 // Each block is one element, so a reply that grows is repainted from the block that changed.
-function mdBlocks(src){ return _mdBlocks(_lines(src)); }
-function md(src){ return mdBlocks(src).join(''); }
+// `live`: the last line is still being written, and with it an address on it.
+function mdBlocks(src,live){
+  const lines=_lines(src); _refs=_refsIn(live?lines.slice(0,-1):lines);
+  try{ return _mdBlocks(lines); } finally{ _refs=new Map(); }
+}
+function md(src,live){ return mdBlocks(src,live).join(''); }
 const _FENCE=/^(\s*)(`{3,}|~{3,})\s*([^\s`]*)[^`]*$/, _ITEM=/^(\s*)([-*+•]|\d{1,9}[.)])(?:\s+(.*)|)$/;
 const _RULE=/^([-*_])(?:\s*\1){2,}$/;
 // Where the code opened on line i ends: at its closing fence, or with the text. A Markdown file
@@ -322,6 +433,9 @@ function _mdBlocks(lines) {
 
     // Code: up to a closing fence of the same kind, at least as long, or the end of the text.
     const f=_FENCE.exec(line);
+    // The opening line alone is no code yet, and its language may still be coming in: drawn now,
+    // the box would first stand there empty and then change its shape.
+    if(f&&i===lines.length-1) continue;
     if(f){
       const end=_fenceEnd(lines,i), body=lines.slice(i+1,end).map(l=>l.slice(Math.min(f[1].length,/^\s*/.exec(l)[0].length)));
       i=end; flushPara(); out.push(_codeBlockHTML(f[3],body.join('\n'))); continue;
@@ -356,7 +470,7 @@ function _mdBlocks(lines) {
     if(li&&(li[3]||i+1===lines.length||!para.length)&&!(para.length&&/\d/.test(li[2])&&parseInt(li[2])!==1)){
       flushPara(); const next=_listAt(lines,i); out.push(next.html); i=next.end-1; continue;
     }
-    para.push(bare);
+    para.push(_refs.size?_sourceLine(bare):bare);
   }
   flushPara();
   return out;
@@ -398,23 +512,83 @@ function _itemHTML(body){
   if(one) blocks[0]=blocks.length>1&&blocks[1].startsWith('<p>')?blocks[0]:one[1];
   return (task?'<input type="checkbox" disabled'+(task[1]===' '?'':' checked')+'> ':'')+blocks.join('');
 }
-// strip plain text of markdown/HUD for speech
+// strip plain text of markdown/HUD for speech. A table was read with every bar and dash of it, the
+// number of a source as part of the sentence ("rose 1 by 3%"), an address sign by sign, and a list
+// in one breath: the end of a line is a pause.
 function plain(text){
-  return shownText(text).replace(/```[\s\S]*?```/g,' code block ')
-    .replace(/[#*`>_]/g,'').replace(/\[([^\]]+)\]\([^)]+\)/g,'$1').replace(/\s+/g,' ').trim();
+  return shownText(text).replace(/```[\s\S]*?(?:```|$)/g,'\ncode block\n')
+    .replace(/^ {0,3}\[[^\]\n]+\]:\s+\S.*$/gm,'').replace(/\[(?:\d+|\^[^\]\n]+)\](?:\([^)\n]*\))?/g,'')
+    .replace(/!?\[([^\]]*)\]\([^)]+\)/g,'$1').replace(/<(?=https?:)([^\s>]+)>/g,'$1').replace(/https?:\/\/(?:www\.)?([^\s\/?#)]+)[^\s)]*?(?=[.,;:!?]*(?:[\s)]|$))/g,'$1')
+    .replace(/^[ \t|:-]*-[ \t|:-]*$/gm,'').replace(/^[ \t]*\|.*$/gm,row=>row.split('|').map(c=>c.trim()).filter(Boolean).join(', '))
+    .replace(/^\s*(?:#{1,6}|>|[-*+\u2022])\s+(?:\[[ xX]\]\s+)?/gm,'').replace(/\*+(?=\S)|(?<=\S)\*+|[`_]/g,'')
+    .split('\n').map(l=>l.replace(/\s+/g,' ').replace(/ (?=[.,;:!?])/g,'').trim()).filter(Boolean).map(l=>/[.,;:!?\u2026]["')\u201d]?$/.test(l)?l:l+'.').join(' ');
 }
-// The view follows the reply until the person moves up, by however little, and follows again once
-// they are back at the end. "Near the bottom" used to count as following, 80px of it: a touchpad
-// scrolls a few pixels at a time, so every step was undone by the next piece of text.
+/* What is in view. A question goes to the top of the window when it is sent, with the space below it
+   free for the answer, and nothing moves until the answer has filled that. From there the view
+   follows its end, until the person moves up, by however little, and again once they are back at the
+   end. The end was the only fixed point: a reply of three lines pushed everything above it up in
+   five steps, and "Near the bottom" used to count as following, so a touchpad, which scrolls a few
+   pixels at a time, was undone by the next piece of text. */
 const END_SLACK=48;     // px from the end, on the way down, that counts as being back
-let _stick=true, _lastTop=0;
-function gapBelow(){ return log.scrollHeight-log.scrollTop-log.clientHeight; }
+const TOP_GAP=24;       // above a question that was just sent
+const END_GAP=56;       // below the last line of the chat
+let _stick=true, _lastTop=0, _asked=null, _askedTop=0;
+const _glide={to:null,at:0,frame:0};
+function topOf(el){ return el.offsetTop-log.offsetTop; }
+// The end of what was written. Below a short answer there is still the free space.
+function chatEnd(){
+  const last=log.querySelector('.j-thread')?.lastElementChild;
+  return last?Math.min(log.scrollHeight,topOf(last)+last.offsetHeight+END_GAP):log.scrollHeight;
+}
+function gapBelow(){ return chatEnd()-log.scrollTop-log.clientHeight; }
+// Free space under the last question, as much as brings it to the top. A long one may lose its
+// beginning: four tenths of the window are for the answer.
+function fitRoom(){
+  const thread=log.querySelector('.j-thread'); if(!thread) return;
+  const asked=_asked&&_asked.isConnected, was=_askedTop, there=asked&&_stick&&Math.abs(log.scrollTop-was)<2;
+  _askedTop=asked?Math.max(0,topOf(_asked)-TOP_GAP,topOf(_asked)+_asked.offsetHeight-Math.round(log.clientHeight*.6)):0;
+  const room=asked?Math.max(0,_askedTop+log.clientHeight-END_GAP)+'px':'';
+  if(thread.style.minHeight!==room) thread.style.minHeight=room;
+  // Something above it changed its height: a wider window, or old messages that were taken off.
+  if(there&&_askedTop!==was&&_glide.to===null){ log.scrollTop=_askedTop; _lastTop=log.scrollTop; }
+}
+// While the mouse button is down in the chat, or something in it is selected, it keeps still: the
+// sentence somebody was marking ran away under the pointer.
+let _pressed=false, _held=false;
+function holding(){
+  const s=getSelection();
+  return _pressed||!!(s&&!s.isCollapsed&&s.anchorNode&&log.contains(s.anchorNode));
+}
+function letGo(){ if(_held&&!holding()){ _held=false; scrollDown(); } }
+log.addEventListener('pointerdown',e=>{ if(e.button===0&&e.clientX<log.getBoundingClientRect().left+log.clientWidth) _pressed=true; });
+for(const type of ['pointerup','pointercancel','blur']) window.addEventListener(type,()=>{ if(_pressed){ _pressed=false; letGo(); } });
+document.addEventListener('selectionchange',letGo);
+// Down, never up, and in one short movement. More text on the way only sets its end further down.
+function moveTo(top,soft){
+  top=Math.min(top,log.scrollHeight-log.clientHeight);
+  if(!soft||document.hidden||!motionOK()){
+    _glide.to=null; if(top-log.scrollTop>=.5) log.scrollTop=top;
+    _lastTop=log.scrollTop; return;
+  }
+  if(top-log.scrollTop<.5&&_glide.to===null) return;
+  _glide.to=Math.max(top,_glide.to||0);
+  if(!_glide.frame){ _glide.at=performance.now(); _glide.frame=requestAnimationFrame(glide); }
+}
+function glide(now){
+  _glide.frame=0; if(_glide.to===null) return;
+  if(!_stick||holding()){ _glide.to=null; _held=_stick; syncJump(); return; }
+  const to=Math.min(_glide.to,log.scrollHeight-log.clientHeight), left=to-log.scrollTop, ms=Math.min(50,Math.max(0,now-_glide.at));
+  _glide.at=now;
+  if(left<=1){ log.scrollTop=to; _glide.to=null; }
+  else{ log.scrollTop+=Math.max(1,left*(1-Math.exp(-ms/75))); _glide.frame=requestAnimationFrame(glide); }
+  _lastTop=log.scrollTop; syncJump();
+}
 log.addEventListener('scroll',()=>{
-  const top=log.scrollTop, gap=gapBelow();
+  const top=log.scrollTop;
   // The page itself only moves the view down, or up with content that went away, and then the
   // end is still on screen. A display scaled to 125% leaves up to a pixel of gap there.
-  if(top<_lastTop){ if(gap>1.5) _stick=false; }
-  else if(top>_lastTop&&gap<=END_SLACK) _stick=true;
+  if(top<_lastTop){ if(log.scrollHeight-top-log.clientHeight>1.5) _stick=false; }
+  else if(top>_lastTop&&gapBelow()<=END_SLACK) _stick=true;
   _lastTop=top; syncJump();
 });
 // Before the scroll it causes: text arriving in between would take the step back.
@@ -432,20 +606,37 @@ log.addEventListener('click',e=>{
   else setTimeout(()=>{ if(gapBelow()<=END_SLACK) _stick=true; syncJump(); });
 },true);
 function syncJump(){
+  // The line under the header. Not every way back to the top is a scroll: emptied for a new chat, the
+  // log was at its top and the line stayed across the first screen.
+  $('#app').classList.toggle('scrolled',log.scrollTop>0);
   const btn=$('#jumpBtn'); if(!btn) return;
-  const away=!_stick&&gapBelow()>END_SLACK, card=away&&getThread().querySelector('.perm-box:not(.decided)');
+  // The first screen has no end to jump to; the button lay across its greeting.
+  const away=(!_stick||_held)&&!$('#app').classList.contains('empty-chat')&&gapBelow()>END_SLACK, card=away&&openCard();
   btn.classList.toggle('hidden',!away);
   // The reply waits for an answer nobody can see from here.
   const text=card?(card.classList.contains('ask-box')?'Question for you':'Approval needed'):'Latest', label=btn.querySelector('span');
-  if(label&&label.textContent!==text){ label.textContent=text; btn.setAttribute('aria-label',card?text+', jump to it':'Jump to latest message'); }
+  if(label&&label.textContent!==text){ label.textContent=text; btn.classList.toggle('calls',!!card); btn.setAttribute('aria-label',card?text+', jump to it':'Jump to latest message'); }
 }
 let _drawing=false;      // a saved chat is being put together: measured once, at its end
+// To the end of what was written: at once when asked to (true), else only if the view follows it.
 function scrollDown(force){
-  if(force===true) _stick=true;
+  if(force===true){ _stick=true; dropSelection(); }
   if(_drawing) return;
-  // Noted here, or the event this causes would read as the person moving down.
-  if(_stick){ log.scrollTop=log.scrollHeight; _lastTop=log.scrollTop; }
+  fitRoom();
+  if(_stick){ if(holding()) _held=true; else moveTo(chatEnd()-log.clientHeight,force!==true); }
   syncJump();
+}
+// To the question that was just sent. One that waited and goes out by itself doesn't take along
+// somebody who is reading further up.
+function showAsked(row,waited){
+  _asked=row; if(_drawing) return;
+  if(!waited){ _stick=true; dropSelection(); }
+  fitRoom(); if(_stick) moveTo(_askedTop,true);
+  syncJump();
+}
+function dropSelection(){
+  const s=getSelection(); _held=_pressed=false;
+  if(s&&!s.isCollapsed&&s.anchorNode&&log.contains(s.anchorNode)) s.removeAllRanges();
 }
 // What grows after it was drawn (an image, the line under a reply, the message box taking room
 // from the chat, a smaller window) used to leave the end of the reply below the edge.
@@ -453,28 +644,37 @@ const _sizes=new ResizeObserver(()=>scrollDown());
 _sizes.observe(log);
 // Long sessions otherwise grow an unbounded DOM: a few hundred tool rows and
 // code blocks visibly degrade scrolling. Trim from the top, which is the part
-// already scrolled past, and say so rather than silently dropping history —
-// the full transcript is still on the server.
+// already scrolled past, and leave a button there that brings it back.
 const MAX_THREAD_NODES=320;
 const TRIM_TO=240;
 function trimThread(){
   const thread=log.querySelector('.j-thread');
-  // Never while a saved chat is drawn: the note below sends people there to see it whole.
-  if(_drawing||!thread||thread.children.length<=MAX_THREAD_NODES) return;
-  const before=log.scrollHeight;
-  let drop=thread.children.length-TRIM_TO;
-  while(drop-- > 0 && thread.firstElementChild){
-    if(thread.firstElementChild.classList.contains('thread-trimmed')) break;
-    thread.firstElementChild.remove();
+  // Never while a saved chat is drawn, nor once somebody has asked for the whole one, nor away from
+  // under somebody who is reading further up.
+  if(_drawing||!_stick||!thread||thread._whole||thread.children.length<=MAX_THREAD_NODES) return;
+  let note=thread.querySelector('.thread-trimmed');
+  if(!note){
+    note=document.createElement('div'); note.className='thread-trimmed'; note._rows=[];
+    note.innerHTML='<button type="button" class="j-link">Show earlier messages</button>';
+    note.firstChild.onclick=showEarlier;
   }
-  if(!thread.querySelector('.thread-trimmed')){
-    const note=document.createElement('div');
-    note.className='note-row thread-trimmed';
-    note.textContent='Earlier messages hidden to keep this page fast — reopen the chat to see them all.';
-    thread.insertBefore(note,thread.firstChild);
-  }
-  // Keep the viewport where the user was reading rather than jumping.
-  if(!_stick){ log.scrollTop=Math.max(0,log.scrollTop-(before-log.scrollHeight)); _lastTop=log.scrollTop; }
+  // Down to a question: an answer alone at the top is half a conversation.
+  const rows=[...thread.children].filter(el=>el!==note); let gone=rows.length-TRIM_TO;
+  while(gone<rows.length-1&&!rows[gone].matches('.msg-row.user')) gone++;
+  changeAbove(()=>{ rows.slice(0,gone).forEach(el=>{ el.remove(); note._rows.push(el); }); thread.prepend(note); });
+}
+function showEarlier(){
+  const thread=log.querySelector('.j-thread'), note=thread&&thread.querySelector('.thread-trimmed'); if(!note) return;
+  thread._whole=true; changeAbove(()=>note.replaceWith(...note._rows));
+}
+// Rows come or go above what is in view. That stays where it is, and what the view is on its way to
+// moves along. The position was read after the rows had gone, when the browser had already moved it,
+// and the chat raced past from thousands of pixels above at every message sent.
+function changeAbove(change){
+  const last=getThread().lastElementChild, top=log.scrollTop, was=topOf(last);
+  change();
+  const by=topOf(last)-was; _askedTop+=by; if(_glide.to!==null) _glide.to+=by;
+  fitRoom(); log.scrollTop=top+by; _lastTop=log.scrollTop; syncJump();
 }
 function getThread(){ let t=log.querySelector('.j-thread'); if(!t){t=document.createElement('div');t.className='j-thread';log.appendChild(t);_sizes.disconnect();_sizes.observe(log);_sizes.observe(t);} return t; }
 function setEmptyMode(empty){
@@ -483,7 +683,7 @@ function setEmptyMode(empty){
   if(starter) starter.classList.toggle('hidden',!empty);
   if(!empty&&list) list.innerHTML='';
 }
-function clearLog(){ log.innerHTML=''; setEmptyMode(false); }
+function clearLog(){ log.innerHTML=''; _stick=true; _asked=_glide.to=null; beside.told.clear(); setEmptyMode(false); }
 // How full the model's context window is: a small ring under the composer that opens a
 // breakdown. It stays for as long as the chat is open. It used to exist only while a reply
 // streamed, then turned into two unlabelled numbers and vanished, so the one moment you
@@ -512,7 +712,7 @@ function showContextMeter(d){
   const el=$('#tokenStats'), share=Math.min(1,used/limit), pct=ctxPercent(used,limit);
   // Only coloured once it matters; a permanently amber meter stops meaning anything.
   const level=share>=0.9?'hot':share>=0.75?'warn':'';
-  $('#ctxRing').style.strokeDashoffset=String(100-share*100);
+  $('#ctxFill').style.width=share*100+'%';
   $('#ctxText').textContent='Context '+pct;
   // Half of a window is no news, and "Context 23%" after one short question reads like a warning.
   el.classList.toggle('quiet',share<0.5);
@@ -530,8 +730,10 @@ function renderContextPanel(){
   // Past the limit the parts still have to fit the bar, so they share it by size.
   const whole=Math.max(d.limit,d.used);
   $('#ctxBar').innerHTML=rows.map(([key])=>'<span class="ctx-seg '+key+'" style="width:'+(parts[key]/whole*100).toFixed(2)+'%"></span>').join('');
+  // Which of a project's files the model goes by: nothing said so, or that a long one was cut.
+  const files=(d.files||[]).length?'<small>With '+esc(d.files.join(', '))+'</small>':'';
   $('#ctxRows').innerHTML=rows.map(([key,label])=>
-    '<li><span class="ctx-dot '+key+'" aria-hidden="true"></span><span>'+label+'</span><span class="ctx-num">'+ctxTokens(parts[key],d.limit)+'</span></li>').join('')
+    '<li><span class="ctx-dot '+key+'" aria-hidden="true"></span><span>'+label+(key==='instructions'?files:'')+'</span><span class="ctx-num">'+ctxTokens(parts[key],d.limit)+'</span></li>').join('')
     +'<li><span class="ctx-dot" aria-hidden="true"></span><span>Free</span><span class="ctx-num">'+ctxTokens(Math.max(0,d.limit-d.used),d.limit)+'</span></li>';
   const fixed=(+parts.instructions||0)+(+parts.tools||0);
   // Shortening only touches the chat, so when the fixed part is the problem say that instead.
@@ -548,7 +750,7 @@ async function refreshContextMeter(){
   if(!state.settings.model||!getThread().querySelector('.msg-row')){ hideContextMeter(); return; }
   const seq=++_ctxSeq;
   let d;
-  try{ d=await api('/api/context'); }catch(e){ return; }
+  try{ d=await api(forChat('/api/context')); }catch(e){ return; }
   if(seq===_ctxSeq&&d.id===state.currentId) showContextMeter(d);
 }
 function closeContextPanel(restoreFocus=false){
@@ -633,12 +835,13 @@ document.addEventListener('click',e=>{
 },true);
 
 // ---- HUD --------------------------------------------------------------------
-const HUD_RX = /```hud\s*\n?([\s\S]*?)```/g;
+// A reply that was stopped, or a model that forgot the last fence, ends inside a block.
+const HUD_RX = /```hud\s*\n?([\s\S]*?)(```|$)/g;
 // What a reply carries for the app rather than for the reader: a chart's JSON, the plan, step
 // markers, a tool call written out by a model without tool support. The page draws each of them
 // itself. One function for the live text, the saved text and Copy: each used to strip its own
 // share, so the plan was shown twice and raw JSON came back after a reload.
-const DIRECTIVES_RX=/```hud\s*\n?[\s\S]*?```|<plan>[\s\S]*?<\/plan>|<step\s+\d+(?:\s*\/\s*\d+)?\s*>|<tool>[\s\S]*?<\/tool>/gi;
+const DIRECTIVES_RX=/```hud\s*\n?[\s\S]*?(?:```|$)|<plan>[\s\S]*?<\/plan>|<step\s+\d+(?:\s*\/\s*\d+)?\s*>|<tool>[\s\S]*?<\/tool>/gi;
 // The same while it is still being typed, from a whole opening mark down to "<pl" or "```h".
 const OPEN_DIRECTIVE_RX=/(?:```hud|<plan>|<tool>|<step\s|<[\uFF5C|]tool\u2581)[\s\S]*$/i;
 const STARTED_DIRECTIVE_RX=/(?:<(?:p(?:l(?:an?)?)?|t(?:o(?:ol?)?)?|s(?:t(?:ep?)?)?)?|```h(?:ud?)?)$/i;
@@ -656,9 +859,34 @@ function extractHud(text){
   const out=[]; let m;
   HUD_RX.lastIndex=0;
   while((m=HUD_RX.exec(text||''))!==null){
-    try{ out.push({raw:m[1].trim(), obj:JSON.parse(m[1].trim())}); }catch(e){}
+    const raw=m[1].trim(), obj=looseJson(raw), half=!m[2];
+    // Two panels in one block, as a list or one below the other.
+    const all=Array.isArray(obj)?obj:obj&&Array.isArray(obj.panels)?obj.panels:[];
+    if(all.length&&all.every(o=>o&&(o.panel||o.type))) all.forEach((o,i)=>out.push({raw:raw+'#'+i,obj:o,half}));
+    else out.push({raw,obj:obj&&typeof obj==='object'?obj:{},half});
   }
   return out;
+}
+// JSON the way small models write it: a comma too many, a bracket too few, a comment, a name without
+// quotes, Python's True. One such slip and the person got the whole block to read instead of a chart.
+function looseJson(text){
+  try{ return JSON.parse(text); }catch(e){}
+  const word={true:'true',false:'false'}, open=[]; let out='', many=false, m;
+  const part=/"((?:[^"\\]|\\[\s\S])*)"|'((?:[^'\\]|\\[\s\S])*)'|\/\/[^\n]*|\/\*[\s\S]*?\*\/|[{}[\]]|-?\d[\d.eE+-]*(?![\w%])|[^\s,:{}[\]"']+|[,:]/g;
+  while((m=part.exec(text))!==null){
+    const t=m[0], said=m[1]??m[2];
+    if(said!==undefined) out+='"'+said.replace(/\\'/g,"'").replace(m[2]===undefined?/$^/:/"/g,'\\"').replace(/\n/g,'\\n').replace(/\t/g,'\\t')+'"';
+    else if(/^\/[/*]/.test(t)) continue;
+    else if(t==='{'||t==='['){ if(!open.length&&/},?$/.test(out)){ many=true; out=out.replace(/,?$/,','); } open.push(t==='{'?'}':']'); out+=t; }
+    else if(t==='}'||t===']'){
+      out=out.replace(/,$/,''); if(!open.includes(t)) return null;
+      let end; do out+=end=open.pop(); while(end!==t);
+    }
+    else if(/^[,:]$/.test(t)||/^-?\d+(?:\.\d+)?$/.test(t)) out+=t;
+    else out+=/^(?:none|null|nan|undefined)$/i.test(t)?'null':word[t.toLowerCase()]||JSON.stringify(t);
+  }
+  out=out.replace(/[,:]$/,'')+open.reverse().join('');
+  try{ return JSON.parse(many?'['+out+']':out); }catch(e){ return null; }
 }
 // ---- REASONING --------------------------------------------------------------
 /* The gateway sends a model's reasoning in its own events, never inside the
@@ -672,30 +900,46 @@ function rowThinkBox(row){
   let box=thinkBoxOf(row);
   if(!box){
     box=document.createElement('details'); box.className='think-box';
-    box.innerHTML='<summary><svg class="ico sm think-disclosure" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="think-label">Thought process</span></summary><div class="think-body"></div>';
-    box._text=document.createTextNode(''); box.lastElementChild.appendChild(box._text);
-    box._ms=0; box._from=0; box._ended=0;
+    box.innerHTML='<summary><svg class="ico sm think-disclosure" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="think-label">Thought process</span></summary><div class="think-body md-small"></div>';
+    box._said=''; box._ms=0; box._from=0; box._ended=0;
+    // Opened while it thinks, it shows what it is at. Later it is read from the start.
+    box.firstElementChild.addEventListener('click',()=>{
+      if(box.open) return;
+      paintThoughts(box);
+      requestAnimationFrame(()=>{ const body=box.lastElementChild; body.scrollTop=box._from?body.scrollHeight:0; });
+    });
     content.insertBefore(box,content.firstChild);
   }
   return box;
 }
+// When the event being drawn happened. A reply that is joined halfway arrives all at once, and its
+// model thought for as long as it did all the same.
+let _eventAt=0;
+function clock(){ return _eventAt||Date.now(); }
 function fmtSeconds(ms){
   const s=Math.max(1,Math.round(ms/1000));
   return s<60?s+'s':Math.floor(s/60)+'m'+(s%60?' '+(s%60)+'s':'');
 }
 function labelThinkBox(box){
-  const running=box._from>0, ms=box._ms+(running?Date.now()-box._from:0);
-  const text=running?'Thinking'+(ms>=1000?' '+fmtSeconds(ms):''):(ms>0?'Thought for '+fmtSeconds(ms):'Thought process');
+  const running=box._from>0, ms=box._ms+(running&&box.classList.contains('live')?Date.now()-box._from:0);
+  const text=running&&box.classList.contains('live')?'Thinking'+(ms>=1000?' '+fmtSeconds(ms):''):(ms>0?'Thought for '+fmtSeconds(ms):'Thought process');
   const label=box.querySelector('.think-label');
   if(label.textContent!==text) label.textContent=text;
 }
+/* Drawn the way an answer is. Most models think in headings, lists and bold words, and all of it
+   stood there as "1.  **Analyze the Request:**", with its marks. */
+function paintThoughts(box){
+  clearTimeout(box._paint); box._paint=0;
+  const body=box.lastElementChild, done=!box._from, follow=box.open&&body.scrollHeight-body.scrollTop-body.clientHeight<24;
+  paintBlocks(body,mdBlocks(cutOff(box._said),!done));
+  if(follow) body.scrollTop=body.scrollHeight;
+}
 function addThinking(row,text,ms){
   const box=text?rowThinkBox(row):null; if(!box) return null;
-  const body=box.lastElementChild, follow=!_drawing&&body.scrollHeight-body.scrollTop-body.clientHeight<24;
-  // A text node: what a model thinks is never read as markup.
-  box._text.appendData(text);
-  box._ms+=ms||0; labelThinkBox(box);
-  if(follow) body.scrollTop=body.scrollHeight;
+  box._said+=text; box._ms+=ms||0; labelThinkBox(box);
+  // Nobody reads along in a closed one: it is drawn when it opens and when the model is done.
+  if(!box._from) paintThoughts(box);
+  else if(box.open&&!box._paint) box._paint=setTimeout(()=>paintThoughts(box),LIVE_PAINT_MS);
   return box;
 }
 function liveThinking(d){
@@ -705,22 +949,28 @@ function liveThinking(d){
   // them in: those were on screen while it streamed and gone in the saved chat.
   if(!more) text=text.replace(/^\s+/,'');
   if(!text) return;
-  if(!more&&old&&old._text.length) text='\n\n'+text;
+  if(!more&&old&&old._said) text='\n\n'+text;
   const row=ensureLiveAssistant(), box=rowThinkBox(row);
-  if(!more&&!live.stepThoughts) live.stepThoughts={length:box._text.length,ms:box._ms};
+  if(!more&&!live.stepThoughts) live.stepThoughts={length:box._said.length,ms:box._ms};
   if(d.reclaim){
     // What this step had shown as its answer was still the model thinking, and so was the
     // time it took.
     dropLiveBody();
-    if(box._ended) box._ms+=Date.now()-box._ended;
+    if(box._ended) box._ms+=clock()-box._ended;
   }
-  if(d.delta&&!box._from){ box._from=Date.now(); box.classList.add('live'); live.thinkBox=box; }
+  if(d.delta&&!box._from){
+    box._from=clock(); live.thinkBox=box;
+    // Below it there may be steps and text by now. Then the line at the end says that it thinks.
+    if(!partsBelow(box)){ box.classList.add('live'); clearThinking(); }
+    else showStatus('thinking');
+  }
   addThinking(row,text,d.ms);
 }
+function partsBelow(box){ return [...box.parentElement.children].slice([...box.parentElement.children].indexOf(box)+1).some(el=>!el.matches('.thinking-row,.msg-actions')); }
 function finishThinking(){
   const box=live.thinkBox; live.thinkBox=null; if(!box||!box._from) return;
-  box._ended=Date.now(); box._ms+=Math.max(1,box._ended-box._from); box._from=0;
-  box._text.data=box._text.data.trimEnd();
+  box._ended=clock(); box._ms+=Math.max(1,box._ended-box._from); box._from=0;
+  box._said=box._said.trimEnd(); paintThoughts(box);
   box.classList.remove('live'); labelThinkBox(box);
 }
 // The plan of a reply, above the text it came with. One per reply, like the gateway's: a model
@@ -734,43 +984,34 @@ function addPlanBlock(steps,done){
     ensureLiveAssistant();
     if(live.body) live.body.before(box); else addPart(box);
   }
-  const html=steps.map(s=>'<li>'+_inline(esc(s))+'</li>').join('');
+  const html=steps.map(s=>'<li>'+_inline(esc(_lines(s).join(' ')))+'</li>').join('');
   if(box._html!==html) box.lastElementChild.innerHTML=box._html=html;
   live.planned=done===true;
 }
 
+// A panel that can't be drawn (a comma too many, a list where a name belongs) is shown the way the
+// model wrote it. It ended the reply, or was left out of it without a word.
+function drawnOr(other,build){ try{ return build()||other; }catch(e){ console.warn('A panel could not be drawn:',e); return other; } }
+function asWritten(raw){ const box=document.createElement('div'); box.innerHTML=_codeBlockHTML('json',raw); return box.firstChild; }
 // Panel types that render inline in the chat and the user can act on.
 const INTERACTIVE_TYPES=new Set(['actions','choices','form','checklist']);
 function renderPanels(text){
   const found=extractHud(text);
   if(!found.length) return;
   // Handle clear directives first
-  found.forEach(({obj})=>{ if((obj.panel||'').toLowerCase()==='clear') clearViewport(); });
-  const layer=$('#windowLayer');
-  found.forEach(({raw,obj})=>{
-    const type=(obj.panel||'').toLowerCase();
+  found.forEach(({obj})=>{ if(panelKind(obj)==='clear') clearViewport(); });
+  found.forEach(({raw,obj,half})=>{
+    const type=panelKind(obj);
     if(type==='clear') return;
     // Interactive panels live inline in the conversation, in the reply that asked.
     if(INTERACTIVE_TYPES.has(type)){
-      const el=buildInteractive(obj); if(!el) return;
-      addPart(el); scrollDown();
-      return;
+      const asked=drawnOr(null,()=>buildInteractive(obj,raw));
+      if(asked||!half) addPart(asked||asWritten(raw)).closest('.msg-row').classList.remove('tool-only');
+      scrollDown(); return;
     }
-    if(state.renderedPanels.has(raw)) return;
-    // Durable visual output belongs in the workspace beside the conversation.
-    const inner=buildPanelInner(obj); if(!inner) return;
-    state.renderedPanels.add(raw);
-    const idx=_winCascade++;
-    const win=document.createElement('section'); win.className='hud-window';
-    win.style.setProperty('--i',idx);
-    const title=obj.title||(type.charAt(0).toUpperCase()+type.slice(1));
-    win.setAttribute('aria-label',title);
-    win.innerHTML='<div class="hud-win-head"><span class="hud-win-title">'+esc(title)+'</span>'+
-      '<button class="hud-win-close" type="button" title="Close" aria-label="Close output: '+esc(title)+'"><svg class="ico sm" aria-hidden="true"><use href="#i-close"/></svg></button></div>'+
-      '<div class="hud-win-body">'+inner+'</div>';
-    win.querySelector('.hud-win-close').addEventListener('click',e=>{e.stopPropagation();_closeWindow(win);});
-    layer.appendChild(win);
-    _syncWorkspacePane();
+    // What is looked at for longer belongs beside the conversation. Half of one that can't be drawn
+    // is nothing to read either.
+    if(!showPanel(obj,raw)&&!half) addPart(asWritten(raw));
   });
 }
 // ---- INTERACTIVE WIDGETS ----------------------------------------------------
@@ -781,949 +1022,538 @@ function _sendFromWidget(text){
   if(log.querySelector('.j-empty')) clearLog();
   send(text);
 }
-function _markUsed(wrap, activeEl){
+function _markUsed(wrap,activeEl){
   wrap.classList.add('ix-used');
   if(activeEl) activeEl.classList.add('ix-active');
-  wrap.querySelectorAll('button,input').forEach(el=>{ el.disabled=true; });
+  wrap.querySelectorAll('button,input,select').forEach(el=>{ el.disabled=true; });
+}
+// What was ticked off in a list and which cards were closed. Both were as before as soon as the chat
+// was opened again. The oldest go first.
+const _KEPT_KEY='cagentic_panels';
+function panelKept(raw,value){
+  let kept={}, key=5381; try{ kept=JSON.parse(localStorage.getItem(_KEPT_KEY))||{}; }catch(e){}
+  for(const c of raw) key=(key*33^c.codePointAt(0))>>>0;
+  key=state.currentId+':'+key.toString(36);
+  if(value===undefined) return kept[key];
+  delete kept[key]; if(value) kept[key]=value;
+  Object.keys(kept).slice(0,-300).forEach(k=>delete kept[k]);
+  try{ localStorage.setItem(_KEPT_KEY,JSON.stringify(kept)); }catch(e){}
+}
+/* Whether a question was answered is read from what was sent after it, live and in a chat opened
+   again. There, all its buttons could be pressed once more. The newest question comes first: two
+   can offer the same "Yes". */
+function syncAnswered(){
+  const sent=[...getThread().querySelectorAll('.msg-row.user')], taken=new Set();
+  [...getThread().querySelectorAll('.ix-panel')].reverse().forEach(panel=>{
+    if(!panel._answered) return;
+    const after=sent.filter(r=>panel.compareDocumentPosition(r)&Node.DOCUMENT_POSITION_FOLLOWING);
+    let el=null; const row=after.find((r,i)=>!taken.has(r)&&(el=panel._answered(String(r._rawMessage||'').trim(),i===0)));
+    if(!row&&panel._waiting) return; // pressed, and its message waits for the reply being written
+    taken.add(row); panel._waiting=false;
+    panel.classList.remove('ix-used'); panel.querySelectorAll('.ix-active').forEach(b=>b.classList.remove('ix-active'));
+    panel.querySelectorAll('button,input,select').forEach(b=>{ b.disabled=false; });
+    if(row) _markUsed(panel,el);
+  });
 }
 let _interactiveFieldSeq=0;
-function buildInteractive(p){
-  const type=(p.panel||'').toLowerCase();
-  const wrap=document.createElement('div');
-  wrap.className='ix-panel ix-'+type;
-  const title=p.title?'<div class="ix-title">'+esc(p.title)+'</div>':'';
-  if(type==='actions'){
-    const btns=(p.buttons||p.items||[]);
-    wrap.innerHTML=title+'<div class="ix-actions-row">'+btns.map((b,i)=>{
-      const label=typeof b==='string'?b:(b.label||b.prompt||'');
-      return '<button class="ix-btn" data-i="'+i+'">'+esc(label)+'</button>';
-    }).join('')+'</div>';
-    wrap.querySelectorAll('.ix-btn').forEach(btn=>{ btn.onclick=()=>{
-      const b=btns[+btn.dataset.i];
-      const prompt=typeof b==='string'?b:(b.prompt||b.send||b.label||'');
-      _markUsed(wrap,btn); _sendFromWidget(prompt);
-    }; });
-  } else if(type==='choices'){
-    const opts=(p.options||p.items||[]); const pre=p.prompt||'';
-    wrap.innerHTML=title+'<div class="ix-choices-list">'+opts.map((o,i)=>{
-      const label=typeof o==='string'?o:(o.label||'');
-      return '<button class="ix-choice" data-i="'+i+'"><span class="ix-choice-mark"><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg></span>'+esc(label)+'</button>';
-    }).join('')+'</div>';
-    wrap.querySelectorAll('.ix-choice').forEach(btn=>{ btn.onclick=()=>{
-      const o=opts[+btn.dataset.i];
-      const val=typeof o==='string'?o:(o.label||'');
-      const prompt=(typeof o==='object'&&o.prompt)?o.prompt:(pre+val);
-      _markUsed(wrap,btn); _sendFromWidget(prompt);
-    }; });
+const _FIELD_TYPES=/^(?:date|time|datetime-local|month|week|number|email|tel|url)$/;
+function buildInteractive(p,raw){
+  p=_unpacked(p); const type=panelKind(p), wrap=document.createElement('div'); wrap.className='ix-panel ix-'+type;
+  const named=o=>asText(_isMap(o)?_pick(o,'label','text','title','name','value','prompt'):o);
+  const put=(title,inner)=>{ wrap.innerHTML=(title?'<div class="ix-title">'+esc(title)+'</div>':'')+inner; };
+  const say=(text,el)=>{ wrap._waiting=true; _markUsed(wrap,el); _sendFromWidget(text); };
+  let title=asText(p.title);
+  if(type==='actions'||type==='choices'){
+    const given=_list(_pick(p,'buttons','options','choices','actions','items')); if(!given.length) return null;
+    let lead=type==='choices'?asText(p.prompt):'';
+    // "Which one?" is the question, not the start of the answer.
+    if(/\?\s*$/.test(lead)){ title=title||lead; lead=''; } else if(lead&&!/\s$/.test(lead)) lead+=' ';
+    const says=given.map(o=>asText(_isMap(o)&&_pick(o,'prompt','send','message')||lead+named(o)).trim());
+    put(title,type==='actions'?'<div class="ix-actions-row">'+given.map(o=>'<button class="ix-btn" type="button">'+esc(named(o))+'</button>').join('')+'</div>'
+      :'<div class="ix-choices-list">'+given.map(o=>'<button class="ix-choice" type="button"><span class="ix-choice-mark"><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg></span>'+esc(named(o))+'</button>').join('')+'</div>');
+    const buttons=[...wrap.querySelectorAll('button')];
+    buttons.forEach((b,i)=>{ b.onclick=()=>say(says[i],b); });
+    wrap._answered=text=>buttons[says.indexOf(text)];
   } else if(type==='form'){
-    const fields=(p.fields||[]); const btnLabel=p.button||'Submit';
-    const formId='ix-form-'+(++_interactiveFieldSeq);
-    wrap.innerHTML=title+'<div class="ix-form-fields">'+fields.map((f,i)=>{
-      const name=f.name||('field'+i);
-      const inputId=formId+'-'+i;
-      const lab=f.label?'<label class="ix-flabel" for="'+inputId+'">'+esc(f.label)+'</label>':'';
-      const accessibleName=f.label?'':' aria-label="'+esc(f.placeholder||name)+'"';
-      return '<div class="ix-field">'+lab+'<input id="'+inputId+'" class="ix-input" data-name="'+esc(name)+'" placeholder="'+esc(f.placeholder||'')+'" value="'+esc(f.value||'')+'"'+accessibleName+'/></div>';
-    }).join('')+'</div><button class="ix-submit" type="button">'+esc(btnLabel)+'</button>';
+    const fields=_list(_pick(p,'fields','inputs','items')).map((f,i)=>({...(_isMap(f)?f:{}),label:named(_isMap(f)?{...f,prompt:undefined}:f),name:asText(_isMap(f)&&f.name||(_isMap(f)?'field'+i:f))}));
+    if(!fields.length) return null;
+    let template=asText(p.submit||p.prompt), button=p.button; const hole=/\{\s*([^{}]+?)\s*\}/g;
+    // Without a place for the answers they went out as bare words, or not at all.
+    if(template.search(hole)<0){ button=button||template; template=fields.length>1?fields.map((f,i)=>(f.label||f.name)+': {'+i+'}').join('\n'):'{0}'; }
+    const at=key=>{ const i=fields.findIndex(f=>[f.name,f.label].some(n=>n.toLowerCase()===key.toLowerCase())); return i<0&&/^\d+$/.test(key)?+key:i; };
+    const id='ix-form-'+(++_interactiveFieldSeq)+'-';
+    put(title,'<div class="ix-form-fields">'+fields.map((f,i)=>{
+      const options=_list(f.options||f.choices).map(o=>asText(_isMap(o)?_pick(o,'label','value','name'):o)), about='id="'+id+i+'" class="ix-input"'+(f.label?'':' aria-label="'+esc(f.placeholder||f.name)+'"');
+      return '<div class="ix-field">'+(f.label?'<label class="ix-flabel" for="'+id+i+'">'+esc(f.label)+'</label>':'')+(options.length?'<select '+about+'>'+options.map(o=>'<option'+(o===asText(f.value)?' selected':'')+'>'+esc(o)+'</option>').join('')+'</select>'
+        :'<input '+about+' type="'+(_FIELD_TYPES.test(f.type)?f.type:'text')+'" placeholder="'+esc(f.placeholder||'')+'" value="'+esc(f.value||'')+'"/>')+'</div>';
+    }).join('')+'</div><button class="ix-submit" type="button">'+esc(button||'Send')+'</button>');
+    const inputs=[...wrap.querySelectorAll('.ix-input')], done=wrap.querySelector('.ix-submit'), asked=[...template.matchAll(hole)].map(m=>at(m[1])).filter(i=>inputs[i]);
     const submit=()=>{
-      const vals={};
-      wrap.querySelectorAll('.ix-input').forEach(inp=>{ vals[inp.dataset.name]=inp.value.trim(); });
-      let out=p.submit||p.prompt||'';
-      if(out) out=out.replace(/\{(\w+)\}/g,(m,k)=>vals[k]!==undefined?vals[k]:m);
-      else out=Object.values(vals).filter(Boolean).join(' ');
-      _markUsed(wrap,wrap.querySelector('.ix-submit')); _sendFromWidget(out);
+      // "What's the weather in ?" was sent when nothing had been typed.
+      const empty=inputs.find((el,i)=>asked.includes(i)&&!el.value.trim()&&fields[i].required!==false&&!fields[i].optional);
+      if(empty){ empty.focus(); return; }
+      say(template.replace(hole,(m,key)=>inputs[at(key)]?inputs[at(key)].value.trim():m),done);
     };
-    wrap.querySelector('.ix-submit').onclick=submit;
-    wrap.querySelectorAll('.ix-input').forEach(inp=>inp.addEventListener('keydown',e=>{
-      if(e.key==='Enter'){ e.preventDefault(); submit(); }
-    }));
+    done.onclick=submit;
+    inputs.forEach(el=>el.addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.isComposing){ e.preventDefault(); submit(); } }));
+    const words=template.split(hole).filter((_,i)=>i%2===0), form=new RegExp('^'+words.map(w=>w.trim().replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('\\s*([\\s\\S]*?)\\s*')+'$');
+    wrap._answered=(text,next)=>{
+      const m=(next||words.join('').trim().length>3)&&form.exec(text); if(!m) return null;
+      asked.forEach((i,k)=>{ inputs[i].value=m[k+1]; }); return done;
+    };
   } else if(type==='checklist'){
-    const items=(p.items||[]);
-    wrap.innerHTML=title+'<div class="ix-checklist-list">'+items.map(it=>{
-      const label=typeof it==='string'?it:(it.label||'');
-      const done=(typeof it==='object'&&it.done);
-      return '<label class="ix-check'+(done?' checked':'')+'"><input type="checkbox" '+(done?'checked':'')+'/><span class="ix-box"></span><span class="ix-clabel">'+esc(label)+'</span></label>';
-    }).join('')+'</div>';
-    wrap.querySelectorAll('.ix-check').forEach(c=>{
-      const cb=c.querySelector('input');
-      cb.addEventListener('change',()=>c.classList.toggle('checked',cb.checked));
-    });
-  } else { return null; }
+    const items=_list(_pick(p,'items','steps','tasks','list','options')); if(!items.length) return null;
+    const ticked=panelKept(raw)||items.map((it,i)=>_isMap(it)&&(it.done??it.checked??it.completed)===true?i:-1);
+    put(title,'<div class="ix-checklist-list">'+items.map((it,i)=>{ const on=ticked.includes(i);
+      return '<label class="ix-check'+(on?' checked':'')+'"><input type="checkbox"'+(on?' checked':'')+'/><span class="ix-box"></span><span class="ix-clabel">'+esc(named(it))+'</span></label>';
+    }).join('')+'</div>');
+    const boxes=[...wrap.querySelectorAll('input')];
+    boxes.forEach(box=>box.addEventListener('change',()=>{ box.closest('.ix-check').classList.toggle('checked',box.checked); panelKept(raw,boxes.flatMap((b,i)=>b.checked?[i]:[])); }));
+  } else return null;
   return wrap;
 }
+
+// ---- PANELS: WHAT A MODEL PUT IN THEM ----------------------------------------
+/* What a model is told to write (cagentic/gateway.py, _HUD_INSTRUCTIONS; tools.py, _WIDGET_SHAPES)
+   and what it writes are two things: a chart comes the way Chart.js takes it, the rows of a table as
+   records, "75%" where 75 belongs. All of that was an empty card, or one that said 0. So each kind is
+   read in the ways it is written. What stands beside a bar is the model's own text and not our
+   reading of it, and nothing is on a card that the model didn't put there: it said "NYSE" and
+   "● OPEN" for every share, by the length of its name and the clock of this computer. */
+const _isMap=o=>!!o&&typeof o==='object'&&!Array.isArray(o);
+const _list=v=>Array.isArray(v)?v:[];
+const _pick=(o,...keys)=>{ if(_isMap(o)) for(const k of keys) if(o[k]!==undefined&&o[k]!==null&&o[k]!=='') return o[k]; };
+const _words=v=>_inline(esc(asText(v)));
+const _KINDS={column:'bar',columns:'bar',bars:'bar',barchart:'bar',columnchart:'bar',histogram:'bar',area:'line',lines:'line',linechart:'line',areachart:'line',donut:'pie',doughnut:'pie',piechart:'pie',donutchart:'pie',doughnutchart:'pie',
+  kpi:'metric',gauge:'metric',number:'metric',stat:'stats',stock:'stocks',share:'stocks',shares:'stocks',agenda:'calendar',schedule:'calendar',events:'calendar',links:'web',search:'web',location:'map',notice:'alert',warning:'alert',
+  buttons:'actions',options:'choices',choice:'choices',input:'form',todo:'checklist',todos:'checklist'};
+function panelKind(p){
+  let k=safeWord(p.panel||p.type); if(k==='chart'||k==='graph') k=safeWord(p.chart_type||p.chartType||p.kind||(p.panel&&p.type));
+  k=k.replace(/_/g,''); return Object.hasOwn(_KINDS,k)?_KINDS[k]:k;
+}
+// A number the way a person reads it. A year or a count under 10,000 stays as it is.
+function shownNumber(n,places){
+  if(places===undefined) places=Math.abs(n)>=1?2:Math.min(12,1-Math.floor(Math.log10(Math.abs(n)||1))+1);
+  return n.toLocaleString('en-US',{maximumFractionDigits:places,useGrouping:Math.abs(n)>=1e4||!Number.isInteger(n)});
+}
+const shownValue=v=>typeof v==='number'?shownNumber(v):v===true?'\u2713':v===false?'\u2717':asText(v).trim();
+const _short=n=>new Intl.NumberFormat('en-US',{notation:'compact',maximumFractionDigits:2}).format(n);
+const _known=v=>isFinite(asNumber(v,NaN));
+
+// The names and the numbers of a chart: {names:[…], sets:[{name,color,n:[…],text:[…]}]}. A value that
+// is no number ("n/a") keeps its place and its text, and nothing is drawn for it.
+const _NAMES=['label','name','category','x','title','key','day','date','month','year'];
+const _VALUES=['value','values','data','y'];
+function chartData(p){
+  // {"data":{"data":{...}}}
+  for(let deep=0;deep<3&&_isMap(p.data)&&_pick(p.data,'labels','datasets','series','values','items','data');deep++) p={...p,data:undefined,...p.data};
+  let names=_list(_pick(p,'labels','categories','x','names')), sets=null;
+  for(const v of ['datasets','series','items','data','values','points','bars','slices','segments','rows','y'].map(k=>p[k])){
+    if(_isMap(v)&&Object.values(v).some(_known)){ names=Object.keys(v); sets=[{values:Object.values(v)}]; }
+    else if(!_list(v).length) continue;
+    else if(v.every(o=>Array.isArray(_pick(o,..._VALUES,'points')))){
+      sets=v.map(o=>({name:_pick(o,'label','name','title'),values:_pick(o,..._VALUES,'points'),color:[o.borderColor,o.color,o.backgroundColor].find(c=>typeof c==='string')}));
+      if(!names.length) names=_list(v[0].labels);   // [{"labels":[],"values":[]}]
+    }
+    else if(v.every(_isMap)){
+      const first=v[0], has=Object.keys(first), one=_VALUES.find(k=>k in first);
+      const name=_NAMES.find(k=>k in first)||has.find(k=>k!==one&&!_known(first[k]))||has.find(k=>k!==one&&has.length>1&&(typeof first[k]==='string'||(first[k]>=1900&&first[k]<=2100)));
+      const keys=one?[one]:has.filter(k=>k!==name&&!_NAMES.includes(k)&&v.some(o=>_known(o[k])));
+      if(!keys.length) continue;
+      if(name) names=v.map(o=>o[name]);
+      sets=keys.map(k=>({name:one?undefined:k,values:v.map(o=>o[k])}));
+    }
+    else if(v.every(Array.isArray)&&v[0].length>1){
+      const head=_list(_pick(p,'columns','headers'));
+      if(names.length===v[0].length&&_known(v[0][0])) sets=v.map(values=>({values}));
+      else { names=v.map(r=>r[0]); sets=v[0].slice(1).map((_,i)=>({name:head[i+1],values:v.map(r=>r[i+1])})); }
+    }
+    else if(v.some(_known)) sets=[{name:p.label,values:v}];
+    if(sets) break;
+  }
+  // Points: {"x":"Mon","y":3}
+  (sets||[]).forEach(s=>{ if(!s.values.length||!s.values.every(_isMap)) return; if(!names.length) names=s.values.map(o=>_pick(o,..._NAMES)); s.values=s.values.map(o=>_pick(o,'y',..._VALUES)); });
+  sets=(sets||[]).filter(s=>s.values.some(_known));
+  if(!sets.length) throw new Error('no numbers in this chart');
+  // "unit":"\u20ac" beside bare numbers
+  const unit=asText(_pick(p,'unit','units')).trim(), said=v=>{ const t=shownValue(v); return !unit||unit.length>12||!/^-?[\d.,]+$/.test(t)?t:/^[$\u00a3\u00a5\u20ba\u20b9]$/.test(unit)?unit+t:t+(unit==='%'?'':' ')+unit; };
+  const n=Math.max(names.length,...sets.map(s=>s.values.length)), all=Array.from({length:n},(_,i)=>i);
+  return {names:all.map(i=>names.length?asText(names[i]):String(i+1)), sets:sets.map((s,i)=>({
+    name:s.name===undefined||s.name===null?'':asText(s.name), color:safeColor(s.color||(sets.length===1?p.color:''),'var(--series-'+(i%8+1)+')'),
+    n:all.map(k=>asNumber(s.values[k],NaN)), text:all.map(k=>said(s.values[k]))}))};
+}
+
+// --- Drawing ---
+let _pen=null;
+function _wide(text){ _pen=_pen||document.createElement('canvas').getContext('2d'); _pen.font='12px '+getComputedStyle(document.body).fontFamily; return _pen.measureText(text).width; }
+// Round numbers for the axis: 0, 250, 500 and not 0, 217.5, 435.
+function _ticks(lo,hi){
+  if(hi===lo) hi=lo+(Math.abs(lo)||1);
+  const raw=(hi-lo)/4, ten=10**Math.floor(Math.log10(raw)), step=[1,2,2.5,5,10].find(m=>m*ten>=raw*(1-1e-9))*ten, out=[];
+  for(let v=Math.floor(lo/step+1e-9)*step;out.length<9;v+=step){ out.push(+v.toPrecision(12)); if(v>=hi-step*1e-9) break; }
+  return out;
+}
+function _tickText(ticks){
+  if(Math.max(...ticks.map(Math.abs))>=1e4) return ticks.map(_short);
+  let d=0; while(d<10&&ticks.some(t=>Math.abs(+t.toFixed(d)-t)>1e-9*Math.max(1,Math.abs(t)))) d++;
+  return ticks.map(t=>t.toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d}));
+}
+const CHART_W=330, _fix=v=>+v.toFixed(2);
+const _svg=(h,inner)=>'<svg class="pn-svg" viewBox="0 0 '+CHART_W+' '+_fix(h)+'" aria-hidden="true">'+inner+'</svg>';
+const _text=(x,y,t,at,cls)=>'<text x="'+_fix(x)+'" y="'+_fix(y)+'" text-anchor="'+(at||'middle')+'"'+(cls?' class="'+cls+'"':'')+'>'+esc(t)+'</text>';
+const _told=(d,i)=>[d.names[i],...d.sets.map(s=>(s.name?s.name+': ':'')+(s.text[i]||'\u2013'))].filter(Boolean).join('\n');
+// The same numbers once more as a table that is not seen: for a screen reader, and for Copy.
+const _asTable=d=>'<table class="sr-only">'+(d.sets.some(s=>s.name)?'<tr><th></th>'+d.sets.map(s=>'<th>'+esc(s.name)+'</th>').join('')+'</tr>':'')+d.names.map((name,i)=>'<tr><th>'+esc(name)+'</th>'+d.sets.map(s=>'<td>'+esc(s.text[i])+'</td>').join('')+'</tr>').join('')+'</table>';
+// Which colour is what. One line or one kind of bar needs none, unless it says what is counted.
+function _legend(d,title){
+  const plain=t=>asText(t).trim().toLowerCase();
+  if(d.sets.length<2&&(!d.sets[0].name||plain(d.sets[0].name)===plain(title))) return '';
+  return '<div class="pn-legend" aria-hidden="true">'+d.sets.map(s=>'<span><i style="background:'+esc(s.color)+'"></i>'+esc(s.name||'Unnamed')+'</span>').join('')+'</div>';
+}
+// The grid, its numbers, and the names below as far as they fit. `at` is where the middle of each is.
+function _frame(ticks,y,left){
+  const said=_tickText(ticks);
+  return ticks.map((t,i)=>'<line x1="'+_fix(left)+'" x2="'+CHART_W+'" y1="'+_fix(y(t))+'" y2="'+_fix(y(t))+'"'+(t===0?' class="zero"':'')+'/>'+_text(left-6,y(t)+3.5,said[i],'end')).join('');
+}
+const _cut=(t,most)=>{ if(_wide(t)<=most) return t; while(t&&_wide(t+'\u2026')>most) t=t.slice(0,-1); return t.trim()+'\u2026'; };
+function _under(names,at,room,y){
+  names=names.map(t=>_cut(t,120));
+  const each=Math.max(1,Math.ceil((Math.max(...names.map(t=>_wide(t)))+8)/room));
+  return names.map((t,i)=>{ if(i%each) return ''; const half=Math.min(_wide(t)/2,CHART_W/2); return _text(Math.max(half,Math.min(CHART_W-half,at(i))),y,t); }).join('');
+}
+function barChart(p){
+  const d=chartData(p), {names,sets}=d, all=sets.flatMap(s=>s.n).filter(isFinite), many=names.length;
+  const lo=Math.min(0,...all), hi=Math.max(0,...all), widest=Math.max(...names.map(t=>_wide(t)));
+  // Long names stand beside lying bars, all of them. Days and months in a row can miss some.
+  const inTime=names.filter(t=>/^(?:\d[\d:.\/\s-]*(?:[ap]m|h|uhr)?$|\d{1,2}\.?\s+\p{L}{3,}|q[1-4]\b|(?:week|day|month|year|hour|kw|woche|tag)\s*\d|(?:mon|tue|wed|thu|fri|sat|sun|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b)/iu.test(t)).length>=many*.8;
+  if(widest>CHART_W/many-6&&!(inTime&&many>6)) return _legend(d,p.title)+_lyingBars(d,lo,hi)+_asTable(d);
+  const fits=(band,s)=>s.text.every(t=>_wide(t)<=band-2), slot=band=>Math.min(28,band*.74/sets.length);
+  let left=0, band=CHART_W/many, ticks=[lo,hi>lo?hi:1];
+  const said=sets.length===1?fits(band,sets[0]):sets.every(s=>fits(slot(band),s));
+  if(!said){ ticks=_ticks(lo,hi); left=Math.max(..._tickText(ticks).map(t=>_wide(t)))+8; band=(CHART_W-left)/many; }
+  const from=ticks[0], to=ticks[ticks.length-1], top=16, high=130, y=v=>top+(to-v)/(to-from)*high, end=top+high+(from<0&&said?14:0), w=slot(band);
+  const mid=i=>left+band*(i+.5);
+  let out=said?'<line class="zero" x1="0" x2="'+CHART_W+'" y1="'+_fix(y(0))+'" y2="'+_fix(y(0))+'"/>':_frame(ticks,y,left);
+  names.forEach((_,i)=>{
+    sets.forEach((s,k)=>{
+      const v=s.n[i], x=mid(i)+(k-sets.length/2)*w+1, wide=Math.max(1,w-2), a=y(0), b=isFinite(v)?y(v):a, up=b<=a?1:-1, r=Math.min(4,wide/2,Math.abs(a-b));
+      if(a!==b) out+='<path fill="'+esc(s.color)+'" d="M'+_fix(x)+' '+_fix(a)+'V'+_fix(b+up*r)+'Q'+_fix(x)+' '+_fix(b)+' '+_fix(x+r)+' '+_fix(b)+'H'+_fix(x+wide-r)+'Q'+_fix(x+wide)+' '+_fix(b)+' '+_fix(x+wide)+' '+_fix(b+up*r)+'V'+_fix(a)+'Z"/>';
+      if(said) out+=_text(x+wide/2,v<0?b+12:b-5,s.text[i]||'\u2013','middle','v');
+    });
+    out+='<rect class="spot" x="'+_fix(mid(i)-band/2)+'" y="0" width="'+_fix(band)+'" height="'+_fix(end)+'"><title>'+esc(_told(d,i))+'</title></rect>';
+  });
+  return _legend(d,p.title)+_svg(end+20,out+_under(names,mid,band,end+15))+_asTable(d);
+}
+function _lyingBars(d,lo,hi){
+  const at=v=>(v-lo)/((hi-lo)||1)*100;
+  return '<div class="pn-bars" aria-hidden="true">'+d.names.map((name,i)=>d.sets.map((s,k)=>{
+    const v=s.n[i], bar=isFinite(v)?'<i style="left:'+_fix(Math.min(at(0),at(v)))+'%;width:'+_fix(Math.abs(at(v)-at(0)))+'%;background:'+esc(s.color)+'"></i>':'';
+    return '<span class="name'+(k?'':' first')+'" title="'+esc(name)+'">'+(k?'':esc(name))+'</span><span class="track'+(k?'':' first')+'">'+bar+'</span><span class="v'+(k?'':' first')+'">'+esc(s.text[i]||'\u2013')+'</span>';
+  }).join('')).join('')+'</div>';
+}
+function lineChart(p,{d=chartData(p),high=130,quiet=false}={}){
+  const {names,sets}=d, all=sets.flatMap(s=>s.n).filter(isFinite), many=names.length;
+  let lo=Math.min(...all), hi=Math.max(...all);
+  // From zero, unless that makes one flat line of all of it: a weight between 79.5 and 80.2.
+  if(lo>0&&(hi===lo||hi-lo>hi*.25)) lo=0; if(hi<0&&(hi===lo||hi-lo>-lo*.25)) hi=0;
+  const ticks=_ticks(lo,hi), left=Math.max(..._tickText(ticks).map(t=>_wide(t)))+8, from=ticks[0], to=ticks[ticks.length-1];
+  const top=18, right=CHART_W-8, wide=right-left-6, y=v=>top+(to-v)/(to-from)*high, x=i=>left+6+(many>1?i/(many-1)*wide:wide/2), room=wide/Math.max(1,many-1);
+  const one=sets.length===1, said=one&&many<=8&&sets[0].text.every(t=>_wide(t)<=room-4);
+  let out=_frame(ticks,y,left);
+  sets.forEach(s=>{
+    // A day without a number is a gap. It was a fall to zero.
+    const runs=[[]]; s.n.forEach((v,i)=>isFinite(v)?runs[runs.length-1].push(i):runs[runs.length-1].length&&runs.push([]));
+    runs.forEach(run=>{
+      if(run.length>1){
+        const line=run.map(i=>_fix(x(i))+' '+_fix(y(s.n[i]))).join('L');
+        if(one&&from===0) out+='<path d="M'+_fix(x(run[0]))+' '+_fix(y(0))+'L'+line+'L'+_fix(x(run[run.length-1]))+' '+_fix(y(0))+'Z" fill="'+esc(s.color)+'" opacity=".1"/>';
+        out+='<path d="M'+line+'" fill="none" stroke="'+esc(s.color)+'" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>';
+      }
+      if(many<=24||run.length===1) run.forEach(i=>{ out+='<circle cx="'+_fix(x(i))+'" cy="'+_fix(y(s.n[i]))+'" r="4" fill="'+esc(s.color)+'"/>'; });
+    });
+    const last=s.n.map(isFinite).lastIndexOf(true);
+    if(!quiet) s.n.forEach((v,i)=>{
+      if(!isFinite(v)||!(said||(one&&i===last))) return;
+      // On the side of the point where the line isn't, as long as that is above the names.
+      const beside=[s.n[i-1],s.n[i+1]].filter(isFinite), half=_wide(s.text[i])/2, under=beside.length&&v<beside.reduce((a,b)=>a+b)/beside.length&&y(v)+18<top+high;
+      out+=_text(Math.max(left+half,Math.min(CHART_W-half,x(i))),under||y(v)<18?y(v)+17:y(v)-8,s.text[i],'middle','v on');
+    });
+  });
+  names.forEach((_,i)=>{ out+='<rect class="spot" x="'+_fix(x(i)-room/2)+'" y="0" width="'+_fix(many>1?room:wide)+'" height="'+(top+high)+'"><title>'+esc(_told(d,i))+'</title></rect>'; });
+  const named=names.some(Boolean);
+  return _legend(d,p.title)+_svg(top+high+(named?20:4),out+(named?_under(names,x,room,top+high+17):''))+(named?_asTable(d):'');
+}
+function pieChart(p){
+  const d=chartData(p), s=d.sets[0], total=s.n.reduce((sum,v)=>sum+(v>0?v:0),0);
+  if(!total||s.n.some(v=>v<0)) return barChart(p); // none of it is a part of a whole
+  const inPercent=s.text.every(t=>!t||/%$/.test(t)), whole=Math.abs(total-100)<=1&&s.text.every(t=>/^[\d.]*$/.test(t));
+  const color=i=>i<8?'var(--series-'+(i+1)+')':'var(--text-dim)', gap=s.n.filter(v=>v>0).length>1?.8:0;
+  let at=0, rings='', rows='';
+  s.n.forEach((v,i)=>{
+    const part=v>0?v/total*100:0, share=part<1&&part>0?'<1%':Math.round(part)+'%', text=s.text[i]||'\u2013', named=!isFinite(v)||inPercent?text:whole?text+'%':text+' \u00b7 '+share;
+    if(part) rings+='<circle cx="60" cy="60" r="46" pathLength="100" stroke="'+color(i)+'" stroke-dasharray="'+_fix(Math.max(.4,part-gap))+' 100" stroke-dashoffset="'+_fix(-at)+'"><title>'+esc(d.names[i]+': '+named)+'</title></circle>';
+    at+=part;
+    rows+='<i style="background:'+color(i)+'"></i><span class="name">'+esc(d.names[i])+'</span><span class="v">'+esc(named)+'</span>';
+  });
+  return '<div class="pn-pie" aria-hidden="true"><svg viewBox="0 0 120 120"><g transform="rotate(-90 60 60)">'+rings+'</g></svg><div class="pn-parts">'+rows+'</div></div>'+_asTable(d);
+}
+
+// --- Everything that is no chart ---
+// What a list of figures is given as: records, {"Files":12}, or lines like "Files: 12".
+function _entries(p,...keys){
+  const v=_pick(p,...keys);
+  if(_isMap(v)) return Object.entries(v).map(([label,value])=>({label,value}));
+  return _list(v).map(it=>{ if(_isMap(it)) return it; const m=/^([^:]{1,60}):\s+(.+)$/.exec(asText(it)); return m?{label:m[1],value:m[2]}:{label:asText(it),value:''}; });
+}
+function _itemText(it){
+  if(!_isMap(it)) return asText(it);
+  const main=_pick(it,'text','label','title','name','item','task','content'), done=it.done??it.checked??it.completed;
+  return (done===true?'\u2713 ':'')+[main,...Object.values(it).filter(v=>v!==main&&v!==null&&v!==''&&/^(?:string|number)$/.test(typeof v))].filter(v=>v!==undefined).join(' \u00b7 ');
+}
+function tableData(p){
+  if(_isMap(p.data)) p={...p,...p.data};
+  const cols=_list(_pick(p,'columns','headers','header','cols')), named=c=>_isMap(c)?_pick(c,'label','title','name','header','key','field'):c;
+  let head=cols.map(c=>asText(named(c))), rows=_list(_pick(p,'rows','data','items','values','records'));
+  if(rows.length&&rows.every(_isMap)){
+    const keys=[...new Set(rows.flatMap(Object.keys))], same=(k,h)=>String(k).toLowerCase()===String(h).toLowerCase();
+    const from=cols.map((c,i)=>keys.find(k=>same(k,_isMap(c)?_pick(c,'key','field','accessor','id')??named(c):c))??(cols.length===keys.length?keys[i]:undefined));
+    rows=rows.map(r=>Array.isArray(r.cells)?r.cells:(cols.length?from:keys).map(k=>k===undefined?'':r[k])); if(!cols.length) head=keys;
+  }
+  rows=rows.map(r=>Array.isArray(r)?r:[r]);
+  if(!rows.length&&!head.length) throw new Error('nothing in this table');
+  const wide=Math.max(head.length,...rows.map(r=>r.length));
+  return {head,rows:rows.map(r=>Array.from({length:wide},(_,i)=>shownValue(r[i])))};
+}
+function tableCard(p){
+  const {head,rows}=tableData(p), wide=rows[0]?rows[0].length:head.length;
+  const right=Array.from({length:wide},(_,i)=>rows.length>0&&rows.every(r=>!r[i]||(_known(r[i])&&/^\D{0,3}\d/.test(r[i])))&&rows.some(r=>r[i])), cls=i=>right[i]?' class="n"':'';
+  return '<div class="pn-scroll"><table class="pn-table">'+(head.length?'<thead><tr>'+Array.from({length:wide},(_,i)=>'<th'+cls(i)+'>'+_words(head[i])+'</th>').join('')+'</tr></thead>':'')+
+    '<tbody>'+rows.map(r=>'<tr>'+r.map((c,i)=>'<td'+cls(i)+'>'+_words(c)+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>';
+}
+// How far something is: "75%", 0.75, 3 of 4, or done.
+function _progress(it){
+  const parts=/^\s*([\d.,]+)\s*(?:\/|of|von)\s*([\d.,]+)/.exec(asText(_isMap(it)?_pick(it,'pct','percent','progress','value'):it));
+  if(parts&&asNumber(parts[2],0)>0) return {n:asNumber(parts[1],0)/asNumber(parts[2])*100,text:parts[1]+' of '+parts[2]};
+  const v=_isMap(it)?_pick(it,'pct','percent','percentage','progress','value','current','done'):it, most=asNumber(_pick(it,'max','total','goal','target','of'),NaN), n=asNumber(v,NaN);
+  if(typeof v==='boolean') return {n:v?100:0,text:v?'Done':'Not yet'};
+  if(!isFinite(n)) return {n:0,text:shownValue(v)||'\u2013'};
+  if(typeof v==='string'&&/%/.test(v)) return {n,text:v.trim()};
+  if(most>0) return {n:n/most*100,text:shownValue(v)+' of '+shownValue(_pick(it,'max','total','goal','target','of'))};
+  return n>0&&n<1?{n:n*100,text:shownNumber(n*100,0)+'%'}:{n,text:shownValue(v)+'%'};
+}
+function progressCard(p){
+  const items=_entries(p,'items','bars','goals','steps','data');
+  if(!items.length&&_pick(p,'pct','percent','percentage','progress','value','current')===undefined) return '';
+  return (items.length?items:[p]).map(it=>{ const s=_progress(it), label=it===p?'':asText(_pick(it,'label','name','title','task'));
+    return '<div class="pn-progress"><div data-r><span>'+esc(label)+'</span><span>'+esc(s.text)+'</span></div><div class="track"><i style="width:'+_fix(Math.max(0,Math.min(100,s.n)))+'%"></i></div></div>'; }).join('');
+}
+function metricCard(p){
+  const value=_pick(p,'value','number','current','score','amount'), trend=safeWord(_pick(p,'trend','direction')), most=_pick(p,'max','goal','target');
+  if(value===undefined) return '';
+  const way=/^(?:up|ris|incr|grow|higher|positive)/.test(trend)?'up':/^(?:down|fall|decr|drop|lower|negative)/.test(trend)?'down':/^(?:flat|stable|steady|same|unchanged|neutral)/.test(trend)?'flat':'';
+  const about=[most!==undefined?'of '+shownValue(most):'',_pick(p,'sub','subtitle','label','description','note')].filter(Boolean).join(' \u00b7 ');
+  return '<div class="pn-metric" data-r><div class="big">'+esc(shownValue(value))+(p.unit?'<span class="unit">'+esc(p.unit)+'</span>':'')+'</div>'+
+    (way?'<div class="trend '+way+'">'+{up:'\u25b2 Rising',down:'\u25bc Falling',flat:'\u25a0 Steady'}[way]+'</div>':'')+(about?'<div class="sub">'+_words(about)+'</div>':'')+'</div>';
+}
+function webCard(p){
+  return _list(_pick(p,'results','items','links','pages')).map(r=>{
+    const url=safeUrl(asText(_isMap(r)?_pick(r,'url','link','href'):r)), title=asText(_isMap(r)?_pick(r,'title','name','label'):'')||url, about=_pick(r,'snippet','description','summary','text');
+    return '<div class="pn-web" data-r>'+(url==='#'?'<b>'+esc(title)+'</b>':'<a href="'+esc(url)+'" target="_blank" rel="noopener noreferrer">'+esc(title)+'</a>'+(title===url?'':'<div class="url">'+esc(url)+'</div>'))+(about?'<div class="snip">'+_words(about)+'</div>':'')+'</div>';
+  }).join('');
+}
+function alertCard(p){
+  const said=safeWord(_pick(p,'level','severity','status','variant')), level=/^(?:err|crit|dang|fail|sev|high)/.test(said)?'critical':/^warn/.test(said)?'warn':/^(?:ok|succ|good|done)/.test(said)?'ok':'info';
+  const text=_pick(p,'text','message','body','description','content');
+  const head=p.heading&&p.heading!==p.title?'<b>'+_words(p.heading)+'</b><br>':'';
+  return text===undefined&&!p.title?'':'<div class="pn-alert '+level+'" data-r>'+head+_words(text??p.title)+'</div>';
+}
+// It was a drawing of a grid with a cross in the middle, wherever the place was.
+function mapCard(p){
+  const places=_list(_pick(p,'markers','places','points','locations','items'));
+  return (places.length?places:[p]).map(m=>{
+    const lat=asNumber(_pick(m,'lat','latitude'),NaN), lon=asNumber(_pick(m,'lon','lng','long','longitude'),NaN), here=Math.abs(lat)<=90&&Math.abs(lon)<=180;
+    const name=asText(_isMap(m)?_pick(m,'label','name','address','place','location','title'):m), at=here?lat+', '+lon:'';
+    if(!name&&!at) return '';
+    const url='https://www.openstreetmap.org/'+(here?'?mlat='+lat+'&mlon='+lon+'#map=14/'+lat+'/'+lon:'search?query='+encodeURIComponent(name));
+    return '<div class="pn-place" data-r><div><b>'+esc(name||at)+'</b>'+(name&&at?'<span>'+esc(at)+'</span>':'')+'</div><a class="btn-ghost" href="'+esc(url)+'" target="_blank" rel="noopener noreferrer">Open the map<svg class="ico sm" aria-hidden="true"><use href="#i-external"/></svg></a></div>';
+  }).join('');
+}
+const _WEEK=['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+// "2026-12-26" -> its day in this computer's calendar. As a time it would be the evening before in America.
+function _dayOf(v){ const m=/^(\d{4})-(\d\d)-(\d\d)/.exec(asText(v)); if(!m) return null; const d=new Date(+m[1],m[2]-1,+m[3]); return isNaN(d)?null:d; }
+const _shortDay=v=>{ const d=_dayOf(v), t=asText(v).trim(); return d?_WEEK[d.getDay()].slice(0,3):_WEEK.some(w=>w.toLowerCase()===t.toLowerCase())?t.slice(0,3):t; };
+const _longDay=v=>{ const d=_dayOf(v); return d?d.toLocaleDateString(UI_LANG,{weekday:'long',day:'numeric',month:'long',...(d.getFullYear()===new Date().getFullYear()?{}:{year:'numeric'})}):asText(v); };
+const _degrees=v=>{ const n=asNumber(v,NaN); return isFinite(n)?Math.round(n)+'\u00b0':''; };
+// The weather, drawn. As characters some were small colour pictures and some plain letters, and on
+// every system others. The words are the ones of the assistant's answer, so not always English.
+const _SKY=(()=>{
+  const cloud='<path d="M7.5 18.5h9.3a3.9 3.9 0 0 0 .5-7.8 5.6 5.6 0 0 0-10.8-.9 4.4 4.4 0 0 0 1 8.7z"/>', above='<path d="M7.5 14.5h9.3a3.9 3.9 0 0 0 .5-7.8 5.6 5.6 0 0 0-10.8-.9 4.4 4.4 0 0 0 1 8.7z"/>';
+  return [
+    [/thunder|storm|gewitter|f\u0131rt\u0131na|orage|tormenta/,above+'<path d="m12.8 15.5-2.3 3.2h3L11.3 22"/>'],
+    [/snow|sleet|hail|blizzard|schnee|hagel|\bkar\b|karl\u0131|neige|nieve/,above+'<path d="M8.5 18v.01M12 17.5v.01M15.5 18v.01M10 21v.01M14 21v.01"/>'],
+    [/rain|shower|drizzle|regen|schauer|ya\u011fmur|ya\u011f\u0131\u015f|pluie|lluvia|piogg/,above+'<path d="m9 17.5-1 3M13 17.5l-1 3M17 17.5l-1 3"/>'],
+    [/fog|mist|haz[ey]|nebel|\bsis|brouillard|niebla/,above+'<path d="M6 18h12M8.5 21h7"/>'],
+    [/part|mostly|scattered|few|broken|intervals|teil|leicht bew|heiter bis|par\u00e7al\u0131|az bulut/,'<path d="M8 4.5V3M3.9 6.4 2.8 5.3M2.5 10.5H1M12.1 6.4l1.1-1.1M5 10.6a3.4 3.4 0 0 1 5.9-3M9.5 19.5h7.7a3.3 3.3 0 0 0 .4-6.6 4.8 4.8 0 0 0-9.2-.7 3.7 3.7 0 0 0 1.1 7.3z"/>'],
+    [/cloud|overcast|wolk|w\u00f6lk|bedeckt|bulut|kapal\u0131|nuag|nub/,cloud],
+    [/wind|breez|gust|r\u00fczgar/,'<path d="M3 9h10.5a2.5 2.5 0 1 0-2.4-3.2M3 13h15a2.5 2.5 0 1 1-2.4 3.2M3 17h7.5a2 2 0 1 1-1.9 2.6"/>'],
+    [/night|nacht|gece/,'<path d="M20 14.2A8 8 0 1 1 9.8 4 6.3 6.3 0 0 0 20 14.2z"/>'],
+    [/sun|clear|fair|hot|sonn|klar|heiter|g\u00fcne\u015f|a\u00e7\u0131k|soleil|sol\b/,'<circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4"/>'],
+  ];
+})();
+function _sky(s){ s=asText(s).toLowerCase(); const drawn=_SKY.find(([word])=>word.test(s)); return drawn?'<svg viewBox="0 0 24 24" aria-hidden="true">'+drawn[1]+'</svg>':''; }
+function weatherCard(p){
+  const now={...p,...(_isMap(p.current)?p.current:_isMap(p.now)?p.now:{})}, measured=['temp','temperature','temp_c','temp_f'].find(k=>_pick(now,k)!==undefined), temp=now[measured], sky=asText(_pick(now,'condition','conditions','description','summary','icon'));
+  const days=_list(_pick(p,'forecast','daily','days')).filter(_isMap).map(d=>({day:_shortDay(_pick(d,'day','date','name')),sky:asText(_pick(d,'condition','conditions','description','icon')),
+    hi:asNumber(_pick(d,'high','hi','max','temp_max','high_temp','temp','temperature'),NaN),lo:asNumber(_pick(d,'low','lo','min','temp_min','low_temp'),NaN),rain:_pick(d,'precip','precipitation','rain','pop','chance_of_rain')}));
+  if(temp===undefined&&!sky&&!days.length) return '';
+  const units=asText(_pick(now,'unit','units','temp_unit')), unit=(/\u00b0?\s*([CF])\b/.exec(asText(temp))||/^\W?([cf])(?![a-df-z])/i.exec(units)||/_([cf])$/.exec(measured)||[])[1]||{metric:'C',imperial:'F'}[units.toLowerCase()], percent=v=>typeof v==='number'?(v>0&&v<1?Math.round(v*100):shownNumber(v))+'%':asText(v);
+  // A number without a unit stays one: 12 km/h was shown as 12 mph.
+  const plain=(v,u)=>asText(v)+(typeof v==='number'&&u?' '+asText(u):'');
+  const about=[['Feels like',_degrees(_pick(now,'feels','feels_like','feelslike'))],['Humidity',_pick(now,'humidity')===undefined?'':percent(now.humidity)],['Wind',_pick(now,'wind','wind_speed')===undefined?'':plain(_pick(now,'wind','wind_speed'),now.wind_unit)],
+    ['Rain',_pick(now,'precip','precipitation','rain')===undefined?'':percent(_pick(now,'precip','precipitation','rain'))],['UV index',asText(_pick(now,'uv','uv_index'))],['Pressure',plain(_pick(now,'pressure'),now.pressure_unit)],['Visibility',plain(_pick(now,'visibility'),now.visibility_unit)],['Sunrise',asText(_pick(p,'sunrise'))],['Sunset',asText(_pick(p,'sunset'))]].filter(([,v])=>v);
+  const his=days.map(d=>d.hi).filter(isFinite), los=days.map(d=>d.lo).filter(isFinite), all=[...his,...los], least=Math.min(...all), most=Math.max(...all), at=v=>(v-least)/((most-least)||1)*100;
+  const hours=_list(_pick(p,'hourly','hours')).filter(h=>_known(_pick(h,'t','temp','temperature')));
+  const hourly=hours.length>1?lineChart({},{high:80,d:{names:hours.map(h=>_clock(_pick(h,'h','hour','time')).text),sets:[{name:'',color:'var(--series-1)',n:hours.map(h=>asNumber(_pick(h,'t','temp','temperature'))),text:hours.map(h=>_degrees(_pick(h,'t','temp','temperature')))}]}}):'';
+  return '<div class="pn-weather"><div class="now"><div data-r><b>'+esc(asText(_pick(p,'location','city','place')||p.title))+'</b>'+(p.updated?'<span>Updated '+esc(p.updated)+'</span>':'')+
+      (temp===undefined?'':'<div class="temp">'+esc(_degrees(temp)||asText(temp))+(unit&&_degrees(temp)?esc(unit.toUpperCase()):'')+'</div>')+(sky?'<span>'+esc(sky)+'</span>':'')+'</div><div class="sky" aria-hidden="true">'+_sky(sky)+'</div></div>'+
+    (about.length?'<dl class="pn-facts">'+about.map(([k,v])=>'<div data-r><dt>'+k+'</dt><dd>'+esc(v)+'</dd></div>').join('')+'</dl>':'')+hourly+
+    (days.length?'<div class="days">'+days.map(d=>'<div class="row" data-r><span class="day">'+esc(d.day)+'</span><span class="sky" title="'+esc(d.sky)+'">'+_sky(d.sky)+'<span class="sr-only">'+esc(d.sky)+'</span></span><span class="rain">'+(d.rain===undefined?'':esc(percent(d.rain)))+'</span><span class="lo">'+(isFinite(d.lo)?Math.round(d.lo)+'\u00b0':'')+'</span><span class="track">'+
+      (isFinite(d.lo)&&isFinite(d.hi)?'<i style="left:'+_fix(at(d.lo))+'%;width:'+_fix(Math.max(3,at(d.hi)-at(d.lo)))+'%"></i>':'')+'</span><span class="hi">'+(isFinite(d.hi)?Math.round(d.hi)+'\u00b0':'')+'</span></div>').join('')+'</div>':'')+'</div>';
+}
+// A price and what it did, in the words it was given in. A coin can cost 0.0000231.
+const _price=v=>typeof v==='number'?(Math.abs(v)>=1?v.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}):v.toLocaleString('en-US',{maximumSignificantDigits:4})):asText(v);
+function _change(it){
+  let by=_pick(it,'change','change_abs','diff'), pct=_pick(it,'change_pct','change_percent','changePercent','percent_change','pct');
+  if(pct===undefined&&/%/.test(asText(by))){ pct=by; by=undefined; }
+  const way=Math.sign(asNumber(by??pct,0)), sign=(v,end)=>v===undefined?'':typeof v==='number'?(v>0?'+':v<0?'\u2212':'')+_price(Math.abs(v))+end:asText(v)+(end&&!/%/.test(v)?end:'');
+  const text=[sign(by,''),sign(pct,'%')].filter(Boolean).join(' \u00b7 ');
+  return text?'<span class="chg '+(way>0?'ok':way<0?'hot':'')+'">'+(way>0?'\u25b2 ':way<0?'\u25bc ':'')+esc(text)+'</span>':'';
+}
+function marketCard(p,crypto){
+  const list=_list(_pick(p,'items','stocks','coins','watchlist','data')).filter(_isMap), own=_pick(p,'symbol','price','name')!==undefined, it=own?p:list[0]; if(!it) return '';
+  const rest=(own?list:list.slice(1)).filter(x=>!x.symbol||x.symbol!==it.symbol), sym=asText(_pick(it,'symbol','ticker')).toUpperCase(), chart=_isMap(p.chart)?p.chart:{values:p.chart||p.ohlc||p.history||p.prices};
+  const values=_list(_pick(chart,'values','prices','data','points')), state=_isMap(p.market_state)?p.market_state.label:p.market_state, big=v=>typeof v==='number'?_short(v):asText(v), money=it.currency||p.currency;
+  const facts=[['Open',_price(p.open??'')],['High',_price(p.high??'')],['Low',_price(p.low??'')],[crypto?'Volume, 24 h':'Volume',big(p.volume??'')],['Market cap',big(p.market_cap??'')],['P/E',asText(p.pe)],['Dominance',p.dominance===undefined?'':asText(p.dominance).replace(/\s*%?$/,'%')],
+    ['52 weeks',p.low_52w!==undefined&&p.high_52w!==undefined?_price(p.low_52w)+' \u2013 '+_price(p.high_52w):'']].filter(([,v])=>v);
+  let drawn='';
+  if(values.filter(_known).length>1){
+    const n=values.map(v=>asNumber(_isMap(v)?_pick(v,'close','c','y','value','price'):v,NaN)), known=n.filter(isFinite), names=_list(chart.labels).map(asText);
+    drawn='<div class="chart">'+(chart.timeframe?'<span>'+esc(chart.timeframe)+'</span>':'')+lineChart({},{high:110,quiet:true,d:{names:n.map((_,i)=>names[i]||''),sets:[{name:'',color:known[known.length-1]<known[0]?'var(--hot)':'var(--ok)',n,text:n.map(v=>isFinite(v)?_price(v):'')}]}})+'</div>';
+  }
+  return '<div class="pn-market"><div class="head" data-r><div><b>'+esc(sym||it.name||'')+'</b>'+(sym&&it.name?'<span>'+esc(it.name)+'</span>':'')+'<span>'+esc([p.exchange,state].filter(Boolean).map(asText).join(' \u00b7 '))+'</span></div><div class="price"><b>'+esc(_price(it.price??''))+(money&&typeof it.price==='number'?' <small>'+esc(money)+'</small>':'')+'</b>'+_change(it)+'</div></div>'+drawn+
+    (facts.length?'<dl class="pn-facts">'+facts.map(([k,v])=>'<div data-r><dt>'+k+'</dt><dd>'+esc(v)+'</dd></div>').join('')+'</dl>':'')+
+    (rest.length?'<div class="others">'+rest.map(x=>'<div class="row" data-r><div><b>'+esc(asText(_pick(x,'symbol','ticker','name')).toUpperCase())+'</b><span>'+esc(x.symbol?x.name||'':'')+'</span></div><span class="v">'+esc(_price(x.price??''))+'</span>'+(_change(x)||'<span></span>')+'</div>').join('')+'</div>':'')+
+    _list(p.news).filter(_isMap).map(n=>'<div class="pn-web" data-r>'+(safeUrl(asText(n.url))==='#'?'<b>'+esc(n.title||'')+'</b>':'<a href="'+esc(safeUrl(asText(n.url)))+'" target="_blank" rel="noopener noreferrer">'+esc(n.title||n.url)+'</a>')+'<div class="snip">'+esc([n.source,n.time].filter(Boolean).map(asText).join(' \u00b7 '))+'</div></div>').join('')+'</div>';
+}
+function sportsCard(p){
+  const games=_list(_pick(p,'games','matches','items','results','fixtures')).filter(_isMap); if(!games.length) return '';
+  const league=asText(p.league), who=v=>asText(_isMap(v)?_pick(v,'name','team','title','short'):v);
+  return (league&&league!==p.title?'<div class="pn-kicker" data-r>'+esc(league)+'</div>':'')+games.map(g=>{
+    const [a,b]=_list(g.teams).length===2?g.teams:[_pick(g,'home','home_team','team1'),_pick(g,'away','away_team','team2')], both=/^\s*(\d+)\s*[-\u2013:]\s*(\d+)/.exec(asText(_pick(g,'score','result')))||[];
+    const points=[_pick(g,'home_score','score_home','score1')??(_isMap(a)?a.score:undefined)??both[1],_pick(g,'away_score','score_away','score2')??(_isMap(b)?b.score:undefined)??both[2]].map(asText);
+    const said=asText(g.status).trim(), live=/^(?:live|in.?progress|\d+'|half.?time)/i.test(said), over=/^(?:final|finished|ft|full.?time|ended|complete)/i.test(said), planned=/^(?:scheduled|pre|upcoming|not.?started)?$/i.test(said);
+    // When it begins is what a planned game is looked up for, and it said "scheduled".
+    const at=_pick(g,'time','start','kickoff'), when=[_longDay(_dayOf(at)?at:g.date),_clock(at).text].filter(Boolean).join(', '), state=live?(/^(?:live|in.?progress)$/i.test(said)?'Live':said):over?'Final':planned?(when?'':'Planned'):said;
+    const won=points.map(Number), side=(team,i,rec)=>'<div data-r class="team'+(points[0]!==''&&points[1]!==''&&won[i]<won[1-i]?' lost':'')+'"><span>'+esc(who(team))+(rec?'<small>'+esc(rec)+'</small>':'')+'</span><b>'+esc(points[i])+'</b></div>';
+    return '<div class="pn-game"><div class="state" data-r>'+(state?'<span class="'+(live?'live':'')+'">'+esc(state)+'</span>':'')+'<span>'+esc(when)+'</span></div>'+side(a,0,g.home_record)+side(b,1,g.away_record)+(g.note?'<div class="snip">'+_words(g.note)+'</div>':'')+'</div>';
+  }).join('');
+}
+// "9:00", "9 am" or "2026-12-25T09:00:00Z" -> minutes for the order, and what to show.
+function _clock(v){
+  const t=asText(v).trim(), iso=/^\d{4}-\d\d-\d\d[T ](\d\d:\d\d)/.exec(t);
+  if(iso&&/(?:Z|[+-]\d\d:?\d\d)$/.test(t)){ const d=new Date(t); if(!isNaN(d)) return {at:d.getHours()*60+d.getMinutes(),text:d.toTimeString().slice(0,5)}; }
+  const shown=iso?iso[1]:/^\d{4}-\d\d-\d\d$/.test(t)?'':t, m=/^(\d{1,2})(?:[:.](\d\d))?(?::\d\d)?\s*([ap])?\.?m?\.?/i.exec(shown);
+  return {at:m?(+m[1]%(m[3]?12:24)+(/p/i.test(m[3]||'')?12:0))*60+ +(m[2]||0):-1,text:shown};
+}
+function calendarCard(p){
+  const all=_list(_pick(p,'events','items','appointments','entries')).map(e=>{
+    if(!_isMap(e)) return {day:asText(p.date),at:-1,when:'',title:asText(e)};
+    const span=asText(_pick(e,'time','when')).split(/\s*[-\u2013\u2014]\s*(?=\d)/), a=_clock(_pick(e,'start','start_time','from')??span[0]), b=_clock(_pick(e,'end','end_time','to','until')??span[1]), day=asText(_pick(e,'date','day'))||(_dayOf(_pick(e,'start','start_time','from'))?asText(_pick(e,'start','start_time','from')).slice(0,10):'')||asText(p.date);
+    const whole=e.all_day||e.allDay;
+    return {day,at:whole?-1:a.at,when:whole?'All day':[a.text,b.text].filter(Boolean).join(' \u2013 '),title:asText(_pick(e,'title','name','summary','event','text')),about:[_pick(e,'location','where','place'),_pick(e,'note','notes','description')].filter(Boolean).map(asText).join(' \u00b7 '),color:safeColor(e.color,'var(--series-1)')};
+  });
+  if(!all.length) return '';
+  const days=[...new Set(all.map(e=>e.day))].sort((a,b)=>(_dayOf(a)||0)-(_dayOf(b)||0));
+  return days.map(day=>(day||p.day_name?'<div class="pn-kicker" data-r>'+esc(day?_longDay(day):p.day_name)+'</div>':'')+'<div class="pn-events">'+all.filter(e=>e.day===day).map((e,i)=>({e,i})).sort((x,y)=>x.e.at-y.e.at||x.i-y.i).map(({e})=>
+    '<div class="row" data-r><span class="when">'+esc(e.when)+'</span><i style="background:'+esc(e.color||'var(--series-1)')+'"></i><div><b>'+esc(e.title)+'</b>'+(e.about?'<span>'+esc(e.about)+'</span>':'')+'</div></div>').join('')+'</div>').join('');
+}
+// The data may stand in a field of its own, the way the tool show_widget has it.
+const _unpacked=p=>_isMap(p.data)?{...p.data,...p}:p;
 function buildPanelInner(p){
-  if(!p||typeof p!=='object') return null;
-  const title='';
-  let inner='';
-  switch((p.panel||'').toLowerCase()){
-    case 'stats':
-      inner=(p.items||[]).map(it=>'<div class="vp-stat-row"><span class="l">'+esc(it.label||'')+
-        '</span><span class="v '+(it.accent||'')+'">'+esc(String(it.value??''))+'</span></div>').join('');
-      break;
-    case 'metric':
-      inner='<div class="vp-metric"><div class="big">'+esc(String(p.value??''))+
-        (p.unit?'<span class="unit">'+esc(p.unit)+'</span>':'')+'</div>'+
-        (p.trend?'<div class="trend '+esc(p.trend)+'">'+({up:'▲ RISING',down:'▼ FALLING',flat:'■ STABLE'}[p.trend]||'')+'</div>':'')+
-        (p.sub?'<div class="sub">'+esc(p.sub)+'</div>':'')+'</div>';
-      break;
-    case 'list':
-      inner='<ul class="vp-list">'+(p.items||[]).map(i=>'<li>'+esc(String(i))+'</li>').join('')+'</ul>';
-      break;
-    case 'table':
-      inner='<table class="vp-table"><thead><tr>'+(p.columns||[]).map(c=>'<th>'+esc(c)+'</th>').join('')+
-        '</tr></thead><tbody>'+(p.rows||[]).map(r=>'<tr>'+r.map(c=>'<td>'+esc(String(c))+'</td>').join('')+'</tr>').join('')+'</tbody></table>';
-      break;
-    case 'image':
-      inner='<div class="vp-image">'+gatedImgHTML(p.url||'',esc(p.alt||p.caption||p.title||'Generated output'),'vp-img')+
-        (p.caption?'<div class="cap">'+esc(p.caption)+'</div>':'')+'</div>';
-      break;
-    case 'web':
-      inner=(p.results||[]).map(r=>'<div class="vp-web-item">'+
-        '<a href="'+esc(safeUrl(r.url||''))+'" target="_blank" rel="noopener noreferrer">'+esc(r.title||r.url||'')+'</a>'+
-        (r.url?'<div class="url">'+esc(r.url)+'</div>':'')+
-        (r.snippet?'<div class="snip">'+esc(r.snippet)+'</div>':'')+'</div>').join('');
-      break;
-    case 'alert':
-      const lvl=(p.level||'info').toLowerCase();
-      return '<div class="vp-alert '+lvl+'"><div class="at">'+esc(p.title||lvl.toUpperCase())+
-        '</div><div class="ax">'+esc(p.text||'')+'</div></div>';
-    case 'progress':
-      inner=(p.items||[]).map(it=>{const pct=Math.max(0,Math.min(100,+it.pct||0));
-        return '<div class="vp-prog-row"><div class="pl"><span>'+esc(it.label||'')+'</span><span>'+pct+'%</span></div>'+
-        '<div class="vp-prog-bar"><div class="vp-prog-fill" style="width:'+pct+'%"></div></div></div>';}).join('');
-      break;
-    case 'map':
-      inner='<div class="vp-map"><div class="mgrid"></div><div class="crosshair"></div>'+
-        '<div class="mlabel">'+esc(p.label||((p.lat??'?')+', '+(p.lon??'?')))+'</div></div>';
-      break;
-    case 'bar':{ const vals=(p.values||[]).map(Number); const labs=p.labels||vals.map((_,i)=>String(i+1));
-      const maxV=Math.max(...vals,1); const col=p.color||'var(--accent)';
-      const W2=320,H2=160,padL=36,padR=10,padT=14,padB=22;
-      const plotW=W2-padL-padR, plotH=H2-padT-padB;
-      const bw=Math.max(10,Math.min(36,Math.floor(plotW/Math.max(vals.length,1)*0.6)));
-      const gap=Math.floor(plotW/Math.max(vals.length,1));
-      // grid lines
-      let grid='';
-      for(let g=0;g<=4;g++){
-        const gy=padT+plotH*(1-g/4);
-        const gv=(maxV*g/4);
-        grid+=`<line x1="${padL}" y1="${gy}" x2="${W2-padR}" y2="${gy}" stroke="var(--border)" stroke-width="1"/>`;
-        grid+=`<text x="${padL-4}" y="${gy+3}" text-anchor="end" font-size="8" fill="var(--text-dim)">${gv%1===0?gv:gv.toFixed(1)}</text>`;
-      }
-      // gradient def
-      const gid='bg'+(_winCascade||0);
-      let bars=grid;
-      bars+=`<defs><linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${esc(col)}" stop-opacity="1"/><stop offset="100%" stop-color="${esc(col)}" stop-opacity="0.45"/></linearGradient></defs>`;
-      vals.forEach((v,i)=>{
-        const bh=Math.round((v/maxV)*plotH); const x=padL+i*gap+(gap-bw)/2; const y=padT+plotH-bh;
-        bars+=`<rect x="${x}" y="${y}" width="${bw}" height="${bh}" fill="url(#${gid})" rx="3" ry="3"/>`;
-        bars+=`<text x="${x+bw/2}" y="${H2-4}" text-anchor="middle" font-size="9" fill="var(--text-2)">${esc(String(labs[i]||''))}</text>`;
-        bars+=`<text x="${x+bw/2}" y="${y-4}" text-anchor="middle" font-size="8" font-weight="600" fill="${esc(col)}">${esc(String(v))}</text>`;
-      });
-      inner=`<svg viewBox="0 0 ${W2} ${H2}" style="width:100%;height:auto">${bars}</svg>`; break; }
-    case 'line':{ const ds=(p.datasets||[{values:p.values||[],label:'',color:'var(--accent)'}]);
-      const labs=p.labels||[];  const maxAll=Math.max(...ds.flatMap(d=>d.values||[]).map(Number),1);
-      const W2=320,H2=160,padL=36,padR=10,padT=14,padB=22;
-      const plotW=W2-padL-padR, plotH=H2-padT-padB;
-      let lines=''; const colors=['var(--accent)','var(--ok)','var(--warn)','#86b6de','var(--hot)'];
-      // grid
-      for(let g=0;g<=4;g++){
-        const gy=padT+plotH*(1-g/4); const gv=(maxAll*g/4);
-        lines+=`<line x1="${padL}" y1="${gy}" x2="${W2-padR}" y2="${gy}" stroke="var(--border)" stroke-width="1"/>`;
-        lines+=`<text x="${padL-4}" y="${gy+3}" text-anchor="end" font-size="8" fill="var(--text-dim)">${gv%1===0?gv:gv.toFixed(1)}</text>`;
-      }
-      ds.forEach((d,di)=>{ const vals=(d.values||[]).map(Number); const col=d.color||colors[di%colors.length];
-        if(!vals.length) return;
-        const pts=vals.map((v,i)=>{const x=padL+i*plotW/Math.max(vals.length-1,1); const y=padT+plotH*(1-v/maxAll); return `${x},${y}`;});
-        // area fill
-        const areaPts=[`${padL},${padT+plotH}`,...pts,`${padL+plotW},${padT+plotH}`].join(' ');
-        const aid='la'+(_winCascade||0)+di;
-        lines+=`<defs><linearGradient id="${aid}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${esc(col)}" stop-opacity="0.25"/><stop offset="100%" stop-color="${esc(col)}" stop-opacity="0.02"/></linearGradient></defs>`;
-        lines+=`<polygon points="${areaPts}" fill="url(#${aid})"/>`;
-        lines+=`<polyline points="${pts.join(' ')}" fill="none" stroke="${esc(col)}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>`;
-        pts.forEach((pt,i)=>{ const[x,y]=pt.split(',');
-          lines+=`<circle cx="${x}" cy="${y}" r="3.5" fill="var(--stage-bg)" stroke="${esc(col)}" stroke-width="2"/>`; });
-        if(d.label){ const lastPt=pts[pts.length-1].split(',');
-          lines+=`<text x="${+lastPt[0]+6}" y="${+lastPt[1]+3}" font-size="9" font-weight="600" fill="${esc(col)}">${esc(d.label)}</text>`; }
-      });
-      labs.forEach((l,i)=>{ const x=padL+i*plotW/Math.max(labs.length-1,1);
-        lines+=`<text x="${x}" y="${H2-4}" text-anchor="middle" font-size="9" fill="var(--text-2)">${esc(String(l))}</text>`; });
-      inner=`<svg viewBox="0 0 ${W2} ${H2}" style="width:100%;height:auto">${lines}</svg>`; break; }
-    case 'pie':{ const vals=(p.values||[]).map(Number); const labs=p.labels||vals.map((_,i)=>String(i+1));
-      const total=vals.reduce((a,b)=>a+b,0)||1;
-      const colors=['var(--accent)','var(--ok)','var(--warn)','#86b6de','var(--hot)','var(--text-2)','#7fa5d8','#bc8cab'];
-      const cx=100,cy=80,r=62,ri=32; let angle=-Math.PI/2; let slices=''; let legend='';
-      // shadow ring
-      slices+=`<circle cx="${cx+1}" cy="${cy+2}" r="${r+2}" fill="none" stroke="var(--stage-bg)" stroke-width="4" opacity="0.4"/>`;
-      vals.forEach((v,i)=>{ const sweep=2*Math.PI*(v/total); const col=colors[i%colors.length];
-        const mid=angle+sweep/2;
-        const x1=cx+r*Math.cos(angle),y1=cy+r*Math.sin(angle);
-        const x2=cx+r*Math.cos(angle+sweep),y2=cy+r*Math.sin(angle+sweep);
-        const xi1=cx+ri*Math.cos(angle),yi1=cy+ri*Math.sin(angle);
-        const xi2=cx+ri*Math.cos(angle+sweep),yi2=cy+ri*Math.sin(angle+sweep);
-        const lg=sweep>Math.PI?1:0;
-        // slight explode for large slices
-        const ex=sweep>0.3?2*Math.cos(mid):0, ey=sweep>0.3?2*Math.sin(mid):0;
-        slices+=`<path d="M${xi1+ex} ${yi1+ey} L${x1+ex} ${y1+ey} A${r} ${r} 0 ${lg} 1 ${x2+ex} ${y2+ey} L${xi2+ex} ${yi2+ey} A${ri} ${ri} 0 ${lg} 0 ${xi1+ex} ${yi1+ey}" fill="${col}" opacity="0.9" stroke="var(--stage-bg)" stroke-width="1"/>`;
-        // percentage label inside slice
-        if(sweep>0.25){
-          const lr=(r+ri)/2, lx=cx+lr*Math.cos(mid)+ex, ly=cy+lr*Math.sin(mid)+ey;
-          const pct=Math.round(v/total*100);
-          slices+=`<text x="${lx}" y="${ly+3}" text-anchor="middle" font-size="9" font-weight="600" fill="var(--text)">${pct}%</text>`;
-        }
-        const pct=Math.round(v/total*100);
-        legend+=`<rect x="190" y="${8+i*18}" width="10" height="10" rx="2" fill="${col}"/>`;
-        legend+=`<text x="204" y="${17+i*18}" font-size="10" fill="var(--text-2)">${esc(String(labs[i]))} <tspan fill="var(--text-dim)">${pct}%</tspan></text>`;
-        angle+=sweep; });
-      // center label
-      slices+=`<circle cx="${cx}" cy="${cy}" r="${ri-4}" fill="var(--stage-bg)" opacity="0.6"/>`;
-      inner=`<svg viewBox="0 0 320 165" style="width:100%;height:auto">${slices}${legend}</svg>`; break; }
-    case 'stocks':{
-      const inner=buildStocksCard(p);
-      if(!inner) return null;
-      return title+inner;
+  if(!_isMap(p)) return null;
+  p=_unpacked(p);
+  switch(panelKind(p)){
+    case 'bar': return barChart(p);
+    case 'line': return lineChart(p);
+    case 'pie': return pieChart(p);
+    case 'table': return tableCard(p);
+    case 'metric': return metricCard(p);
+    case 'progress': return progressCard(p);
+    case 'alert': return alertCard(p);
+    case 'web': return webCard(p);
+    case 'map': return mapCard(p);
+    case 'weather': return weatherCard(p);
+    case 'stocks': return marketCard(p,false);
+    case 'crypto': return marketCard(p,true);
+    case 'sports': return sportsCard(p);
+    case 'calendar': return calendarCard(p);
+    case 'stats':{
+      const given=_entries(p,'items','stats','rows','data','entries','values');
+      return (given.length?given:_entries({own:Object.fromEntries(Object.entries(p).filter(([k,v])=>!/^(?:panel|type|title)$/.test(k)&&v!==null&&typeof v!=='object'))},'own')).map(it=>'<div class="pn-stat" data-r><span>'+_words(_pick(it,'label','name','title','key'))+'</span><b class="'+safeWord(_pick(it,'accent','status'))+'">'+_words(shownValue(_pick(it,'value','number','count','amount'))+(it.unit?' '+asText(it.unit):''))+'</b></div>').join('');
     }
-    case 'crypto':{
-      const inner=buildCryptoCard(p);
-      if(!inner) return null;
-      return title+inner;
-    }
-    case 'weather':{
-      const inner=buildWeatherCard(p);
-      if(!inner) return null;
-      return title+inner;
-    }
-    case 'sports':{
-      const inner=buildSportsCard(p);
-      if(!inner) return null;
-      return title+inner;
-    }
-    case 'calendar':{
-      const inner=buildCalendarCard(p);
-      if(!inner) return null;
-      return title+inner;
-    }
+    case 'list':{ const items=_list(_pick(p,'items','list','rows','data','values')); return items.length?'<ul class="pn-list">'+items.map(it=>'<li>'+_words(_itemText(it))+'</li>').join('')+'</ul>':''; }
+    case 'image':{ const src=asText(_pick(p,'url','src','image','link')), about=asText(p.caption); return src?'<div class="pn-image">'+gatedImgHTML(src,esc(p.alt||about||p.title||'Picture'),'pn-img')+(about?'<div class="cap">'+esc(about)+'</div>':'')+'</div>':''; }
     default: return null;
   }
-  return title+inner;
 }
 
-// ---- SPECIALTY WIDGETS (stocks, weather, crypto, sports, calendar) --------
-//
-// `show_widget` is the agent-facing tool. It emits an SSE `widget` event with
-// {type, title, data}; the frontend adds it to the output workspace.
-// We share the renderer with the inline `hud` panels (panels also use
-// {panel: 'stocks', ...}) so the model can pick either channel.
-function _fmtNum(n, dp){
-  const x=Number(n); if(!isFinite(x)) return '—';
-  if(dp===undefined){
-    if(Math.abs(x)>=1000) return x.toLocaleString('en-US',{maximumFractionDigits:0});
-    return x.toLocaleString('en-US',{maximumFractionDigits:2});
+/* The card of a panel, beside the conversation, and in the reply a button that brings it into view:
+   nothing told which answer a chart came from, and an answer that was only a chart was an empty line.
+   The same panel asked for again comes back; "here it is" was all that happened when it had been
+   closed, or stood further up. */
+const _CARD_TITLES={bar:'Chart',line:'Chart',pie:'Chart',web:'Links',image:'Picture',metric:'Figure',stats:'Figures',alert:'Notice'};
+function showPanel(p,key,instead){
+  let win=state.renderedPanels.get(key);
+  if(!win){
+    const kind=panelKind(p), inner=drawnOr('',()=>buildPanelInner(p))||instead; if(!inner) return false;
+    const title=asText(p.title)||_CARD_TITLES[kind]||kind.charAt(0).toUpperCase()+kind.slice(1);
+    win=document.createElement('section'); win.className='hud-window'; win.setAttribute('aria-label',title);
+    win.style.setProperty('--i',Math.min(_winCascade++,8));
+    win.innerHTML='<div class="hud-win-head"><span class="hud-win-title">'+esc(title)+'</span>'+
+      '<button class="hud-win-copy" type="button" title="Copy" aria-label="Copy: '+esc(title)+'"><svg class="ico sm" aria-hidden="true"><use href="#i-copy"/></svg><span class="sr-only">Copy</span></button>'+
+      '<button class="hud-win-close" type="button" title="Close" aria-label="Close output: '+esc(title)+'"><svg class="ico sm" aria-hidden="true"><use href="#i-close"/></svg></button></div>'+
+      '<div class="hud-win-body">'+inner+'</div>';
+    const copy=win.querySelector('.hud-win-copy');
+    if(win.querySelector(_CARD_ROWS)) _wireCopy(copy,()=>cardText(win)); else copy.remove();
+    win.querySelector('.hud-win-close').addEventListener('click',e=>{e.stopPropagation();_closeWindow(win);});
+    state.renderedPanels.set(key,win); win._key=key; win._chips=[];
   }
-  return x.toLocaleString('en-US',{minimumFractionDigits:dp,maximumFractionDigits:dp});
+  const chip=document.createElement('button'); chip.type='button'; chip.className='pn-chip'; chip._card=win;
+  chip.innerHTML='<svg class="ico sm" aria-hidden="true"><use href="#i-chart"/></svg><span>'+esc(win.getAttribute('aria-label'))+'</span>';
+  chip.onclick=()=>openPanel(win);
+  win._chips.push(chip); addPart(chip).closest('.msg-row').classList.remove('tool-only'); openPanel(win,_drawing&&panelKept(key)===1);
+  return true;
 }
-// ============================================================================
-// SPECIALTY WIDGETS — stocks, crypto, weather, sports, calendar
-// ============================================================================
-//
-// `show_widget` is the agent-facing tool. It emits an SSE `widget` event with
-// {type, title, data}; the frontend adds it to the output workspace.
-// We share the renderer with the inline `hud` panels (panels also use
-// {panel: 'stocks', ...}) so the model can pick either channel.
-//
-// The cards here are designed to look like small versions of the real apps:
-//   * stocks / crypto  → Robinhood × Bloomberg-terminal feel
-//   * weather          → Apple-Weather feel with condition-tinted header
-//   * sports           → ESPN scoreboard
-//   * calendar         → Google Calendar × Fantastical timeline
-
-function _fmtVol(n){
-  const x=Number(n); if(!isFinite(x)) return '—';
-  const a=Math.abs(x);
-  if(a>=1e12) return (x/1e12).toFixed(2)+'T';
-  if(a>=1e9)  return (x/1e9).toFixed(2)+'B';
-  if(a>=1e6)  return (x/1e6).toFixed(2)+'M';
-  if(a>=1e3)  return (x/1e3).toFixed(1)+'K';
-  return String(x);
+function openPanel(win,closed){
+  const layer=$('#windowLayer'); if(!win.isConnected) layer.appendChild(win);
+  if(closed){ _closeWindow(win); return; }
+  if(state.closedWindows.includes(win)) _restoreWindow(win); else _syncWorkspacePane();
+  layer.scrollTop=win.offsetTop-layer.offsetTop-12;
 }
-function _fmtBig(n){ // for mkt cap, p/e, etc.
-  const x=Number(n); if(!isFinite(x)) return '—';
-  const a=Math.abs(x);
-  if(a>=1e12) return (x/1e12).toFixed(2)+'T';
-  if(a>=1e9)  return (x/1e9).toFixed(2)+'B';
-  if(a>=1e6)  return (x/1e6).toFixed(1)+'M';
-  return x.toLocaleString('en-US',{maximumFractionDigits:0});
+// What a card says, to paste: a line for each row and a tab between its cells, so that a table is one
+// again in a spreadsheet.
+const _CARD_ROWS='.hud-win-body :is(tr,li,[data-r])';
+function cardText(win){
+  return [...win.querySelectorAll(_CARD_ROWS)].map(r=>{
+    const whole=[...r.childNodes].some(n=>n.nodeType===3&&n.nodeValue.trim())||!r.children.length;
+    const said=[...(r.cells||(whole?[r]:r.children))].map(c=>(c.innerText||c.textContent).trim().replace(/\s*\n\s*/g,' '));
+    return (r.cells?said:said.filter(Boolean)).join('\t');
+  }).join('\n').trim();
 }
-function _fmtPct(n, dp){
-  const x=Number(n); if(!isFinite(x)) return '—';
-  return x.toFixed(dp===undefined?2:dp)+'%';
-}
-function _greetingColor(n){
-  // Color by % change using the shared semantic state tokens.
-  const x=Number(n);
-  if(!isFinite(x)) return 'var(--text-2)';
-  if(x>=1) return 'var(--ok)';
-  if(x<=-1) return 'var(--hot)';
-  return 'var(--text-2)';
-}
-function _marketState(now){
-  // Heuristic US-market state from local hour (server clock, no TZ awareness).
-  const d=new Date(now||Date.now());
-  const day=d.getDay(); if(day===0||day===6) return {open:false,label:'CLOSED · WKND'};
-  const h=d.getHours(), m=d.getMinutes();
-  const t=h*60+m;
-  if(t<4*60)        return {open:false,label:'CLOSED'};
-  if(t<9*60+30)     return {open:false,label:'PRE-MKT'};
-  if(t<16*60)       return {open:true, label:'● OPEN'};
-  if(t<20*60)       return {open:false,label:'AFTER-HRS'};
-  return {open:false,label:'CLOSED'};
-}
-
-// --- SVG chart primitives ---
-function _uid(p){ return (p||'id')+Math.random().toString(36).slice(2,8); }
-
-function _sparkSVG(vals, color, w, h){
-  // Compact gradient-filled line chart, like the existing 'line' panel but
-  // tighter and used as a hero accent for stocks/crypto.
-  const vs=(vals||[]).map(Number).filter(v=>isFinite(v));
-  if(vs.length<2) return '';
-  const W=w||120, H=h||34, padL=2, padR=2, padT=3, padB=3;
-  const min=Math.min(...vs), max=Math.max(...vs);
-  const span=Math.max(max-min, 1e-9);
-  const plotW=W-padL-padR, plotH=H-padT-padB;
-  const xFor=i=>padL+i*plotW/(vs.length-1);
-  const yFor=v=>padT+plotH-(v-min)/span*plotH;
-  const pts=vs.map((v,i)=>xFor(i)+','+yFor(v));
-  const area=[xFor(0)+','+(padT+plotH), ...pts, xFor(vs.length-1)+','+(padT+plotH)].join(' ');
-  const gid=_uid('spk');
-  const last=vs[vs.length-1], first=vs[0];
-  const up=last>=first;
-  const stroke=up?color:'var(--hot)';
-  return '<svg viewBox="0 0 '+W+' '+H+'" class="vp-spark" preserveAspectRatio="none">'+
-    '<defs><linearGradient id="'+gid+'" x1="0" y1="0" x2="0" y2="1">'+
-    '<stop offset="0%" stop-color="'+stroke+'" stop-opacity=".35"/>'+
-    '<stop offset="100%" stop-color="'+stroke+'" stop-opacity="0"/></linearGradient></defs>'+
-    '<polygon points="'+area+'" fill="url(#'+gid+')"/>'+
-    '<polyline points="'+pts.join(' ')+'" fill="none" stroke="'+stroke+'" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>'+
-    '<circle cx="'+xFor(vs.length-1)+'" cy="'+yFor(last)+'" r="2.4" fill="var(--stage-bg)" stroke="'+stroke+'" stroke-width="1.5"/>'+
-    '</svg>';
-}
-
-function _areaChartSVG(vals, opts){
-  // Bigger chart: gridlines, area+line, current-price marker on the right.
-  // opts: {w, h, color, showAxis, padL, padR, padT, padB, gradient}
-  const vs=(vals||[]).map(Number).filter(v=>isFinite(v));
-  if(vs.length<2) return '';
-  const o=opts||{};
-  const W=o.w||480, H=o.h||160;
-  const padL=o.padL||36, padR=o.padR||52, padT=o.padT||10, padB=o.padB||18;
-  const stroke=o.color||'var(--accent)';
-  const min=Math.min(...vs), max=Math.max(...vs);
-  const span=Math.max(max-min, 1e-9);
-  const plotW=W-padL-padR, plotH=H-padT-padB;
-  const xFor=i=>padL+i*plotW/(vs.length-1);
-  const yFor=v=>padT+plotH-(v-min)/span*plotH;
-  const pts=vs.map((v,i)=>[xFor(i),yFor(v)]);
-  const area='M '+xFor(0)+' '+(padT+plotH)+' L '+pts.map(p=>p[0]+' '+p[1]).join(' L ')+' L '+xFor(vs.length-1)+' '+(padT+plotH)+' Z';
-  const line=pts.map((p,i)=>(i?'L':'M')+' '+p[0]+' '+p[1]).join(' ');
-  const gid=_uid('ar');
-  const last=vs[vs.length-1], first=vs[0];
-  const up=last>=first;
-  const lineStroke=up?stroke:'var(--hot)';
-  // gridlines: 4 horizontal, plus min/max labels on the y-axis
-  const grid=[];
-  for(let g=0; g<=4; g++){
-    const y=padT+(g/4)*plotH;
-    const val=max-(g/4)*span;
-    grid.push('<line x1="'+padL+'" y1="'+y+'" x2="'+(W-padR)+'" y2="'+y+'" stroke="rgba(124,196,255,.08)" stroke-width="1" stroke-dasharray="'+(g===0||g===4?'0':'2 3')+'"/>');
-    if(o.showAxis!==false){
-      grid.push('<text x="'+(padL-6)+'" y="'+(y+3)+'" font-size="9" fill="var(--text-dim)" text-anchor="end" font-family="inherit">'+_fmtNum(val, val<10?2:0)+'</text>');
-    }
-  }
-  // current-price marker on the right
-  const lastY=yFor(last);
-  const marker=o.gradient===false ? '' : (
-    '<line x1="'+xFor(vs.length-1)+'" y1="'+padT+'" x2="'+xFor(vs.length-1)+'" y2="'+(padT+plotH)+'" stroke="'+lineStroke+'" stroke-width="1" stroke-dasharray="2 2" opacity=".6"/>'+
-    '<rect x="'+(W-padR+2)+'" y="'+(lastY-9)+'" width="'+(padR-6)+'" height="18" rx="2" fill="'+lineStroke+'" opacity=".95"/>'+
-    '<text x="'+(W-padR/2-2)+'" y="'+(lastY+4)+'" font-size="10" fill="var(--on-accent)" text-anchor="middle" font-weight="700">'+_fmtNum(last,2)+'</text>'
-  );
-  return '<svg viewBox="0 0 '+W+' '+H+'" class="st-chart-svg" preserveAspectRatio="none">'+
-    '<defs><linearGradient id="'+gid+'" x1="0" y1="0" x2="0" y2="1">'+
-    '<stop offset="0%" stop-color="'+lineStroke+'" stop-opacity=".45"/>'+
-    '<stop offset="100%" stop-color="'+lineStroke+'" stop-opacity="0"/></linearGradient></defs>'+
-    grid.join('')+
-    '<path d="'+area+'" fill="url(#'+gid+')"/>'+
-    '<path d="'+line+'" fill="none" stroke="'+lineStroke+'" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>'+
-    '<circle cx="'+xFor(vs.length-1)+'" cy="'+lastY+'" r="3" fill="var(--stage-bg)" stroke="'+lineStroke+'" stroke-width="1.8"/>'+
-    marker+
-  '</svg>';
-}
-
-function _candleChartSVG(ohlc, opts){
-  // ohlc: array of {o,h,l,c}. Pure-SVG candlesticks.
-  const vs=(ohlc||[]).filter(c=>c&&isFinite(c.o)&&isFinite(c.h)&&isFinite(c.l)&&isFinite(c.c));
-  if(vs.length<2) return '';
-  const o=opts||{};
-  const W=o.w||480, H=o.h||160;
-  const padL=o.padL||36, padR=o.padR||12, padT=o.padT||8, padB=o.padB||12;
-  const min=Math.min(...vs.map(c=>c.l));
-  const max=Math.max(...vs.map(c=>c.h));
-  const span=Math.max(max-min, 1e-9);
-  const plotW=W-padL-padR, plotH=H-padT-padB;
-  const yFor=v=>padT+plotH-(v-min)/span*plotH;
-  const colW=plotW/vs.length;
-  const bodyW=Math.max(2, colW*0.62);
-  // gridlines
-  const grid=[];
-  for(let g=0; g<=4; g++){
-    const y=padT+(g/4)*plotH;
-    const val=max-(g/4)*span;
-    grid.push('<line x1="'+padL+'" y1="'+y+'" x2="'+(W-padR)+'" y2="'+y+'" stroke="rgba(124,196,255,.08)" stroke-width="1" stroke-dasharray="'+(g===0||g===4?'0':'2 3')+'"/>');
-    grid.push('<text x="'+(padL-6)+'" y="'+(y+3)+'" font-size="9" fill="var(--text-dim)" text-anchor="end" font-family="inherit">'+_fmtNum(val, val<10?2:0)+'</text>');
-  }
-  const candles=vs.map((c,i)=>{
-    const cx=padL+i*colW+colW/2;
-    const up=c.c>=c.o;
-    const color=up?'var(--ok)':'var(--hot)';
-    const yo=yFor(c.o), yc=yFor(c.c), yh=yFor(c.h), yl=yFor(c.l);
-    const top=Math.min(yo,yc), bot=Math.max(yo,yc);
-    return '<line x1="'+cx+'" y1="'+yh+'" x2="'+cx+'" y2="'+yl+'" stroke="'+color+'" stroke-width="1"/>'+
-      '<rect x="'+(cx-bodyW/2)+'" y="'+top+'" width="'+bodyW+'" height="'+Math.max(1,bot-top)+'" fill="'+color+'"/>';
-  }).join('');
-  return '<svg viewBox="0 0 '+W+' '+H+'" class="st-chart-svg" preserveAspectRatio="none">'+
-    grid.join('')+candles+
-  '</svg>';
-}
-
-function _hourlyTempSVG(hourly, opts){
-  // hourly: [{h: '1p'|'13', t: 72, icon?: 'sun'}]. Renders a smooth 24h temp
-  // curve with hour labels and a current-hour highlight band.
-  const hs=(hourly||[]).map(h=>({h:String(h.h||''), t:Number(h.t), icon:h.icon||''})).filter(h=>isFinite(h.t));
-  if(hs.length<2) return '';
-  const o=opts||{};
-  const W=o.w||480, H=o.h||92;
-  const padL=o.padL||10, padR=o.padR||10, padT=o.padT||16, padB=o.padB||22;
-  const ts=hs.map(h=>h.t);
-  const tmin=Math.min(...ts), tmax=Math.max(...ts);
-  const span=Math.max(tmax-tmin, 1);
-  const plotW=W-padL-padR, plotH=H-padT-padB;
-  const xFor=i=>padL+(i/(hs.length-1))*plotW;
-  const yFor=v=>padT+plotH-(v-tmin)/span*plotH;
-  // smooth path via Catmull-Rom → cubic Bezier
-  const pts=hs.map((h,i)=>[xFor(i),yFor(h.t)]);
-  let path='';
-  if(pts.length>=2){
-    path='M '+pts[0][0]+' '+pts[0][1];
-    for(let i=0; i<pts.length-1; i++){
-      const p0=pts[i-1]||pts[i], p1=pts[i], p2=pts[i+1], p3=pts[i+2]||p2;
-      const t=0.18;
-      const c1x=p1[0]+(p2[0]-p0[0])*t, c1y=p1[1]+(p2[1]-p0[1])*t;
-      const c2x=p2[0]-(p3[0]-p1[0])*t, c2y=p2[1]-(p3[1]-p1[1])*t;
-      path+=' C '+c1x+' '+c1y+', '+c2x+' '+c2y+', '+p2[0]+' '+p2[1];
-    }
-  }
-  const area=path+' L '+pts[pts.length-1][0]+' '+(padT+plotH)+' L '+pts[0][0]+' '+(padT+plotH)+' Z';
-  const gid=_uid('hr');
-  // current-hour band (first item)
-  const currentIdx=0;
-  const bx0=xFor(currentIdx)-plotW/(hs.length-1)/2, bx1=bx0+plotW/(hs.length-1);
-  // hour labels: show every 6th
-  const labels=hs.map((h,i)=>{
-    if(i!==0 && i!==hs.length-1 && i%6!==0) return '';
-    return '<text x="'+xFor(i)+'" y="'+(H-6)+'" font-size="9" fill="var(--text-2)" text-anchor="middle" font-family="inherit">'+esc(h.h)+'</text>';
-  }).join('');
-  // spot dots every 6
-  const dots=hs.map((h,i)=> i%6===0 || i===hs.length-1
-    ? '<circle cx="'+xFor(i)+'" cy="'+yFor(h.t)+'" r="2.4" fill="var(--stage-bg)" stroke="var(--accent)" stroke-width="1.4"/>'
-    : '').join('');
-  return '<svg viewBox="0 0 '+W+' '+H+'" class="ww-hourly-svg" preserveAspectRatio="none">'+
-    '<defs><linearGradient id="'+gid+'" x1="0" y1="0" x2="0" y2="1">'+
-    '<stop offset="0%" stop-color="var(--accent)" stop-opacity=".35"/>'+
-    '<stop offset="100%" stop-color="var(--accent)" stop-opacity="0"/></linearGradient></defs>'+
-    '<rect x="'+bx0+'" y="'+padT+'" width="'+(bx1-bx0)+'" height="'+plotH+'" fill="rgba(124,196,255,.10)"/>'+
-    '<path d="'+area+'" fill="url(#'+gid+')"/>'+
-    '<path d="'+path+'" fill="none" stroke="var(--accent)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>'+
-    dots+labels+
-  '</svg>';
-}
-
-function _sunArcSVG(sunrise, sunset, now){
-  // sunrise/sunset: "HH:MM" strings. now: current "HH:MM" or null.
-  if(!sunrise||!sunset) return '';
-  const toMin=s=>{const p=s.split(':').map(Number); return p[0]*60+(p[1]||0);};
-  const sr=toMin(sunrise), ss=toMin(sunset);
-  const mid=(sr+ss)/2;
-  const total=ss-sr;
-  const W=240, H=58, padL=18, padR=18, baseline=H-10;
-  const ax0=padL, ax1=W-padR, ay=baseline;
-  const xFor=m=>ax0+((m-sr)/total)*(ax1-ax0);
-  const yFor=m=>{ const t=(m-sr)/total; return ay - Math.sin(t*Math.PI)*40; };
-  // arc + ground line
-  const sx0=xFor(sr), sy0=yFor(sr);
-  const sx1=xFor(ss), sy1=yFor(ss);
-  const mx=xFor(mid), my=yFor(mid);
-  const arc='M '+sx0+' '+sy0+' Q '+mx+' '+(my-12)+', '+sx1+' '+sy1;
-  const gid=_uid('sn');
-  // sun position from `now` (defaults to actual current time of day)
-  const nowMin = now ? toMin(now) : (()=>{const d=new Date(); return d.getHours()*60+d.getMinutes();})();
-  const sunFrac = Math.max(0, Math.min(1, (nowMin-sr)/total));
-  const sunX = ax0 + sunFrac*(ax1-ax0);
-  const sunY = ay - Math.sin(sunFrac*Math.PI)*40;
-  const sunOnArc = nowMin>=sr && nowMin<=ss;
-  const sun = sunOnArc
-    ? '<circle cx="'+sunX+'" cy="'+sunY+'" r="4.2" fill="var(--accent)" stroke="var(--stage-bg)" stroke-width="1.4"/>'
-    : '<circle cx="'+(nowMin<sr?sx0:sx1)+'" cy="'+(ay-3)+'" r="3" fill="var(--text-dim)"/>';
-  return '<svg viewBox="0 0 '+W+' '+H+'" class="ww-sun-svg" preserveAspectRatio="xMidYMid meet">'+
-    '<defs><linearGradient id="'+gid+'" x1="0" y1="0" x2="1" y2="0">'+
-    '<stop offset="0%" stop-color="var(--hot)" stop-opacity=".55"/>'+
-    '<stop offset="50%" stop-color="var(--accent)" stop-opacity=".85"/>'+
-    '<stop offset="100%" stop-color="var(--warn)" stop-opacity=".55"/></linearGradient></defs>'+
-    '<line x1="'+ax0+'" y1="'+ay+'" x2="'+ax1+'" y2="'+ay+'" stroke="rgba(124,196,255,.18)" stroke-dasharray="2 3"/>'+
-    '<path d="'+arc+'" fill="none" stroke="url(#'+gid+')" stroke-width="1.6" stroke-linecap="round"/>'+
-    sun+
-    '<text x="'+sx0+'" y="'+(H-1)+'" font-size="9" fill="var(--text-2)" text-anchor="middle" font-family="inherit">'+esc(sunrise)+'</text>'+
-    '<text x="'+sx1+'" y="'+(H-1)+'" font-size="9" fill="var(--text-2)" text-anchor="middle" font-family="inherit">'+esc(sunset)+'</text>'+
-  '</svg>';
-}
-
-// ============================================================================
-// STOCKS / CRYPTO
-// ============================================================================
-//
-// A Robinhood × Bloomberg-terminal look. The card has:
-//   1. Hero row:  market status pill · exchange chip · symbol · name ·
-//                 price · colored change row
-//   2. Timeframe tab strip:  1D | 1W | 1M | 3M | 1Y | All   (CSS-only)
-//   3. Main chart:           area+line with gridlines + current-price marker,
-//                             or candlesticks if `ohlc` is provided
-//   4. Stats grid:           Open, High, Low, Volume, Mkt Cap, 52W Range
-//   5. Watchlist:            symbol · mini-spark · price · change%
-//   6. News strip (optional)
-
-function _stTimeframeTabs(active){
-  const tabs=['1D','1W','1M','3M','1Y','All'];
-  return '<div class="st-tabs">'+
-    tabs.map(t=>'<div class="st-tab'+(t===active?' st-tab-active':'')+'">'+t+'</div>').join('')+
-  '</div>';
-}
-
-function _stStatsGrid(p, isCrypto){
-  // Open/High/Low/Volume + Mkt Cap + 52W Range with mini position bar
-  const cells=[];
-  if(p.open!==undefined)  cells.push(['Open',  _fmtNum(p.open,2)]);
-  if(p.high!==undefined)  cells.push(['High',  _fmtNum(p.high,2)]);
-  if(p.low!==undefined)   cells.push(['Low',   _fmtNum(p.low,2)]);
-  if(p.volume!==undefined)cells.push([isCrypto?'24h Vol':'Volume', _fmtVol(p.volume)]);
-  if(p.market_cap!==undefined) cells.push(['Mkt Cap', _fmtBig(p.market_cap)]);
-  if(isCrypto && p.dominance!==undefined) cells.push(['Dominance', _fmtPct(p.dominance,1)]);
-  if(!isCrypto && p.pe!==undefined) cells.push(['P/E', _fmtNum(p.pe,2)]);
-  // 52W Range with mini bar
-  if(p.low_52w!==undefined && p.high_52w!==undefined){
-    const lo=Number(p.low_52w), hi=Number(p.high_52w), cur=Number(p.price);
-    const span=Math.max(hi-lo, 1e-9);
-    const pct=isFinite(cur)?Math.max(0,Math.min(100, ((cur-lo)/span)*100)):0;
-    const rangeHtml='<div class="st-stat"><div class="st-stat-l">52W Range</div>'+
-      '<div class="st-stat-r"><div class="st-range">'+
-      '<div class="st-range-track"></div>'+
-      '<div class="st-range-fill" style="width:'+pct.toFixed(1)+'%"></div>'+
-      '<div class="st-range-tick" style="left:'+pct.toFixed(1)+'%"></div>'+
-      '</div>'+
-      '<div class="st-range-vals"><span>'+_fmtNum(lo,2)+'</span><span>'+_fmtNum(hi,2)+'</span></div></div></div>';
-    cells.push(['__raw__', rangeHtml]);
-  }
-  const grid=cells.map(c=>{
-    if(c[0]==='__raw__') return c[1];
-    return '<div class="st-stat"><div class="st-stat-l">'+esc(c[0])+'</div><div class="st-stat-v">'+esc(c[1])+'</div></div>';
-  }).join('');
-  return '<div class="st-stats">'+grid+'</div>';
-}
-
-function _stWatchlist(items){
-  if(!items||!items.length) return '';
-  return '<div class="st-watch">'+
-    items.map(it=>{
-      const u=Number(it.change)>=0;
-      const spk=(it.chart&&it.chart.values)?_sparkSVG(it.chart.values, u?'var(--ok)':'var(--hot)', 56, 18):'';
-      return '<div class="st-watch-row">'+
-        '<div class="st-watch-sym">'+esc(it.symbol||'')+'</div>'+
-        '<div class="st-watch-spk">'+spk+'</div>'+
-        '<div class="st-watch-name">'+esc(it.name||'')+'</div>'+
-        '<div class="st-watch-price">'+_fmtNum(it.price,2)+'</div>'+
-        '<div class="st-watch-chg '+(u?'ok':'hot')+'">'+(u?'+':'')+_fmtNum(it.change_pct,2)+'%</div>'+
-      '</div>';
-    }).join('')+
-  '</div>';
-}
-
-function _stNews(news){
-  if(!news||!news.length) return '';
-  return '<div class="st-news">'+
-    news.map(n=>'<div class="st-news-row">'+
-      '<div class="st-news-dot"></div>'+
-      '<div class="st-news-body">'+
-        '<div class="st-news-title">'+esc(n.title||'')+'</div>'+
-        '<div class="st-news-meta"><span>'+esc(n.source||'')+'</span>'+(n.time?'<span class="st-news-sep">·</span><span>'+esc(n.time)+'</span>':'')+'</div>'+
-      '</div>'+
-    '</div>').join('')+
-  '</div>';
-}
-
-function buildStocksCard(p){
-  // p: {title, symbol, name, price, change, change_pct, exchange, market_state,
-  //     open, high, low, volume, market_cap, pe, low_52w, high_52w,
-  //     chart: {labels, values, timeframe}, ohlc: [...], items: [...], news: [...]}
-  const items=(p.items||[]);
-  const hasTopLevel=(p.price!==undefined||p.change!==undefined||p.change_pct!==undefined||p.symbol);
-  if(!items.length && !p.chart && !p.ohlc && !hasTopLevel) return null;
-
-  // hero
-  const sym=(p.symbol||(items[0]&&items[0].symbol)||'').toUpperCase();
-  const name=p.name||(items[0]&&items[0].name)||'';
-  const price=(p.price!==undefined)?p.price:(items[0]&&items[0].price);
-  const chg=(p.change!==undefined)?p.change:(items[0]&&items[0].change);
-  const chgPct=(p.change_pct!==undefined)?p.change_pct:(items[0]&&items[0].change_pct);
-  const up=Number(chg)>=0;
-  const arrow=up?'\u25B2':'\u25BC';
-  const chgColorClass = up?'ok':(Number(chg)<0?'hot':'flat');
-
-  const ms = p.market_state || _marketState();
-  const msClass = ms.open ? 'st-ms-open' : 'st-ms-closed';
-  const ex = p.exchange || (sym.endsWith('-USD')?'CRYPTO':(sym.length<=4?'NYSE':'NASDAQ'));
-
-  // chart
-  const tf = (p.chart&&p.chart.timeframe) || '1D';
-  const chart = p.ohlc
-    ? _candleChartSVG(p.ohlc, {w:480,h:160,padL:36,padR:12})
-    : (p.chart&&p.chart.values ? _areaChartSVG(p.chart.values, {w:480,h:160,color:'var(--accent)',padL:36,padR:52}) : '');
-
-  // watchlist — strip the first item if it duplicates the hero
-  const rest = items.length>1 ? items.slice(1) : [];
-
-  return '<div class="sw-card sw-stocks">'+
-    '<div class="st-head">'+
-      '<div class="st-head-l">'+
-        '<div class="st-sym">'+esc(sym)+'</div>'+
-        '<div class="st-name">'+esc(name)+'</div>'+
-        '<div class="st-chips">'+
-          '<span class="st-chip st-ex">'+esc(ex)+'</span>'+
-          '<span class="st-chip '+msClass+'">'+esc(ms.label)+'</span>'+
-        '</div>'+
-      '</div>'+
-      '<div class="st-head-r">'+
-        '<div class="st-price">'+_fmtNum(price,2)+'</div>'+
-        '<div class="st-chg '+chgColorClass+'">'+arrow+' '+(up?'+':'')+_fmtNum(chg,2)+' <span class="st-chg-pct">'+(up?'+':'')+_fmtNum(chgPct,2)+'%</span></div>'+
-      '</div>'+
-    '</div>'+
-    (chart ? ('<div class="st-chart">'+_stTimeframeTabs(tf)+chart+'</div>') : '')+
-    _stStatsGrid(p, false)+
-    _stWatchlist(rest)+
-    _stNews(p.news)+
-  '</div>';
-}
-
-function buildCryptoCard(p){
-  // Mirror stocks with crypto labels. Reuses everything via the same code path
-  // by flipping isCrypto=true for the stats grid and the exchange chip.
-  const items=(p.items||[]);
-  const hasTopLevel=(p.price!==undefined||p.change!==undefined||p.change_pct!==undefined||p.symbol);
-  if(!items.length && !p.chart && !p.ohlc && !hasTopLevel) return null;
-
-  const sym=(p.symbol||(items[0]&&items[0].symbol)||'').toUpperCase();
-  const name=p.name||(items[0]&&items[0].name)||'';
-  const price=(p.price!==undefined)?p.price:(items[0]&&items[0].price);
-  const chg=(p.change!==undefined)?p.change:(items[0]&&items[0].change);
-  const chgPct=(p.change_pct!==undefined)?p.change_pct:(items[0]&&items[0].change_pct);
-  const up=Number(chg)>=0;
-  const arrow=up?'\u25B2':'\u25BC';
-  const chgColorClass = up?'ok':(Number(chg)<0?'hot':'flat');
-
-  const tf = (p.chart&&p.chart.timeframe) || '24H';
-  const chart = p.ohlc
-    ? _candleChartSVG(p.ohlc, {w:480,h:160,padL:36,padR:12})
-    : (p.chart&&p.chart.values ? _areaChartSVG(p.chart.values, {w:480,h:160,color:'var(--accent)',padL:36,padR:52}) : '');
-  const rest = items.length>1 ? items.slice(1) : [];
-  const ex = p.exchange || (sym.endsWith('-USD')?'GLOBAL':(sym.length<=4?'CEX':'DEX'));
-
-  return '<div class="sw-card sw-stocks sw-crypto">'+
-    '<div class="st-head">'+
-      '<div class="st-head-l">'+
-        '<div class="st-sym">'+esc(sym)+'</div>'+
-        '<div class="st-name">'+esc(name)+'</div>'+
-        '<div class="st-chips">'+
-          '<span class="st-chip st-ex">'+esc(ex)+'</span>'+
-          '<span class="st-chip st-ms-open">● 24H</span>'+
-        '</div>'+
-      '</div>'+
-      '<div class="st-head-r">'+
-        '<div class="st-price">'+_fmtNum(price,2)+'</div>'+
-        '<div class="st-chg '+chgColorClass+'">'+arrow+' '+(up?'+':'')+_fmtNum(chg,2)+' <span class="st-chg-pct">'+(up?'+':'')+_fmtNum(chgPct,2)+'%</span></div>'+
-      '</div>'+
-    '</div>'+
-    (chart ? ('<div class="st-chart">'+_stTimeframeTabs(tf)+chart+'</div>') : '')+
-    _stStatsGrid(p, true)+
-    _stWatchlist(rest)+
-  '</div>';
-}
-
-// ============================================================================
-// WEATHER
-// ============================================================================
-//
-// Apple-Weather feel: condition-tinted header gradient, big temp, 24h hourly
-// curve, 5-day forecast with hi/lo bars + precip, sunrise/sunset arc, 4-up
-// wind/humidity/UV/pressure grid.
-
-function _wxIcon(s){
-  const m={
-    'sunny':'\u2600','clear':'\u2600',
-    'partly':'\u26C5','partly cloudy':'\u26C5','cloudy':'\u2601','overcast':'\u2601',
-    'rain':'\u2602','rainy':'\u2602','showers':'\u2602','drizzle':'\u2602',
-    'thunder':'\u26C8','thunderstorm':'\u26C8',
-    'snow':'\u2744','snowy':'\u2744','sleet':'\u2745',
-    'fog':'\u2601','mist':'\u2601','haze':'\u2601',
-    'wind':'\u2638','windy':'\u2638',
-    'night':'\u263E','clear night':'\u263E',
-    'hot':'\u2600','cold':'\u2744'
-  };
-  return m[(s||'').toLowerCase()]||'\u2601';
-}
-function _wxToneClass(s){
-  const k=(s||'').toLowerCase();
-  if(k.includes('thunder')||k.includes('rain')||k.includes('shower')||k.includes('drizzle')) return 'ww-tone-rain';
-  if(k.includes('snow')||k.includes('sleet')) return 'ww-tone-snow';
-  if(k.includes('fog')||k.includes('mist')||k.includes('haze')||k.includes('overcast')) return 'ww-tone-fog';
-  if(k.includes('night')||k.includes('clear')&&k.includes('night')) return 'ww-tone-night';
-  if(k.includes('cloud')||k.includes('partly')) return 'ww-tone-cloud';
-  return 'ww-tone-day';
-}
-
-function buildWeatherCard(p){
-  // p: {title, location, updated, current:{temp, condition, icon, feels, humidity, wind, uv, pressure, visibility},
-  //     hourly: [{h, t, icon}], forecast: [{day, high, low, icon, condition, precip}],
-  //     sunrise, sunset}
-  const cur=p.current||{};
-  const fc=p.forecast||[];
-  const hourly=p.hourly||[];
-  const tone=_wxToneClass(cur.icon||cur.condition||'sunny');
-  const tempStr = cur.temp!==undefined ? Math.round(Number(cur.temp)) : '—';
-  const iconStr = _wxIcon(cur.icon||cur.condition||'sunny');
-  const hl=fc.length?{hi:Math.max(...fc.map(d=>Number(d.high||d.hi||0))), lo:Math.min(...fc.map(d=>Number(d.low||d.lo||0)))}:{hi:0,lo:0};
-  // meta grid (humidity, wind, uv, pressure, visibility, feels)
-  const meta=[];
-  if(cur.humidity!==undefined)    meta.push(['Humidity',   cur.humidity+'%']);
-  if(cur.wind!==undefined)        meta.push(['Wind',       typeof cur.wind==='number'?cur.wind+' mph':String(cur.wind)]);
-  if(cur.feels!==undefined)       meta.push(['Feels Like', Math.round(Number(cur.feels))+'°']);
-  if(cur.uv!==undefined)          meta.push(['UV Index',   String(cur.uv)]);
-  if(cur.pressure!==undefined)    meta.push(['Pressure',   String(cur.pressure)]);
-  if(cur.visibility!==undefined)  meta.push(['Visibility', typeof cur.visibility==='number'?cur.visibility+' mi':String(cur.visibility)]);
-  // forecast with hi/lo bars
-  const fcHtml = fc.length ? (
-    '<div class="ww-fc">'+
-      fc.map(d=>{
-        const hi=Number(d.high??d.hi), lo=Number(d.low??d.lo);
-        // bar position within the day's overall hi/lo range
-        const dayMin=Math.min(lo, hl.lo);
-        const dayMax=Math.max(hi, hl.hi);
-        const span=Math.max(dayMax-dayMin, 1e-9);
-        const a=((lo-dayMin)/span)*100, b=((hi-dayMin)/span)*100;
-        return '<div class="ww-fcday">'+
-          '<div class="ww-fcd">'+esc((d.day||'').slice(0,3))+'</div>'+
-          '<div class="ww-fci">'+_wxIcon(d.icon||d.condition)+'</div>'+
-          '<div class="ww-fch">'+Math.round(hi)+'°</div>'+
-          '<div class="ww-fcbar"><div class="ww-fcbar-fill" style="left:'+a.toFixed(1)+'%;width:'+(b-a).toFixed(1)+'%"></div></div>'+
-          '<div class="ww-fcl">'+Math.round(lo)+'°</div>'+
-          (d.precip!==undefined?'<div class="ww-fcp">'+Math.round(Number(d.precip))+'%</div>':'')+
-        '</div>';
-      }).join('')+
-    '</div>'
-  ) : '';
-  const hourlySvg = hourly.length ? _hourlyTempSVG(hourly) : '';
-  const sunSvg = _sunArcSVG(p.sunrise, p.sunset, p.now);
-
-  return '<div class="sw-card sw-weather '+tone+'">'+
-    '<div class="ww-hero">'+
-      '<div class="ww-hero-l">'+
-        '<div class="ww-loc">'+esc(p.location||p.title||'Current Location')+'</div>'+
-        (p.updated?'<div class="ww-upd">Updated '+esc(p.updated)+'</div>':'')+
-        '<div class="ww-temp">'+tempStr+'<span class="ww-temp-u">°</span></div>'+
-        '<div class="ww-cond">'+esc(cur.condition||'')+'</div>'+
-        (fc.length?'<div class="ww-hl"><span>H '+Math.round(hl.hi)+'°</span><span class="ww-hl-sep">·</span><span>L '+Math.round(hl.lo)+'°</span></div>':'')+
-      '</div>'+
-      '<div class="ww-ic">'+iconStr+'</div>'+
-    '</div>'+
-    (hourlySvg?'<div class="ww-hourly">'+hourlySvg+'</div>':'')+
-    (meta.length?'<div class="ww-meta">'+meta.map(([l,v])=>
-      '<div class="ww-metacell"><div class="ww-metal">'+esc(l)+'</div><div class="ww-metav">'+esc(String(v))+'</div></div>'
-    ).join('')+'</div>':'')+
-    fcHtml+
-    (sunSvg?'<div class="ww-sun">'+sunSvg+'</div>':'')+
-  '</div>';
-}
-
-// ============================================================================
-// SPORTS
-// ============================================================================
-//
-// ESPN scoreboard: league chip, status pill with pulsing dot, two team rows
-// with logo-block + record + big score, winner accent-tinted.
-
-function _sxInitials(name){
-  return (name||'').split(/\s+/).filter(Boolean).slice(0,2).map(w=>w[0].toUpperCase()).join('')||'?';
-}
-function _sxTint(name){
-  // Deterministic hue from team name, 0-360
-  let h=0; for(let i=0; i<name.length; i++) h=(h*31+name.charCodeAt(i))%360;
-  return 'hsl('+h+',55%,52%)';
-}
-
-function buildSportsCard(p){
-  // p: {title, league, games: [{home, away, home_score, away_score, status, time, note, home_record, away_record, home_color, away_color}]}
-  const games=p.games||p.items||[];
-  if(!games.length) return null;
-  const league=p.league||'';
-  return '<div class="sw-card sw-sports">'+
-    (league?'<div class="sx-league">'+esc(league)+'</div>':'')+
-    games.map(g=>{
-      const hs=Number(g.home_score), as=Number(g.away_score);
-      const hasScore=isFinite(hs)&&isFinite(as);
-      const homeWin=hasScore&&hs>as, awayWin=hasScore&&as>hs;
-      const status=(g.status||'').toLowerCase();
-      const live=status==='live'||status==='in progress'||status==='in_progress';
-      const final=status==='final'||status==='finished';
-      const scheduled=status==='scheduled'||status==='pre'||(!hasScore&&!live&&!final);
-      const homeCol=g.home_color||_sxTint(g.home||'H');
-      const awayCol=g.away_color||_sxTint(g.away||'A');
-      return '<div class="sx-row">'+
-        '<div class="sx-status-row">'+
-          (live?'<span class="sx-dot"></span><span class="sx-status-lbl sx-live">LIVE</span>':'')+
-          (final?'<span class="sx-status-lbl sx-final">FINAL</span>':'')+
-          (scheduled?'<span class="sx-status-lbl sx-sched">'+esc(g.status||g.time||'SCHEDULED')+'</span>':'')+
-          (g.time&&hasScore?'<span class="sx-time">'+esc(g.time)+'</span>':'')+
-        '</div>'+
-        '<div class="sx-game">'+
-          '<div class="sx-team '+(homeWin?' sx-win':'')+'">'+
-            '<div class="sx-logo" style="background:'+esc(homeCol)+'22;border-color:'+esc(homeCol)+'">'+esc(_sxInitials(g.home))+'</div>'+
-            '<div class="sx-team-info">'+
-              '<div class="sx-name">'+esc(g.home||'')+'</div>'+
-              (g.home_record?'<div class="sx-rec">'+esc(g.home_record)+'</div>':'')+
-            '</div>'+
-            (hasScore?'<div class="sx-score '+(homeWin?' sx-score-win':'')+'">'+hs+'</div>':'')+
-          '</div>'+
-          '<div class="sx-team '+(awayWin?' sx-win':'')+'">'+
-            '<div class="sx-logo" style="background:'+esc(awayCol)+'22;border-color:'+esc(awayCol)+'">'+esc(_sxInitials(g.away))+'</div>'+
-            '<div class="sx-team-info">'+
-              '<div class="sx-name">'+esc(g.away||'')+'</div>'+
-              (g.away_record?'<div class="sx-rec">'+esc(g.away_record)+'</div>':'')+
-            '</div>'+
-            (hasScore?'<div class="sx-score '+(awayWin?' sx-score-win':'')+'">'+as+'</div>':'')+
-          '</div>'+
-        '</div>'+
-        (g.note?'<div class="sx-note">'+esc(g.note)+'</div>':'')+
-      '</div>';
-    }).join('')+
-  '</div>';
-}
-
-// ============================================================================
-// CALENDAR
-// ============================================================================
-//
-// Google-Calendar × Fantastical timeline: date header, all-day events as
-// pill rows, hourly gutter on the left, color-coded events, current-time
-// red horizontal line.
-
-function _cxToMin(s){
-  if(!s) return null;
-  const m=String(s).match(/^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$/i);
-  if(!m) return null;
-  let h=parseInt(m[1],10), mm=parseInt(m[2]||'0',10);
-  const ap=(m[3]||'').toLowerCase();
-  if(ap==='pm'&&h<12) h+=12;
-  if(ap==='am'&&h===12) h=0;
-  return h*60+mm;
-}
-function _cxFormatHour(h){
-  const ap=h<12?'a':'p';
-  const v=h%12===0?12:h%12;
-  return v+ap;
-}
-
-function buildCalendarCard(p){
-  // p: {title, date, day_name, now: 'HH:MM', events: [{start:'9:00', end:'10:30', title, location, note, color, all_day}]}
-  const events=p.events||p.items||[];
-  if(!events.length) return null;
-  const allDay = events.filter(e=>e.all_day);
-  const timed  = events.filter(e=>!e.all_day);
-  // collect hour gutter bounds
-  const startMins = timed.map(e=>_cxToMin(e.start)).filter(v=>v!==null);
-  const endMins   = timed.map(e=>_cxToMin(e.end||e.start)).filter(v=>v!==null);
-  let hourStart = startMins.length ? Math.floor(Math.min(...startMins)/60) : 8;
-  let hourEnd   = endMins.length   ? Math.ceil(Math.max(...endMins)/60)   : 18;
-  hourStart = Math.max(0, Math.min(23, hourStart-1));
-  hourEnd   = Math.max(hourStart+4, Math.min(24, hourEnd+1));
-  const spanMins = (hourEnd-hourStart)*60;
-  const nowMin = _cxToMin(p.now);
-  const nowPct = (nowMin!==null) ? ((nowMin-hourStart*60)/spanMins)*100 : null;
-
-  // all-day pills
-  const allDayHtml = allDay.length
-    ? '<div class="cx-allday">'+allDay.map(e=>{
-        const color=e.color||'var(--accent)';
-        return '<div class="cx-allday-pill" style="--cx-color:'+esc(color)+'">'+esc(e.title||'')+'</div>';
-      }).join('')+'</div>'
-    : '';
-  // timeline
-  const hourLabels=[];
-  for(let h=hourStart; h<=hourEnd; h++){
-    hourLabels.push('<div class="cx-hour"><div class="cx-hour-lbl">'+_cxFormatHour(h)+'</div><div class="cx-hour-line"></div></div>');
-  }
-  const eventsHtml = timed.map(e=>{
-    const s=_cxToMin(e.start);
-    let en=_cxToMin(e.end||e.start);
-    if(en===null||en<=s) en=s+30;
-    const top=((s-hourStart*60)/spanMins)*100;
-    const height=Math.max(4, ((en-s)/spanMins)*100);
-    const color=e.color||'var(--accent)';
-    return '<div class="cx-ev" style="top:'+top.toFixed(2)+'%;height:'+height.toFixed(2)+'%;--cx-color:'+esc(color)+'">'+
-      '<div class="cx-ev-bar"></div>'+
-      '<div class="cx-ev-body">'+
-        '<div class="cx-ev-time">'+esc((e.start||'')+(e.end?' – '+e.end:''))+'</div>'+
-        '<div class="cx-ev-title">'+esc(e.title||'')+'</div>'+
-        (e.location?'<div class="cx-ev-loc">'+esc(e.location)+'</div>':'')+
-      '</div>'+
-    '</div>';
-  }).join('');
-
-  return '<div class="sw-card sw-cal">'+
-    (p.date||p.day_name?'<div class="cx-date">'+esc(p.day_name||'')+(p.date?'<span class="cx-date-num">'+esc(p.date)+'</span>':'')+'</div>':'')+
-    allDayHtml+
-    '<div class="cx-timeline">'+
-      '<div class="cx-hours">'+hourLabels.join('')+'</div>'+
-      '<div class="cx-track">'+eventsHtml+(nowPct!==null?'<div class="cx-now" style="top:'+nowPct.toFixed(2)+'%"><div class="cx-now-dot"></div><div class="cx-now-line"></div></div>':'')+'</div>'+
-    '</div>'+
-  '</div>';
-}
-
-// Orchestrator: turn a `show_widget` SSE event into a workspace output.
+// The same card by the other way: the tool show_widget.
 function renderWidget(d){
-  const type=(d.type||'').toLowerCase();
-  const title=d.title||((type||'').charAt(0).toUpperCase()+(type||'').slice(1));
-  const data=d.data||{};
-  // Build a synthetic panel payload so buildPanelInner does the work.
-  const p={panel:type, title:title, ...data};
-  const inner=buildPanelInner(p);
-  const layer=$('#windowLayer');
-  if(!inner){ return; }
-  const idx=_winCascade++;
-  const win=document.createElement('section'); win.className='hud-window sw-window sw-'+type;
-  win.style.setProperty('--i',idx);
-  win.setAttribute('aria-label',title);
-  win.innerHTML='<div class="hud-win-head"><span class="hud-win-title">'+esc(title)+'</span>'+
-    '<button class="hud-win-close" type="button" title="Close" aria-label="Close output: '+esc(title)+'"><svg class="ico sm" aria-hidden="true"><use href="#i-close"/></svg></button></div>'+
-    '<div class="hud-win-body sw-body">'+inner+'</div>';
-  win.querySelector('.hud-win-close').addEventListener('click',e=>{e.stopPropagation();_closeWindow(win);});
-  layer.appendChild(win);
-  _syncWorkspacePane();
+  const data=_isMap(d.data)?d.data:{};
+  showPanel({...data,panel:safeWord(d.type),title:d.title||data.title,heading:data.title},JSON.stringify([d.type,d.title,d.data]),_codeBlockHTML('json',JSON.stringify(data,null,2)));
 }
 
 // ---- OUTPUT WORKSPACE --------------------------------------------------------
@@ -1732,10 +1562,14 @@ const WORKSPACE_OVERLAY_MEDIA=window.matchMedia('(max-width: 767px)');
 let _workspaceReturnFocus=null;
 function _visibleWorkspaceWindows(){
   return [...$('#windowLayer').querySelectorAll('.hud-window')]
-    .filter(win=>win.style.display!=='none');
+    .filter(win=>win.style.display!=='none'&&!win.hidden);
 }
 function _syncWorkspacePane(){
   const pane=$('#workspacePane'); if(!pane) return;
+  // A card goes with the reply it came from: the chart of an answer that was written again stood on
+  // beside the new one.
+  $('#windowLayer').querySelectorAll('.hud-window').forEach(win=>{ win.hidden=!win._chips.some(c=>c.isConnected); });
+  _updateRestorePill();
   const wasOpen=!pane.classList.contains('hidden');
   const visible=_visibleWorkspaceWindows();
   const mobileSheet=WORKSPACE_OVERLAY_MEDIA.matches;
@@ -1760,11 +1594,13 @@ function _syncWorkspacePane(){
     requestAnimationFrame(()=>returnFocus.focus());
   }
 }
+function _putAway(win){
+  win.style.display='none'; panelKept(win._key,1);
+  if(!state.closedWindows.includes(win)) state.closedWindows.push(win);
+}
 function _closeWindow(win){
   const ownedFocus=win.contains(document.activeElement);
-  win.style.display='none';
-  if(!state.closedWindows.includes(win)) state.closedWindows.push(win);
-  _updateRestorePill();
+  _putAway(win);
   _syncWorkspacePane();
   if(ownedFocus){
     const remaining=_visibleWorkspaceWindows();
@@ -1773,9 +1609,8 @@ function _closeWindow(win){
   }
 }
 function _restoreWindow(win){
-  win.style.display='';
+  win.style.display=''; panelKept(win._key,0);
   state.closedWindows=state.closedWindows.filter(w=>w!==win);
-  _updateRestorePill();
   _syncWorkspacePane();
 }
 function clampHudWindows(){
@@ -1785,15 +1620,16 @@ function _updateRestorePill(){
   const pill=$('#restorePill');
   const dd=$('#restoreDropdown');
   if(!pill) return;
-  if(state.closedWindows.length===0){
+  const closed=state.closedWindows.filter(w=>!w.hidden);
+  if(!closed.length){
     pill.style.display='none';
     pill.classList.remove('open');
     $('#restorePillBtn').setAttribute('aria-expanded','false');
     return;
   }
   pill.style.display='';
-  pill.querySelector('.restore-pill-count').textContent=state.closedWindows.length;
-  dd.innerHTML=state.closedWindows.map((w,i)=>{
+  pill.querySelector('.restore-pill-count').textContent=closed.length;
+  dd.innerHTML=closed.map((w,i)=>{
     const t=w.querySelector('.hud-win-title');
     const label=t?t.textContent:('Panel '+(i+1));
     return '<button class="restore-item" type="button" role="menuitem" data-ri="'+i+'">'+
@@ -1801,7 +1637,7 @@ function _updateRestorePill(){
   }).join('');
   dd.querySelectorAll('.restore-item').forEach(el=>{
     el.onclick=()=>{
-      const idx=+el.dataset.ri, win=state.closedWindows[idx]; _restoreWindow(win);
+      const idx=+el.dataset.ri, win=closed[idx]; _restoreWindow(win);
       requestAnimationFrame(()=>{
         const remaining=[...dd.querySelectorAll('.restore-item')];
         if(remaining.length) remaining[Math.min(idx,remaining.length-1)].focus();
@@ -1843,21 +1679,17 @@ document.addEventListener('pointerdown',e=>{
   }
 });
 function clearViewport(){
+  hush();
   state.renderedPanels.clear();
   state.closedWindows=[];
   _winCascade=0;
   const layer=$('#windowLayer');
   if(layer) layer.innerHTML='';
-  _updateRestorePill();
   _syncWorkspacePane();
 }
 
 $('#workspaceCloseBtn').addEventListener('click',()=>{
-  _visibleWorkspaceWindows().forEach(win=>{
-    win.style.display='none';
-    if(!state.closedWindows.includes(win)) state.closedWindows.push(win);
-  });
-  _updateRestorePill();
+  _visibleWorkspaceWindows().forEach(_putAway);
   _syncWorkspacePane();
   if(!WORKSPACE_OVERLAY_MEDIA.matches) requestAnimationFrame(()=>$('#restorePillBtn')?.focus());
 });
@@ -1881,7 +1713,7 @@ $('#workspacePane').addEventListener('keydown',e=>{
 // anybody read here, developer or not.
 const QUICK=[
   {icon:'i-attach',title:'Ask about a file',sub:'Get a summary, or find something in it',run:()=>{ _fileQuestion=true; $('#fileInput').click(); }},
-  {icon:'i-search',title:'Look something up',sub:'Search the web and compare what it says',run:()=>startWith('Look up ')},
+  {icon:'i-search',title:'Look something up',sub:'Search the web and sum up what it finds',run:()=>startWith('Look up ')},
   {icon:'i-edit',title:'Write something',sub:'An email, a post, a plan, a first draft',run:()=>startWith('Help me write ')},
 ];
 // Without a model there is nobody to talk to, so the first screen is about getting one. The model
@@ -1893,21 +1725,34 @@ const NO_MODEL=[
 ];
 let _fileQuestion=false;
 function startWith(text){ input.value=text; autoGrow(); syncComposerState(); input.focus(); input.setSelectionRange(text.length,text.length); }
+// The project of the open chat. A new chat isn't in the list yet, so the gateway says where it was
+// started.
+function projectHere(){
+  const chat=state.chats.find(c=>c.id===state.currentId), id=chat?chat.project_id:state.startedIn;
+  return id&&state.projects.find(p=>p.id===id)||null;
+}
+// The project's instructions change the answers, and a new chat in one looked like any other.
+function emptyTitle(){ const p=projectHere(); return p?'New chat in '+p.name:greeting(); }
+function projectLine(p){
+  const has=!!((p.system_prompt||'')+(p.context||'')).trim();
+  return '<p class="j-empty-sub"><span>'+(has?'This project\u2019s instructions apply.':'This project has no instructions of its own yet.')+'</span> <button class="j-link" type="button">'+(has?'Edit':'Add some')+'</button></p>';
+}
 function greeting(){ const who=(state.userName||'').trim().split(/\s+/)[0]; return 'What should we work on'+(who?', '+who:'')+'?'; }
 function showEmpty() {
   clearLog();
   setEmptyMode(true);
   const wrap=document.createElement('div'); wrap.className='j-empty';
-  const none=!state.settings.model;
+  const none=!state.settings.model, project=projectHere();
   $('#app').classList.toggle('no-model',none);
   wrap.innerHTML=none
     ?'<h1 class="j-empty-title"></h1><p class="j-empty-sub"></p><div id="firstModel" class="first-model"></div>'
-    :'<h1 class="j-empty-title">'+esc(greeting())+'</h1>'+
-      '<p class="j-empty-sub">Ask anything<span class="j-empty-or">, or start with one of these</span>.</p>';
+    :'<h1 class="j-empty-title">'+esc(emptyTitle())+'</h1>'+(project?projectLine(project):'');
+  if(!none&&project) wrap.querySelector('.j-link').onclick=()=>showProjectConfig(project.id);
   log.appendChild(wrap);
   syncModelNeed(); drawFirstModel();
   $('#starterPromptsTitle').hidden=none;
   if(!none) drawCards(QUICK);
+  syncJump();
 }
 let _cards='';
 function drawCards(cards){
@@ -1920,32 +1765,38 @@ function drawCards(cards){
   list.querySelectorAll('.qcard').forEach((c,i)=>{ c.onclick=()=>cards[i].run(); });
 }
 function waysToAModel(){
-  const have=(state.settings.models||[]).length, picks=(mb.rec&&mb.rec.picks)||[], small=picks.find(p=>p.role==='fast');
-  // The best one for a strong computer is a download of an hour on a slow line.
-  const pull=firstPull(), quick=small&&!have&&!ollamaOff()&&picks[0].size>8e9&&(!pull||pull.state==='error'&&mbKey(pull.model)!==mbKey(small.model));
+  const have=readyModels().length, picks=(mb.rec&&mb.rec.picks)||[], small=picks.find(p=>p.role==='fast');
+  // The best one for a strong computer is a download of an hour on a slow line, so the smaller one
+  // stays on offer while that runs.
+  const pull=firstPull(), size=pull&&((picks.find(p=>mbKey(p.model)===mbKey(pull.model))||{}).size||pull.total); // known before the first byte
+  const quick=small&&!have&&!ollamaOff()&&picks[0].size>8e9&&(!pull||!mbPull(small.model)&&(pull.state==='error'||size>small.size*2));
   return [
     ...(have?[{icon:'i-check',title:'Pick one you already have',sub:have===1?'1 model is ready':have+' models are ready',run:()=>toggleModelMenuSoon()}]:[]),
     ...(quick?[{icon:'i-arrow-down',title:'Start with a smaller one',sub:modelTitle(small.model)+', about '+fmtSize(small.size)+'. Quicker to download and to answer',run:()=>getFirst(small.model)}]:[]),
     ...NO_MODEL];
 }
-// The next thing to do is to write, so the message box gets the focus and not the Cancel button.
-async function getFirst(model){ await mbStartPull(model,modelTitle(model)); if(!_visibleDialog()) input.focus(); }
+// The next thing to do is to write, so the message box has the focus at once. Until the gateway had
+// answered it was on the Cancel button, whose space bar stopped the download at the first word.
+function getFirst(model){ mbStartPull(model,modelTitle(model)); input.focus(); }
 // The way to a first model, on the first screen itself: what to download, how far it is, and what
 // went wrong if it did. It led to a window with four tabs, and the wait was spent looking at it.
 function drawFirstModel(){
   const box=$('#firstModel'); if(!box) return;
   const pull=firstPull(), going=pull&&pull.state!=='error'&&!pull.warning, name=pull?modelTitle(pull.model):'';
+  const without=going&&pull.ollama==='stopped'?ollamaAway(pull.problem):null; // nothing is on its way then
   const say=(el,text)=>{ if(el.textContent!==text) el.textContent=text; };
-  say(box.parentElement.querySelector('.j-empty-title'),going?'Your model is on its way':'Choose a model to start');
-  say(box.parentElement.querySelector('.j-empty-sub'),going?'Write your first message now if you like. It is sent when '+name+' is ready.'
+  say(box.parentElement.querySelector('.j-empty-title'),without?without.title:mb.pulls.filter(p=>p.state==='running').length>1?'Your models are on their way':going?'Your model is on its way':'Choose a model to start');
+  say(box.parentElement.querySelector('.j-empty-sub'),without?without.text:going?(_queue.length?'Nothing more to do: '+name+' answers as soon as it’s here.'
+      :'Write your first message now if you like. It is sent when '+name+' is ready.')
     :'A model is what answers you. It can run on this computer or in the cloud.');
   drawCards(waysToAModel());
-  if(pull){ mbDraw(box,mbDownloadRow(pull)); mbBindDownloads(box); return; }
-  // Models to choose from make a download the second-best idea; the list below leads with them.
-  if((state.settings.models||[]).some(m=>!isCloudModel(m))){ box.innerHTML=''; return; }
+  if(pull){ mbDraw(box,mb.pulls.filter(isFirstPull).map(mbDownloadRow).join('')); mbBindDownloads(box); askForPicks(); return; }
+  // Models to choose from make a download the second-best idea; the list below leads with them. Those
+  // of a cloud service do too where there is no Ollama: it was asked for again right after the key.
+  if(readyModels().some(m=>!isCloudModel(m.spec)||ollamaOff())){ box.innerHTML=''; return; }
   if(ollamaOff()){
-    box.innerHTML='<div class="first-card"><div class="first-text"><strong>Ollama isn’t running</strong><span class="mb-line">It downloads and runs the models on this computer.</span></div>'+
-      '<button class="mb-btn primary" type="button" data-ollama-start>Start Ollama</button></div>';
+    const away=ollamaAway();
+    mbDraw(box,'<div class="first-card" data-row="ollama"><div class="first-text"><strong>'+away.title+'</strong><span class="mb-line">'+esc(away.text)+'</span></div>'+away.button('mb-btn primary')+'</div>');
     return;
   }
   const pick=mb.rec&&(mb.rec.picks||[])[0];
@@ -1959,17 +1810,29 @@ function drawFirstModel(){
   }
   if(mb.rec||mb.recError){ box.innerHTML=''; return; } // nothing to suggest: the ways below remain
   box.innerHTML='<div class="first-card" aria-hidden="true"><div class="mb-skel-lines"><i></i><i></i></div></div>';
-  mbFetchRecommended().catch(()=>{}).then(drawFirstModel);
+  askForPicks();
 }
-function firstPull(){ return mb.pulls.find(p=>p.state==='running')||mb.pulls.find(p=>p.state==='error'||p.warning||mb.settling.has(mbKey(p.model))); }
+let _picksAsked=false;
+function askForPicks(){
+  if(mb.rec||mb.recError||_picksAsked) return;
+  _picksAsked=true; mbFetchRecommended().catch(()=>{}).then(()=>{ _picksAsked=false; drawFirstModel(); });
+}
+// The rows of the first screen: what runs, and what went wrong, also while another one still runs.
+function isFirstPull(p){ return p.state==='running'||p.state==='error'||!!p.warning||mb.settling.has(mbKey(p.model)); }
+// Of several that run, the one with the least still to come: whichever is ready first is the one that
+// answers what was written meanwhile.
+function firstPull(){
+  const left=p=>p.usable?0:p.total?p.total-p.completed:Infinity, running=mb.pulls.filter(p=>p.state==='running');
+  return running.sort((a,b)=>left(a)-left(b)||0)[0]||mb.pulls.find(isFirstPull);
+}
 // "Ask Cagentic\u2026" with nobody there to ask.
 function syncModelNeed(){
-  input.placeholder=state.settings.model?'Ask Cagentic\u2026':mb.pulls.some(p=>p.state==='running')?'Write your first message\u2026':'Choose a model first';
+  input.placeholder=state.settings.model?'Ask Cagentic\u2026':!mb.pulls.some(p=>p.state==='running')?'Choose a model first':_queue.length?'Write another message\u2026':'Write your first message\u2026';
 }
-// What was written before there was a model goes out now that there is one.
+// The next of the waiting messages: the reply it waited for is done, or there is a model now.
 function sendWaiting(){
-  if(!state.settings.model||state.busy||!_queue.length) return;
-  const q=unqueue(false); if(q) send(q.message,q.presentation);
+  if(!state.settings.model||!state.bootReady||state.busy||!_queue.length) return;
+  const q=unqueue(false); send(q.message,{...q.presentation,waited:true,reply:q.id});
 }
 
 // ---- RENDERING --------------------------------------------------------------
@@ -1986,37 +1849,38 @@ const _ICO={
 const REPLY_ACTIONS_HTML=
   '<button class="msg-act-btn" type="button" data-act="copy" title="Copy reply" aria-label="Copy reply">'+_ICO.copy+'<span>Copy</span></button>'+
   '<button class="msg-act-btn" type="button" data-act="regen" title="Regenerate this reply" aria-label="Regenerate this reply">'+_ICO.redo+'<span>Regenerate</span></button>';
-// Beside Regenerate, while there is another version to go back to (see offerOtherVersion).
-const OTHER_VERSION_HTML=
-  '<button class="msg-act-btn" type="button" data-act="swap" title="Show the other version" aria-label="Show the other version">'+
-  '<svg class="ico sm" aria-hidden="true"><use href="#i-back"/></svg><span>Other version</span></button>';
-function _wireCopy(btn, getText){
+function _wireCopy(btn, getText, getHTML=()=>''){
   btn.onclick=()=>{
     const label=btn.querySelector('span'), icon=btn.querySelector('use');
-    copyText(getText()).then(()=>{
+    copyText(getText(),getHTML()).then(()=>{
       const was=label.textContent; label.textContent='Copied'; btn.classList.add('did-copy');
       // The label is hidden on the icon-only toolbar, so the icon answers too.
       if(icon) icon.setAttribute('href','#i-check');
       setTimeout(()=>{label.textContent=was;btn.classList.remove('did-copy'); if(icon) icon.setAttribute('href','#i-copy');},1400);
-    }).catch(()=>toast('This could not be copied. Select the text and press '+MOD_KEY+'+C.',true));
+    }).catch(()=>toast('Couldn’t copy this. Select the text and press '+keyText('Mod C')+'.',true));
   };
 }
 function wireMsgActions(row, idx, rawText, displayText){
   // The words, not the bubble: that ended in the names of the files, stuck to the last word.
   _wireCopy(row.querySelector('[data-act="copy"]'), ()=>row._displayMessage||'');
   row.querySelector('[data-act="edit"]').onclick=()=>editMsg(idx,row,displayText??rawText);
+  drawVersions(row);
 }
-// Edit and Regenerate wait for the reply that is running. They used to do nothing at all then.
+// Edit and Regenerate of an earlier message wait for the reply that is running.
 function waitForReply(){
   if(state.busy) toast('Wait for the reply to finish, or stop it first.');
   return state.busy;
 }
-// Everything after the message goes with its old answer, and nothing brings it back. With later
-// messages there, say so first.
-function confirmRewind(row,opts,go){
+// Ask the question over *note* once more, also while its answer is still being written.
+async function askAgain(note){
+  if(state.busy) await abortGeneration({announce:false});
+  regenerate(note.closest('.msg-row')||note);
+}
+// What was sent after the message goes out of sight with its old answer. A window asked about that
+// first, while nothing brought it back. Now it only has to be said where it is.
+function sayWhereTheRestIs(row){
   const rows=[...getThread().querySelectorAll('.msg-row.user')], later=rows.length-1-rows.indexOf(row);
-  if(later<1){ go(); return; }
-  showConfirm((later===1?'The message you sent after it, and its reply,':'The '+later+' messages you sent after it, and their replies,')+' will be removed from this chat.',go,opts);
+  if(later>0) toast(later===1?'The message after it stays with the earlier version.':'The '+later+' messages after it stay with the earlier version.');
 }
 // Regenerate: find the user turn this reply answered and re-run it.
 function regenerate(replyRow){
@@ -2027,11 +1891,11 @@ function regenerate(replyRow){
   for(let i=kids.indexOf(replyRow)-1;i>=0;i--){
     if(kids[i].classList.contains('msg-row')&&kids[i].classList.contains('user')){ userRow=kids[i]; break; }
   }
-  if(!userRow){ addNote('Nothing to regenerate — no user message above this reply.',true); return; }
+  if(!userRow){ addNote('There is no message above this reply to answer again.',true); return; }
   const rows=[...thread.querySelectorAll('.msg-row.user')];
   const idx=rows.indexOf(userRow);
   const text=userRow._rawMessage||userRow.querySelector('.bubble').textContent||'';
-  confirmRewind(userRow,{title:'Regenerate this reply?',ok:'Regenerate'},()=>streamEdit(idx,text));
+  sayWhereTheRestIs(userRow); streamEdit(idx,text);
 }
 // Edit and Regenerate name a message by the id the gateway gave it. Its place on the page is not
 // its place in the saved chat once a long chat has been trimmed here or condensed there: sending
@@ -2071,12 +1935,25 @@ function _splitUserPayload(raw, explicitAttachments){
 }
 function _userAttachmentsHTML(attachments){
   if(!attachments.length) return '';
-  return '<div class="user-attachments" aria-label="Attachments">'+attachments.map(a=>
-    '<span class="user-attachment"'+(/\.(png|jpe?g|gif|webp|bmp)$/i.test(a.path)?' data-picture="'+esc(a.path)+'"':'')+'>'+
-    '<svg class="ico sm" aria-hidden="true"><use href="#i-attach"/></svg>'+
-    '<span class="user-attachment-name">'+esc(a.name)+'</span></span>'
-  ).join('')+'</div>';
+  const shows=a=>/\.(png|jpe?g|gif|webp|bmp)$/i.test(a.path);
+  const line=files=>files.length?'<div>'+files.map(a=>
+    '<button type="button" class="user-attachment" title="Open '+esc(a.name)+'" data-file="'+esc(a.path)+'"'+(shows(a)?' data-picture="'+esc(a.path)+'"':'')+'>'+
+    '<svg class="ico sm" aria-hidden="true"><use href="#i-file"/></svg>'+
+    '<span class="user-attachment-name">'+esc(a.name)+'</span></button>'
+  ).join('')+'</div>':'';
+  // Pictures first, and the files on a line of their own under them.
+  return '<div class="user-attachments" aria-label="Attachments">'+line(attachments.filter(shows))+line(attachments.filter(a=>!shows(a)))+'</div>';
 }
+// A sent file opens in its own program, and a photo, sent or in a reply, large in this window.
+log.addEventListener('click',e=>{
+  const file=e.target.closest('.user-attachment'), photo=e.target.closest('.user-picture,.md-img');
+  if(photo) showLarge(photo.querySelector('img')||photo); else if(file) showFile(file.dataset.file,'open');
+});
+function showLarge(img){
+  const large=$('#pictureModal img'); large.src=img.src; large.alt=img.alt;
+  openDialog('#pictureModal');
+}
+$('#pictureModal').onclick=()=>closeDialog('#pictureModal');
 // A picture that was sent is shown, not named. An <img src> can't carry the page's token, so the
 // bytes are fetched like everything else. One that is gone keeps its name.
 const _pictures=new Map();
@@ -2089,8 +1966,9 @@ function showPictures(row){
         _pictures.set(path,URL.createObjectURL(await r.blob()));
       }
     }catch(e){ return; }
-    const img=document.createElement('img'); img.className='user-picture'; img.alt=img.title=el.textContent;
-    img.onload=()=>{ el.replaceWith(img); scrollDown(); };
+    const img=document.createElement('img'), b=document.createElement('button'); img.alt=el.textContent;
+    b.type='button'; b.className='user-picture'; b.title='Show it large'; b.append(img);
+    img.onload=()=>{ el.replaceWith(b); scrollDown(); };
     img.src=_pictures.get(path);
   });
 }
@@ -2098,12 +1976,20 @@ function addUser(text,presentation={}){
   const parsed=_splitUserPayload(text,presentation.attachments);
   const displayText=presentation.displayText!==undefined?presentation.displayText:parsed.text;
   const idx=_userMsgIdx++;
+  log.querySelectorAll('.allowed-note').forEach(n=>n.remove());
   const r=document.createElement('div'); r.className='msg-row user'; r.dataset.idx=idx;
   r._rawMessage=text; r._displayMessage=displayText; r._attachments=parsed.attachments; r._id=presentation.id||'';
   const message=displayText?'<div class="user-message-text">'+esc(displayText)+'</div>':'';
   r.innerHTML='<div class="bubble">'+message+_userAttachmentsHTML(parsed.attachments)+'</div><div class="msg-actions">'+MSG_ACTIONS_HTML+'</div>';
   wireMsgActions(r,idx,text,displayText); showPictures(r);
-  getThread().appendChild(r); foldLong(r); trimThread(); scrollDown(true); return r;
+  getThread().appendChild(r); foldLong(r); trimThread(); if(!_drawing){ syncAnswered(); hush(); arrive(r,presentation.waited); } return r;
+}
+// Only the message you just sent moves into place. A chat you opened slid in from both sides, one
+// row after the other, every time.
+function arrive(row,waited){
+  if(motionOK()) row.classList.add('arriving');
+  row.addEventListener('animationend',e=>{ if(e.target===row) row.classList.remove('arriving'); });
+  showAsked(row,waited);
 }
 // A pasted log or file filled several screens before the answer. It folds, and opens on request.
 function foldLong(row){
@@ -2125,7 +2011,9 @@ function truncateAfter(row, includeSelf){
     if(ch===row){ cutting=true; if(includeSelf) toRemove.push(ch); continue; }
     if(cutting) toRemove.push(ch);
   }
-  toRemove.forEach(ch=>ch.remove());
+  toRemove.forEach(ch=>ch.remove()); hush();
+  // After what is done with them: an edit that came to nothing puts them back.
+  requestAnimationFrame(()=>{ syncAnswered(); _syncWorkspacePane(); });
   // Backend edit/delete endpoints address visible user messages by their
   // current zero-based position. Keep the next locally assigned index aligned
   // after truncating an earlier branch of the conversation.
@@ -2136,10 +2024,11 @@ function truncateAfter(row, includeSelf){
 // Draws the chat again from what is saved, where a failed reply says why it failed. `message` is
 // for what the chat doesn't know, such as a message that was never accepted.
 async function reconcileCurrent(message){
+  const shown=shownChat();
   try{
-    const b=await api('/api/bootstrap'); let current=requireCurrent(b);
+    const b=await api(forChat('/api/bootstrap',shown)), current=requireCurrent(b);
+    if(shown.chat!==state.currentId) return false;   // left meanwhile
     state.chats=b.chats||[]; state.projects=b.projects||[];
-    if(current.id!==state.currentId&&state.chats.some(c=>c.id===state.currentId)) current=requireCurrent(await api('/api/chats/load',{id:state.currentId}));
     clearViewport(); setCurrent(current); renderSessions(); setConnectionState('online');
     const last=(current.messages||[]).at(-1);
     if(message&&!(last&&last.ending&&last.ending.text===message)) addNote(message,true);
@@ -2150,110 +2039,152 @@ async function reconcileCurrent(message){
     return false;
   }
 }
-// Regenerate used to throw the old reply away, and the new one is not always better. What Edit or
-// Regenerate replaced stays with the saved chat until the next message is sent; pressing this
-// again switches back.
-function offerOtherVersion(row){
-  getThread().querySelectorAll('[data-act="swap"]').forEach(b=>b.remove());
-  const replies=row&&row._replaced?[...getThread().querySelectorAll('.msg-row.assistant .msg-actions.reply')]:[];
-  const regen=replies.length&&replies[replies.length-1].querySelector('[data-act="regen"]');
-  if(!regen) return;
-  regen.insertAdjacentHTML('afterend',OTHER_VERSION_HTML);
-  regen.nextElementSibling.onclick=async()=>{
-    if(waitForReply()) return;
-    try{ setCurrent(await api('/api/chat/swap',{id:row._id,...shownChat()})); getThread().querySelector('[data-act="swap"]')?.focus({preventScroll:true}); }
-    catch(e){ toast(e.status?e.message:'The other version could not be opened. Try again.',true); }
-  };
+// ‹ 2/3 ›: every version of a question, or of its reply, with all that came after it (versions.py).
+// Regenerate used to throw the old reply away, and the best of three is not always the last.
+// row._versions says for each of the two which one this is and where its arrows lead.
+function replyTo(row){
+  let last=null;
+  for(let el=row.nextElementSibling;el&&!el.matches('.msg-row.user');el=el.nextElementSibling) if(el.matches('.msg-row.assistant')) last=el;
+  return last;
+}
+function drawVersions(row){
+  if(!row.isConnected) return;
+  for(const [part,el,what] of [['question',row,'version of this message'],['reply',replyTo(row),'reply']]){
+    const acts=el&&el.querySelector('.msg-actions'), at=(row._versions||{})[part]; if(!acts) continue;
+    acts.querySelector('.versions')?.remove(); el.classList.toggle('versioned',!!at); if(!at) continue;
+    const arrow=(to,name)=>'<button class="msg-act-btn" type="button" title="'+name+' '+what+'" aria-label="'+name+' '+what+'"'+(to===null?' disabled':' data-to="'+to+'"')+'>'+
+      '<svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg></button>';
+    const box=document.createElement('span'); box.className='versions';
+    box.innerHTML=arrow(at.back,'Earlier')+'<span>'+at.n+'/'+at.of+'</span>'+arrow(at.on,'Later');
+    box.onclick=e=>{ const b=e.target.closest('button'); if(b) showVersion(row,part,b); };
+    acts.insertBefore(box,acts.querySelector('.done-stats'));
+  }
+}
+async function showVersion(row,part,arrow){
+  if(waitForReply()) return;
+  const thread=getThread(), users='.msg-row.user', trimmed=(thread.querySelector('.thread-trimmed')||{})._rows||[];
+  const at=trimmed.filter(el=>el.matches(users)).length+[...thread.querySelectorAll(users)].indexOf(row);
+  const y=topOf(row)-log.scrollTop, back=!arrow.previousElementSibling;
+  try{ setCurrent(await api('/api/chat/version',{id:row._id,version:+arrow.dataset.to,...shownChat()})); }
+  catch(e){
+    // Refused because another window has changed the chat, or is writing in it.
+    if(e.status) await reconcileCurrent(e.message); else toast('Couldn’t open the other version. Try again.',true);
+    return;
+  }
+  // "The message after it stays with the earlier version" is no news once that is the one on show.
+  const said=$('#appToast.show:not(.err):not(.has-action)'); if(said) said.onclick();
+  // The question stays where it is, and what differs changes below it. From the end of a long reply
+  // the other one is shown from its beginning.
+  const now=getThread().querySelectorAll(users)[at]; if(!now) return;
+  _asked=now; fitRoom(); log.scrollTop=Math.min(topOf(now)-y,_askedTop);
+  _stick=gapBelow()<=END_SLACK; _lastTop=log.scrollTop; syncJump();
+  const next=[...((part==='question'?now:replyTo(now))||now).querySelectorAll('.versions button:enabled')]; if(!back) next.reverse();
+  if(next[0]) next[0].focus({preventScroll:true});
 }
 // Stopped or failed before a word was written, an edit is undone here as it is in the gateway.
 // Gives what is left to do once the turn is over, or null when the new reply stays.
 function undoEmptyEdit(){
   const undo=live.undoEdit, thread=getThread(), kids=[...thread.children]; live.undoEdit=null;
-  if(!undo||kids.slice(kids.indexOf(live.userRow)+1).some(el=>el.querySelector('.tool-row')||[...el.querySelectorAll('.msg-body')].some(b=>b.textContent.trim()))) return null;
+  if(!undo||kids.slice(kids.indexOf(live.userRow)+1).some(hasAnswer)) return null;
   return undo();
 }
+const hasAnswer=el=>!!el.querySelector('.tool-row')||[...el.querySelectorAll('.msg-body')].some(b=>b.textContent.trim());
 // Resolves to false when the gateway refused and nothing was changed. `edit` is the editor the new
 // text came from: `cancel` puts the old text back, `reopen` offers the new one again.
 async function streamEdit(idx,text,edit){
-  const target=[...getThread().querySelectorAll('.msg-row.user')][idx];
-  resetLive(); live.userRow=target;
-  showThinking(); setBusy(true); compactOrb(true); input.focus({preventScroll:true});
-  _abortCtrl=new AbortController();
+  const target=[...getThread().querySelectorAll('.msg-row.user')][idx], shown=shownChat();
+  const ctrl=beginReply(target), mine=live; input.focus({preventScroll:true});
   try{
-    if(target&&!target._id) adoptIds(requireCurrent(await api('/api/bootstrap')));
-    const response=await fetch('/api/chat/edit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:(target&&target._id)||'',index:idx,message:text,...shownChat()}),signal:_abortCtrl.signal});
-    if(response.status===409){
-      const why=String((await response.json().catch(()=>({}))).error||'');
-      clearThinking(); finishTurn(false,false); addNote(why||'This message can\u2019t be sent again.',true); return false;
+    if(target&&!target._id) adoptIds(requireCurrent(await api(forChat('/api/bootstrap',shown))));
+    const chosen=await choiceTaken(), response=chosen&&await fetch('/api/chat/edit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:(target&&target._id)||'',index:idx,message:text,reply:mine.id,...shown}),signal:ctrl.signal});
+    mine.sending=false;
+    const taken=chosen&&response.ok&&response.body, why=taken||!chosen?'':String((await response.json().catch(()=>({}))).error||'')||'This message can\u2019t be sent again.';
+    if(live!==mine){   // stopped, or the chat was left, while it was on its way
+      if(taken) ctrl.abort(); else if(edit) await notSent(shown,text,{},why);
+      return;
     }
-    if(!response.ok||!response.body) throw new Error('Edit request failed'+(response?' ('+response.status+')':'')+'.');
+    if(!taken){   // refused, so the chat is as it was, or as another window has left it (409)
+      clearThinking(); finishTurn(false,false);
+      if(chosen&&response.status===409) await reconcileCurrent(why); else if(chosen&&response.status!==403) addNote(why,true);
+      return false;
+    }
     if(target){
       // The indicator was appended after the turn being regenerated, so the
       // history truncation removes it along with the stale reply. Reattach the
       // same live node (and its running timer) before consuming the new stream.
-      const thinking=live.thinking, was={id:target._id,replaced:target._replaced}, gone=truncateAfter(target,false).filter(el=>el!==thinking);
-      if(thinking&&!thinking.isConnected){ getThread().appendChild(thinking); scrollDown(); }
+      const thinking=live.thinking, was=target._id, gone=truncateAfter(target,false).filter(el=>el!==thinking);
+      if(thinking&&!thinking.isConnected) getThread().appendChild(thinking);
+      showAsked(target);
       live.undoEdit=()=>{
         truncateAfter(target,false); getThread().append(...gone); _userMsgIdx=getThread().querySelectorAll('.msg-row.user').length;
-        target._id=was.id; target._replaced=was.replaced; if(edit) edit.cancel();
-        return edit?edit.reopen:()=>{};
+        target._id=was; if(edit) edit.cancel();
+        return {reopen:edit?edit.reopen:()=>{},answer:gone.some(hasAnswer),ending:gone.at(-1)?.ending?gone.at(-1):null};
       };
     }
-    setConnectionState('online');
-    const outcome=await readSSE(response,handle);
+    setConnectionState('online'); live.began=Date.now();
+    const outcome=await followReply(response,ctrl);
+    if(live!==mine) return;
     clearThinking();
-    const undone=outcome.hadError?undoEmptyEdit():null;
-    if(state.busy) finishTurn(!outcome.hadError,!undone&&!outcome.refused);
-    if(undone){ addNote('There is no new reply, so the old one is back. '+(outcome.errorText||''),true); undone(); return; }
+    const undone=outcome.ok?null:undoEmptyEdit();
+    if(state.busy) finishTurn(outcome.ok,!undone&&!outcome.refused);
+    if(undone){
+      // Where the old one had failed too, one line says why, the newest, with what to do about it.
+      if(undone.ending&&outcome.errorText){ undone.ending.remove(); addEnding({how:'failed',text:outcome.errorText,code:outcome.code}); }
+      else addNote('There is no new reply, so the old one is back. '+outcome.errorText,true);
+      undone.reopen(); return;
+    }
     if(outcome.refused) await reconcileCurrent(outcome.errorText);
-    else if(target){ target._replaced=true; offerOtherVersion(target); }
   }catch(e){
-    if(e&&e.name==='AbortError') return;
-    setConnectionState('offline'); clearThinking();
-    if(state.busy) finishTurn(false,false);
-    await reconcileCurrent('The connection to Cagentic was cut, so the reply ended early.');
+    if(live!==mine&&mine.sending&&edit) await notSent(shown,text,{},e.message||'');
+    else await replyLost(ctrl,mine);
   }
 }
 
-function editMsg(idx,row,origText){
-  if(waitForReply()) return;
+async function editMsg(idx,row,origText){
+  // On the question being answered the pencil means one thing: stop, I want to ask it differently.
+  if(state.busy&&row===[...getThread().querySelectorAll('.msg-row.user')].at(-1)) await abortGeneration();
+  if(waitForReply()||!row.isConnected||row.classList.contains('editing')) return;
   row.classList.add('editing');
   const bubble=row.querySelector('.bubble');
   const actions=row.querySelector('.msg-actions');
   const originalBubble=bubble.innerHTML;
-  const originalRaw=row._rawMessage||origText;
+  const originalRaw=row._rawMessage||origText, originalVersions=row._versions;
   const originalAttachments=[...(row._attachments||_splitUserPayload(originalRaw).attachments)];
+  let files=originalAttachments;
   const ta=document.createElement('textarea'); ta.className='edit-area'; ta.value=origText;
-  bubble.innerHTML=''; bubble.appendChild(ta);
+  // The files that go along, each with a way to leave it out. They went along unseen.
+  const chips=document.createElement('div'); chips.className='attach-bar';
+  const showFiles=()=>chips.replaceChildren(...files.map(a=>attachChip(a,()=>{ files=files.filter(f=>f!==a); showFiles(); ta.focus(); })));
+  showFiles(); bubble.replaceChildren(ta,chips);
   ta.style.height=Math.min(ta.scrollHeight,200)+'px';
   ta.addEventListener('input',()=>{ ta.style.height='auto'; ta.style.height=Math.min(ta.scrollHeight,200)+'px'; });
   ta.focus(); ta.setSelectionRange(ta.value.length,ta.value.length);
   // The label says what the button does (it sends), and the pair is the app's
   // usual solid + ghost, not a green and a red outline.
   actions.innerHTML='<button class="msg-act-btn edit-cancel" type="button" title="Cancel (Esc)"><span>Cancel</span></button>'+
-    '<button class="msg-act-btn edit-save" type="button" title="Send ('+(prefs.sendKey==='mod'?MOD_KEY+'+Enter':'Enter')+')"><svg class="ico sm" aria-hidden="true"><use href="#i-send"/></svg><span>Send</span></button>';
+    '<button class="msg-act-btn edit-save" type="button" title="Send ('+sendKey()+')"><span>Send</span></button>';
   const save=()=>{
-    if(!ta.value.trim()){cancel();return;}
-    if(!waitForReply()) confirmRewind(row,{title:'Send the edited message?',ok:'Send'},resend);
+    if(!ta.value.trim()&&!files.length){cancel();return;}
+    if(!waitForReply()){ sayWhereTheRestIs(row); resend(); }
   };
   const resend=async()=>{
     const newText=ta.value.trim();
     row.classList.remove('editing');
-    const newRaw=withMentions(newText,originalAttachments.filter(a=>a.path));
-    row._rawMessage=newRaw; row._displayMessage=newText; row._attachments=originalAttachments;
-    bubble.innerHTML='<div class="user-message-text">'+esc(newText)+'</div>'+_userAttachmentsHTML(originalAttachments);
+    const newRaw=withMentions(newText,files.filter(a=>a.path));
+    row._rawMessage=newRaw; row._displayMessage=newText; row._attachments=files; row._versions=null;
+    bubble.innerHTML=(newText?'<div class="user-message-text">'+esc(newText)+'</div>':'')+_userAttachmentsHTML(files);
     actions.innerHTML=MSG_ACTIONS_HTML; wireMsgActions(row,idx,newRaw,newText); showPictures(row);
     const reopen=()=>{
       row.querySelector('[data-act="edit"]').click();
       const again=row.querySelector('.edit-area'); if(again){ again.value=newText; again.dispatchEvent(new Event('input')); }
     };
     // Refused: the message keeps its old text, and the new text is not lost.
-    if(await streamEdit(idx,newRaw,{cancel,reopen})===false){ cancel(); restoreComposerDraft(newRaw,{displayText:newText,attachments:originalAttachments}); input.focus(); }
+    if(await streamEdit(idx,newRaw,{cancel,reopen})===false){ cancel(); restoreComposerDraft(newRaw,{displayText:newText,attachments:files}); input.focus(); }
   };
   const cancel=()=>{
     row.classList.remove('editing');
     bubble.innerHTML=originalBubble;
-    row._rawMessage=originalRaw; row._displayMessage=origText; row._attachments=originalAttachments;
+    row._rawMessage=originalRaw; row._displayMessage=origText; row._attachments=originalAttachments; row._versions=originalVersions;
     actions.innerHTML=MSG_ACTIONS_HTML;
     wireMsgActions(row,idx,originalRaw,origText);
     actions.querySelector('[data-act="edit"]').focus();
@@ -2277,7 +2208,6 @@ function editMsg(idx,row,origText){
 function addAssistant(){
   const r=document.createElement('div'); r.className='msg-row assistant tool-only';
   r.innerHTML=avatarHTML()+'<div class="assistant-content">'+
-    '<details class="tool-activity hidden"><summary><svg class="ico sm tool-disclosure" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="tool-summary">Used tools</span></summary><div class="tool-list"></div></details>'+
     '<div class="msg-actions reply">'+REPLY_ACTIONS_HTML+'</div></div>';
   wireReplyActions(r);
   getThread().appendChild(r);
@@ -2293,18 +2223,19 @@ function wireReplyActions(row){
   const acts=row.querySelector('.msg-actions.reply'); if(!acts) return;
   // The reply's own markdown is the faithful copy: lists keep their numbers and line breaks,
   // which reading the rendered blocks back ran together.
-  _wireCopy(acts.querySelector('[data-act="copy"]'), ()=>replyText(row));
+  _wireCopy(acts.querySelector('[data-act="copy"]'), ()=>replyText(row), ()=>replyHTML(row));
   acts.querySelector('[data-act="regen"]').onclick=()=>regenerate(row);
 }
-function replyText(row){ return (row._rawParts||[]).map(t=>shownText(t)).filter(Boolean).join('\n\n'); }
-/* The one line over a reply's folded steps, and it says what they were: "Read 2 files, ran a
-   command", and "Running a command…" while that goes on. It said "Used 3 tools", so the only way
-   to learn what had happened, or what was taking so long, was to open it. */
+function replyText(row){
+  // Of an answer that is only a chart or only a question, what stands there.
+  return (row._rawParts||[]).map(t=>shownText(t)).filter(Boolean).join('\n\n')||[...row.querySelectorAll('.pn-chip,.ix-panel')].map(el=>el._card?cardText(el._card):el.innerText).join('\n\n');
+}
+/* The line over steps that followed one another, where they happened, and it says what they were:
+   "Read 2 files, ran a command". It said "Used 3 tools", so the only way to learn what had happened
+   was to open it. All steps of a reply stood above its first word, also those between its texts.
+   What goes on now is not said here: that is the line at the end (`showThinking`). */
 function toolActivityText(rows){
   const is=(row,cls)=>row.classList.contains(cls), lower=t=>t.charAt(0).toLowerCase()+t.slice(1);
-  const now=rows.filter(row=>is(row,'pending'));
-  if(now.some(row=>row._asking)) return 'Waiting for your answer';
-  if(now.length) return (now[0]._tool?.doing||'Working')+'\u2026';
   const unrun=rows.filter(row=>is(row,'unrun')), failed=rows.filter(row=>is(row,'bad')&&!is(row,'unrun'));
   const worked=rows.filter(row=>!is(row,'bad')), groups=new Map();
   worked.forEach(row=>{
@@ -2316,28 +2247,40 @@ function toolActivityText(rows){
     const n=/ (?:files|folders|pages|notes|notebooks)$/.test(g.many)?g.on.size:g.n;
     return {n:g.n,text:n>1?g.many.replace('{n}',n):g.one};
   });
-  if(!said.length&&rows.length===1){
-    const ask=rows[0]._tool?.ask||rows[0]._tool?.label||'Use a tool', why=rows[0].querySelector('.tres').textContent;
-    return failed.length?'Couldn\u2019t '+lower(ask):ask+': '+lower((why||'not run').replace(/^Not run: /,''));
-  }
+  const wrong=failed.length+unrun.length, short=!wrong||rows.length<=3;
   const shown=said.length>3?said.slice(0,2):said, more=said.slice(shown.length).reduce((sum,g)=>sum+g.n,0);
-  const parts=shown.map((g,i)=>i?lower(g.text):g.text);
-  if(more) parts.push(more+' more step'+(more===1?'':'s'));
+  const parts=short?shown.map((g,i)=>i?lower(g.text):g.text):[rows.length+' steps'];
+  if(more&&short) parts.push(more+' more step'+(more===1?'':'s'));
   if(failed.length) parts.push(failed.length+(parts.length?'':' step'+(failed.length===1?'':'s'))+' failed');
   if(unrun.length) parts.push(unrun.length+(parts.length?'':' step'+(unrun.length===1?'':'s'))+' not run');
   return parts.join(', ');
 }
 function syncToolActivity(activity){
   if(!activity) return;
-  const rows=[...activity.querySelectorAll('.tool-row')];
-  if(!rows.length){ activity.classList.add('hidden'); return; }
-  activity.classList.remove('hidden');
-  const pending=rows.some(row=>row.classList.contains('pending'));
-  const failed=rows.filter(row=>row.classList.contains('bad')&&!row.classList.contains('unrun')).length;
-  const label=activity.querySelector('.tool-summary'), text=toolActivityText(rows);
-  if(label&&label.textContent!==text) label.textContent=text;
-  activity.classList.toggle('running',pending);
-  activity.classList.toggle('has-error',!pending&&failed>0);
+  const rows=[...activity.querySelectorAll('.tool-row:not(.pending)')];
+  // Until the first of them is done, the line at the end says it all.
+  activity.classList.toggle('hidden',!rows.length); if(!rows.length) return;
+  // One step needs no list to hold it: the line is the step, "Read notes.md, 3 lines", and opens
+  // straight to what came of it.
+  const one=rows.length===1?rows[0]:null, label=activity.querySelector('.tool-summary');
+  if(one) label.replaceChildren(...[...one.querySelectorAll('.tname,.tsum,.tres')].filter(n=>n.textContent).flatMap((n,i)=>i?[' ',n.cloneNode(true)]:[n.cloneNode(true)]));
+  else label.textContent=toolActivityText(rows);
+  const opens=!one||!!one._view; activity.classList.toggle('one',!!one); activity.classList.toggle('plain',!opens);
+  activity.querySelector('summary').tabIndex=opens?0:-1;
+  if(!opens) activity.open=false; else if(one&&activity.open) openStep(one,true);
+  activity.classList.toggle('has-error',rows.some(row=>row.classList.contains('bad')&&!row.classList.contains('unrun')));
+}
+// The line the next step belongs to: the last one, as long as nothing was written or asked since.
+function activityHere(){
+  const last=ensureLiveAssistant().querySelector('.msg-actions.reply');
+  let el=last.previousElementSibling;
+  while(el&&el.matches('.thinking-row,.msg-body:empty,.allowed-note')) el=el.previousElementSibling;
+  if(el&&el.matches('.tool-activity')) return el;
+  const box=document.createElement('details'); box.className='tool-activity hidden';
+  box.innerHTML='<summary><svg class="ico sm tool-disclosure" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="tool-summary"></span></summary><div class="tool-list"></div>';
+  box.querySelector('summary').onclick=e=>{ if(box.classList.contains('plain')) e.preventDefault(); };
+  box.ontoggle=()=>{ if(box.open&&box.classList.contains('one')) openStep(box.querySelector('.tool-row:not(.pending)'),true); };
+  return addPart(box);
 }
 // A long path is cut at its start: the end says which file it is. "." is the folder Cagentic
 // works in, which has a name.
@@ -2347,22 +2290,28 @@ function pathEnd(path){
   const end=path.slice(-55), cut=end.search(/[\\/]/);
   return '\u2026'+(cut<0?end:end.slice(cut));
 }
+// What a step is about, as it stands beside the step's name.
+function aboutStep(t){
+  const about=t.summary||'';
+  if(/^https?:/.test(about)) return about.replace(/^https?:\/\/(?:www\.)?/,'').replace(/\/$/,'');
+  return / (?:files|folders|notebooks)$/.test((t.did||[])[1])?pathEnd(about):about;
+}
 // One row for each call. Calls of one tool used to share a row that kept only the last one's
 // target and result, so of five reads you could see one file, and a failed one not at all.
 function addToolRow(t){
-  const activity=ensureLiveAssistant().querySelector('.tool-activity');
+  const activity=activityHere();
   const row=document.createElement('div'); row.className='tool-row pending';
   row.dataset.name=t.name||''; row._tool=t;
   /* One status mark per row: a spinner while it runs, a check when it worked,
      a cross when it failed. It used to be a check from the start (and a
      chevron for commands), so a running or failed call looked done. */
-  row.innerHTML='<span class="tool-icon" aria-hidden="true"><span class="tool-spin"></span>'+
+  row.innerHTML='<div class="tool-line"><span class="tool-icon" aria-hidden="true"><span class="tool-spin"></span>'+
     '<svg class="ico sm tool-ok"><use href="#i-check"/></svg><svg class="ico sm tool-bad"><use href="#i-close"/></svg></span>'+
-    '<span class="tname">'+esc(t.ask||t.label||t.name||'')+'</span>'+
-    (t.summary?'<span class="tsum" title="'+esc(t.summary)+'">'+esc(/ (?:files|folders|notebooks)$/.test((t.did||[])[1])?pathEnd(t.summary):t.summary)+'</span>':'')+
-    '<span class="tres"></span>';
+    '<span class="tname">'+esc(t.doing||t.ask||t.label||t.name||'')+'</span>'+
+    (t.summary?'<span class="tsum'+(/command|files$/.test((t.did||[])[0])?' code':'')+'" title="'+esc(t.summary)+'">'+esc(aboutStep(t))+'</span>':'')+
+    '<span class="tres"></span></div>';
   activity.querySelector('.tool-list').appendChild(row);
-  live.toolRows.set(t.id||row,row);
+  live.toolRows.set(t.id||row,row); if(t.job) beside.told.add(t.job);
   syncToolActivity(activity); scrollDown(); return row;
 }
 // Results arrive with the id of their call. The page used to keep only the last row it had
@@ -2371,99 +2320,202 @@ function toolRowFor(d){
   const row=live.toolRows.get(d.id); if(row) return row;
   return [...live.toolRows.values()].find(r=>r.classList.contains('pending')&&r.dataset.name===(d.name||''));
 }
-// Why a call never ran, as words for a person, or '' when it did run.
-function unrunReason(line){
-  const m=/^ERROR:\s*(?:(?:permission denied|blocked by hook) \((.*)\)|((?:denied by|the user did not approve|not approved|plan mode is|dry run is|tool '\S+' is not in).*?)\.?)\s*$/i.exec(String(line||'')); if(!m) return '';
-  const why=m[1]||m[2];
-  if(/^denied by the user, who said never/i.test(why)) return 'Not run: you said never for this tool';
-  if(/^(?:user denied|denied by the user|the user did not approve)/i.test(why)) return 'You said no';
-  if(/nobody answered/i.test(why)) return 'Not run: nobody answered in time';
-  if(/^the reply was stopped/i.test(why)) return 'Stopped';
-  if(/^permission cache: never/i.test(why)) return 'Not run: you said never for this tool';
-  if(/^plan mode/i.test(why)) return 'Not run: plan mode is on';
-  if(/^dry run/i.test(why)) return 'Not run: dry run is on';
-  if(/^denied by rule/i.test(why)) return 'Not run: your rule '+why.replace(/^denied by rule\s*/i,'')+' forbids it';
-  if(/not in an enabled tool group/i.test(why)) return 'Not run: this tool is turned off in Settings';
-  return 'Not run: '+why;
-}
 // What a successful memory or skill_save call says, as words for a person:
 // "OK: remembered [m_3f2a]: Prefers tabs" -> {title:'Memory updated', text:'Prefers tabs'}.
 // Lists and searches return no "OK:" line and stay ordinary tool rows.
 function memoryChipOf(name,line){
   line=String(line||'');
-  if(name==='skill_save'&&/^OK:/i.test(line)) return {title:'Skill saved',text:line.replace(/^OK:\s*/i,'')};
-  if(name!=='memory') return null;
+  if(/skill/.test(name)){
+    const k=/^OK:\s*(saved new|updated|removed|retired)\s+skill\s+'([^']+)'(?::\s*(.*))?/i.exec(line); if(!k) return null;
+    const did=k[1].toLowerCase();
+    return {title:did==='saved new'?'Skill saved':did==='updated'?'Skill updated':'Skill removed',text:k[2]+(k[3]?': '+k[3]:''),at:'#stSkillTitle'};
+  }
+  if(!/memory|remember/.test(name)) return null;  // a model may call it save_memory or remember
   const m=/^OK:\s*(already remembered|remembered|updated memory|forgot)\s*\[[^\]]*\][^:]*:?\s*(.*)$/i.exec(line);
   if(!m) return null;
   const verb=m[1].toLowerCase();
-  return {title:verb==='forgot'?'Memory removed':verb==='already remembered'?'Already remembered':'Memory updated',text:m[2]};
+  return {title:verb==='forgot'?'Memory removed':verb==='already remembered'?'Already remembered':'Memory updated',text:m[2],at:'#stMemTitle'};
 }
-/* What a step came to, beside what it was about. A tool answers the model, so its first line says
-   "OK:" and the file's name once more: "Read file notes.md  notes.md (5 lines)". */
-function stepResult(line){
-  line=String(line||'').replace(/^(?:ERROR|OK):\s*/i,'').trim();
-  const size=/^.+ {2}\(([^()]+)\)(?: {2}(.+))?$/.exec(line), change=/^\S+ .* \+(\d+) -(\d+)(?: |$)/.exec(line);
-  if(size) return size[1]+(size[2]?', '+size[2]:'');
-  if(change) return '+'+change[1]+' \u2212'+change[2];
-  return line;
+// Saving something about you is worth seeing, the way other assistants say "Memory updated". It
+// was folded away with the other tools under "Used 1 tool", so nobody saw what had been saved or
+// that it had been. Now it is a line of the reply, with a way to take it back.
+function showMemoryLine(row,chip,done){
+  const activity=row.closest('.tool-activity'), line=row.querySelector('.tool-line'), res=line.querySelector('.tres'), sum=line.querySelector('.tsum');
+  row.classList.add('ok','memory-row');
+  line.querySelector('.tname').textContent=chip.title;
+  if(sum) sum.remove();
+  res.textContent=chip.text; res.title=chip.text+(done&&done.before&&done.now?'\nBefore: '+done.before.text:'');
+  row.querySelectorAll('.memory-act').forEach(b=>b.remove());
+  const button=(label,run)=>{ const b=document.createElement('button'); b.type='button'; b.className='memory-act'; b.textContent=label; b.onclick=()=>run(b); line.appendChild(b); };
+  // It no longer holds: taken back here, or changed since in another chat or in Settings.
+  const over=()=>{ row.classList.add('past'); res.title='Changed again since'; const u=row.querySelector('.memory-undo'); if(u) u.remove(); };
+  if(done){
+    button('Undo',async b=>{
+      b.disabled=true;
+      try{ _memData=await api('/api/memory/undo',done); over(); toast(chip.title.startsWith('Skill')?'The skill is as it was before':'Memory is as it was before'); }
+      catch(e){ b.disabled=false; toast(e.message||'Couldn’t undo that. Try again.',true); }
+    });
+    line.lastChild.classList.add('memory-undo');
+  } else if(done===false) over();
+  button('Manage',()=>openSettings('personalization',{focus:chip.at}));
+  if(activity){ addPart(row); syncToolActivity(activity); }
 }
+/* A finished step reads as one sentence, "Read notes.md, 3 lines", and opens to what came of it.
+   The words are made in cagentic/steps.py, the same for a live reply and a chat opened again. */
 function finishToolRow(row,t){
-  const tool=row._tool||{}, name=row.querySelector('.tname'), res=row.querySelector('.tres');
-  const chip=t.ok===true&&memoryChipOf(row.dataset.name,t.first_line);
+  const tool=row._tool||{}, line=row.querySelector('.tool-line'), chip=t.ok===true&&memoryChipOf(row.dataset.name,t.first_line);
   row.classList.remove('pending','ok','bad','unrun');
   closeCard(row,t);
-  if(chip){
-    // Saving something about you is worth seeing, the way other assistants say
-    // "Memory updated", with a way straight to the list to check or undo it.
-    row.classList.add('ok','memory-row');
-    name.textContent=chip.title;
-    const sum=row.querySelector('.tsum'); if(sum) sum.remove();
-    res.textContent=chip.text.slice(0,120);
-    if(!row.querySelector('.memory-manage')){
-      const b=document.createElement('button'); b.type='button'; b.className='memory-manage';
-      b.textContent='Manage'; b.onclick=()=>openSettings('personalization',{focus:'#stMemTitle'});
-      row.appendChild(b);
-    }
-    syncToolActivity(row.closest('.tool-activity'));
-    return;
-  }
+  if(chip){ showMemoryLine(row,chip,t.undo); return; }
   // No outcome at all: the reply ended while it ran (Stop, or the app was closed).
-  const known=t.ok===true||t.ok===false, unrun=known?unrunReason(t.first_line):'Stopped';
-  // A command that ran and ended in an error got a tick, with "FAIL (exit code 1)" beside it.
-  const exit=/^(?:PASS|FAIL) \(exit code (-?\d+)\)/.exec(t.first_line||''), ok=t.ok===true&&!(exit&&exit[1]!=='0');
-  row.classList.add(ok?'ok':'bad');
-  if(unrun) row.classList.add('unrun');
-  // "Ran command" is for one that ran; the others keep what was asked for.
-  name.textContent=(unrun?tool.ask:tool.label)||tool.label||tool.name||'';
-  // The icon carries pass/fail now, so the result is just what happened, in
-  // words: no tick prefix, and no "ERROR:" (the engine's marker, not a sentence).
-  const line=unrun||(exit?(ok?'':'Ended with exit code '+exit[1]):stepResult(t.first_line)||(ok?'':'Failed'));
-  res.textContent=line.slice(0,90);
-  res.title=line.slice(0,300);
-  // The header counted "Using 3 tools…" and was never told the calls had
-  // finished, so it said "Using" under a completed answer.
+  const known=t.ok===true||t.ok===false, went=t.went||(!known?'unrun':t.ok?'ok':'bad');
+  row.classList.add(went==='ok'?'ok':'bad'); row.classList.toggle('unrun',went==='unrun');
+  line.querySelector('.tname').textContent=(known?t.step||tool.label:tool.ask)||tool.label||tool.name||'';
+  line.querySelector('.tres').textContent=known?t.outcome||'':'Stopped';
+  row._view=t.body?()=>stepView(t.body):null;
+  row._made=went==='ok'&&t.body&&t.body.wrote?t.body:null;
+  if(row._view) line.replaceWith(stepButton(row,line));
   syncToolActivity(row.closest('.tool-activity'));
+}
+function stepButton(row,line){
+  const b=document.createElement('button'); b.type='button'; b.className='tool-line'; b.setAttribute('aria-expanded','false');
+  b.append(...line.childNodes); b.insertAdjacentHTML('beforeend','<svg class="ico sm tool-disclosure" aria-hidden="true"><use href="#i-chevron-right"/></svg>');
+  b.onclick=()=>openStep(row,b.getAttribute('aria-expanded')!=='true');
+  return b;
+}
+// Built when it is opened: a long chat has hundreds of these, and most stay closed.
+function openStep(row,open){
+  const line=row.querySelector('.tool-line'), view=row.querySelector('.tool-view')||(open?row.appendChild(row._view()):null);
+  line.setAttribute('aria-expanded',open?'true':'false'); if(view) view.hidden=!open;
+}
+/* What opens under a step: the command and what it printed, the change, or what was read. It is the
+   box code in a reply has, with Copy in the same place. */
+function stepView(d){
+  const box=document.createElement('div'), file=d.path?String(d.path).split(/[\\/]/).pop():'';
+  box.className='codeblock tool-view'+(d.prose?' prose':'');
+  const name=file||(d.command?'Terminal':d.url?String(d.url).replace(/^https?:\/\/(?:www\.)?([^/?#]*).*$/,'$1'):d.error?'Error message':'Result');
+  box.innerHTML='<div class="cb-head"><span class="cb-lang">'+esc(name)+'</span><span class="cb-acts"></span></div>';
+  const acts=box.querySelector('.cb-acts'), act=(label,run)=>{
+    const b=document.createElement('button'); b.type='button'; b.className='cb-act'; b.textContent=label; b.onclick=run; acts.append(b);
+  };
+  if(d.opens) act('Open',()=>showFile(d.path,'open'));
+  if(d.path) act('Show in folder',()=>showFile(d.path,'folder'));
+  if(/^https?:/.test(d.url||'')) acts.insertAdjacentHTML('beforeend','<a class="cb-act" target="_blank" rel="noopener noreferrer" href="'+esc(safeUrl(d.url))+'">Open page</a>');
+  if(d.text){
+    box.dataset.raw=d.text;
+    acts.insertAdjacentHTML('beforeend','<button type="button" class="cb-copy" title="Copy"><svg class="ico sm" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>');
+  }
+  const pre=d.diff?changeView(d.diff).view:document.createElement(d.markdown?'div':'pre'), say=(text,cls)=>{
+    const s=document.createElement('span'); if(cls) s.className=cls; s.textContent=text; pre.append(s);
+  };
+  if(!d.diff){
+    pre.tabIndex=0; pre.setAttribute('aria-label',name);
+    if(d.command) say('$ '+d.command+'\n','cmd');
+    if(d.markdown){ pre.className='md-small'; pre.innerHTML=md(d.text||''); }
+    else if(d.text) linked(pre,d.text+(d.more||d.note?'\n':'')); else if(d.command) say('It printed nothing.\n','dm');
+    else if(d.path) say('The file is empty.','dm');
+  }
+  if(d.more) say('\u2026 and '+d.more.toLocaleString('en')+' more characters','step-note');
+  if(d.note) say(d.note,'step-note');
+  box.append(pre); return box;
+}
+// Text with its web addresses as links, and nothing else made of it.
+function linked(el,text){
+  let at=0;
+  for(const m of text.matchAll(/https?:\/\/[^\s<>"'`]+[^\s<>"'`.,;:!?)\]}]/g)){
+    el.append(text.slice(at,m.index));
+    const a=document.createElement('a'); a.href=safeUrl(m[0]); a.target='_blank'; a.rel='noopener noreferrer'; a.textContent=m[0];
+    el.append(a); at=m.index+m[0].length;
+  }
+  el.append(text.slice(at));
+}
+/* The files a reply wrote, at its end and one click from being open. "I've saved it as index.html"
+   left it to you to find out where. */
+function closeReply(row){
+  row.classList.remove('live');
+  const files=new Map();
+  row.querySelectorAll('.tool-row').forEach(step=>{ if(step._made) files.set(step._made.path,step._made); });
+  if(!files.size||row.querySelector('.made-files')) return;
+  const box=document.createElement('div'), all=[...files.values()]; box.className='made-files';
+  all.slice(-4).forEach(f=>{
+    const name=String(f.path).split(/[\\/]/).pop(), chip=document.createElement('span'); chip.className='made-file';
+    chip.innerHTML='<button type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-file"/></svg><span class="made-name"></span></button>'+
+      (f.opens?'<button type="button" title="Show in folder" aria-label="Show '+esc(name)+' in its folder"><svg class="ico sm" aria-hidden="true"><use href="#i-folder"/></svg></button>':'');
+    const [first,second]=chip.querySelectorAll('button');
+    chip.querySelector('.made-name').textContent=name; first.title=(f.opens?'Open ':'Show in its folder: ')+f.path;
+    first.onclick=()=>showFile(f.path,f.opens?'open':'folder'); if(second) second.onclick=()=>showFile(f.path,'folder');
+    box.append(chip);
+  });
+  row.querySelector('.msg-actions.reply').before(box);
+}
+async function showFile(path,how){
+  try{ const r=await api('/api/files/show',{path,how,...shownChat()}); if(r.error) toast(r.error,true); }
+  catch(err){ toast(err.message,true); }
 }
 // One app-wide toast for things that are about the app, not about the reply:
 // "Now using llama3.2", "Moved to Thesis". They used to be written into the
 // transcript, where they read as part of the conversation and were gone after
-// a reload. Same look and timer bar as the Models dialog's toast.
+// a reload. Same look as the Models dialog's toast.
 // An optional action ({label, run}) adds one button, for Undo: it keeps the
 // toast up twice as long, because reading and reaching for it takes longer.
+// It stays while the pointer is on it, and a click puts it away.
 function toast(text,isErr,action){
   let t=$('#appToast');
   if(!t){ t=document.createElement('div'); t.id='appToast'; t.className='mb-toast app-toast'; document.body.appendChild(t); }
   t.setAttribute('role',isErr?'alert':'status');
   t.textContent=text||''; t.classList.toggle('err',!!isErr);
   t.classList.toggle('has-action',!!action);
+  const away=()=>{ clearTimeout(t._h); _toastLine.disconnect(); t.classList.remove('show'); t.inert=true; t._about=''; };
+  t._about='';
   if(action){
     const b=document.createElement('button'); b.type='button'; b.className='toast-act'; b.textContent=action.label;
-    b.onclick=()=>{ clearTimeout(t._h); t.classList.remove('show'); action.run(); };
+    // Not on to the notice behind it: what the button does may have put up the next one.
+    b.onclick=e=>{ e.stopPropagation(); away(); if(document.activeElement===b){ b.blur(); takeBackCursor(); } action.run(); };
     t.appendChild(b);
   }
-  // Restart the timer bar when one toast replaces another.
-  t.classList.remove('show'); void t.offsetWidth; t.classList.add('show');
-  clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('show'),action?6400:3200);
+  const stays=!!(action&&action.stays);
+  // The cursor stays in the message box. On a button that is gone, Enter pressed that and sent nothing.
+  t.onmousedown=e=>e.preventDefault();
+  t.onclick=away; t.onmouseenter=()=>clearTimeout(t._h); t.onmouseleave=()=>{ clearTimeout(t._h); if(!stays) t._h=setTimeout(away,1500); };
+  placeToast(t); keepToastClear(t);
+  const time=toastTime(t,isErr?8000:action?6400:3200);
+  t.classList.remove('show'); void t.offsetWidth; t.classList.add('show'); t.inert=false;
+  clearTimeout(t._h); t.classList.toggle('stays',stays); if(!stays) t._h=setTimeout(away,time);
+}
+// Into the top line of what it is about, the chat or the open dialog, beside everything that can be
+// pressed there. Below that line it stood over the question, which is at the top of the window while
+// its answer is being written. It still goes below when the line has no room for it.
+function placeToast(t){
+  const dialog=_visibleDialog(), over=(dialog&&dialog.querySelector('.modal-card')||$('#mainContent')).getBoundingClientRect();
+  const bar=dialog?dialog.querySelector('.st-head,.mb-head,.modal-head'):$('.hud-header');
+  const line=(bar&&bar.offsetHeight?bar:$('.hud-header')).getBoundingClientRect(), half=t.offsetWidth/2+8;
+  // Enough air that the number on the Installed tab, which comes a moment later, doesn't move it.
+  const room=half+16;
+  let from=0, to=window.innerWidth, middle=(over.left+over.right)/2, top=line.bottom+8;
+  if(bar){
+    // A chat's own title may be covered for three seconds, a button and a dialog's title may not.
+    const taken=[...bar.querySelectorAll('button,h2')].filter(n=>!n.closest('.conversation-heading')&&n.offsetWidth).map(n=>n.getBoundingClientRect());
+    const mid=(line.left+line.right)/2, left=Math.max(line.left,...taken.filter(r=>r.left<mid).map(r=>r.right)), right=Math.min(line.right,...taken.filter(r=>r.left>=mid).map(r=>r.left));
+    if(right-left>=2*room){
+      from=left; to=right; top=line.top+Math.max(8,(line.height-t.offsetHeight)/2);
+      // Close beside the tabs it looked like one more of them.
+      middle=mid-room>=left&&mid+room<=right?mid:(left+right)/2;
+    }
+  }
+  t.style.left=Math.max(from+half,Math.min(to-half,middle))+'px';  // never past the edge
+  t.style.top=top+'px';
+}
+// What stands in that line can grow meanwhile: the number on the Installed tab comes with the list,
+// and pushed the first tab under a notice that stood beside it. Not from under the pointer, though.
+const _toastLine=new ResizeObserver(()=>{ const t=$('#appToast.show'); if(t&&!t.matches(':hover')) placeToast(t); });
+function keepToastClear(t){
+  _toastLine.disconnect();
+  const dialog=_visibleDialog(), bar=dialog?dialog.querySelector('.st-head,.mb-head,.modal-head'):$('.hud-header');
+  if(bar) [bar,...bar.querySelectorAll('button,h2')].forEach(n=>_toastLine.observe(n));
+}
+// Three seconds are enough for "Deleted Gemma 3 4B." and not for why a model couldn't be loaded.
+function toastTime(t,least){
+  return Math.max(least,Math.min(15000,t.firstChild?t.firstChild.textContent.length*60:0));
 }
 // Where the model's own view of a long chat begins, above *row*. It said "Older messages condensed,
 // 35 tokens freed" over reply after reply, which told nobody what had happened to their chat.
@@ -2520,45 +2572,99 @@ function addNote(text, how){
   }
   placeNote(n); return n;
 }
-// Approval and question cards sit in the reply, below what led to them, and belong to the row of
-// their tool call. Once that call has a result the row says how it went and the card is done.
+/* Approvals and questions. The card sits in the reply, below what led to it, and belongs to the row
+   of its tool call; once that call has a result the row says how it went and the card is done.
+   The cursor stays where the person has it. The card used to take it, so the first space of "no
+   wait, not that" pressed Approve, and what was typed before it was lost. Enter and Esc answer from
+   the message box instead, and neither they nor the mouse can until the card has been there for a
+   moment: a second click, or a word being typed, was meant for what stood there before. */
+const CARD_PAUSE=600;
+let _keyAt=-CARD_PAUSE, _keyBefore=-CARD_PAUSE;
+document.addEventListener('keydown',e=>{
+  if(!/^(?:Shift|Control|Alt|Meta)$/.test(e.key)){ _keyBefore=_keyAt; _keyAt=performance.now(); }
+},true);
+function openCard(){ return log.querySelector('.perm-box:not(.decided)'); }
+// Where a key goes when nobody has the cursor: a click on a reply, an empty spot or a button that is
+// gone by now leaves it on the page itself.
+const FIELDS='input,textarea,select,[contenteditable]', CONTROLS=FIELDS+',button,a,summary,[role="menu"]';
+function inUse(el,what=CONTROLS){ return !!(el&&el.closest&&el.closest(what)); }
+function menuOpen(){ return modelMenuOpen()||!$('#headerMenu').classList.contains('hidden')||!$('#ctxMenu').classList.contains('hidden'); }
 function placeCard(box,tool,settle){
   const waiting=[...live.toolRows.values()].filter(r=>r.classList.contains('pending'));
   // A model may write `bash` where the card says `run_bash`: then it is the call that waits.
   const row=waiting.filter(r=>r.dataset.name===tool).pop()||waiting.pop();
-  if(row){ row._closeCard=settle; box._row=row; asking(box,true); }
-  addPart(box); scrollDown();
+  if(row){ row._closeCard=settle; box._row=row; }
+  asking(box,true);
+  addPart(box); holdCard(box); scrollDown(); syncHint();
+  const status=$('#responseStatus'); if(status) status.textContent=box.getAttribute('aria-label');
 }
-// The line over the steps says that they wait for the person, until there is an answer.
+function holdCard(box){
+  box._since=performance.now(); box.classList.add('fresh');
+  clearTimeout(box._hold); box._hold=setTimeout(()=>box.classList.remove('fresh'),CARD_PAUSE);
+}
+function tooSoon(box){ return performance.now()-box._since<CARD_PAUSE; }
+function cardInView(box){
+  const b=(box.querySelector('.perm-btns')||box).getBoundingClientRect(), r=log.getBoundingClientRect();
+  return b.top>=r.top&&b.bottom<=r.bottom+1;
+}
+// A yes to a button that is out of sight would be a yes to nothing the person has seen.
+function showCard(box){ scrollDown(true); holdCard(box); syncHint(); }
+// The key that sends a message says yes while there is nothing to send. True: the key is used up.
+function approveByKey(e){
+  const box=openCard(); if(!box||!box._answer||somethingToSend()) return false;
+  if(!cardInView(box)) showCard(box);
+  else if(!e.repeat&&!tooSoon(box)&&_keyAt-_keyBefore>=CARD_PAUSE) box._answer('yes');
+  return true;
+}
+// Esc says no. It used to end the whole reply, on a card that says "Deny Esc".
+function refuseByKey(e){
+  const box=openCard(); if(!box) return false;
+  if(!cardInView(box)) showCard(box);
+  else if(!e.repeat&&!tooSoon(box)&&!box.querySelector('.ask-input')?.value.trim()) box._refuse();
+  return true;
+}
+// A question may have the cursor, because the answer is typed, but only from an empty message box,
+// and not in the middle of a word.
+function offerCursor(box){
+  const field=box.querySelector('.ask-input'), at=document.activeElement;
+  if(!field||!box.isConnected||somethingToSend()||_visibleDialog()||menuOpen()||(at!==input&&inUse(at))) return;
+  const wait=CARD_PAUSE-(performance.now()-_keyAt);
+  if(wait>0) setTimeout(()=>offerCursor(box),wait);
+  else if(_stick) field.focus({preventScroll:true});
+}
+// While it waits for the person nothing else is going on, so the line that says so is away.
 function asking(box,on){
-  const row=box._row; if(!row) return;
-  row._asking=on; syncToolActivity(row.closest('.tool-activity'));
-}
-// The turn is parked on the answer, so the card gets the keyboard. Not while a dialog is open, not
-// if the user is mid-sentence in the composer, and not while they read further up: a button out of
-// sight would take the next Enter or Space for a yes.
-function focusCard(box){
-  const target=box.querySelector('.ask-input,.perm-btns .yes');
-  if(target&&_stick&&!_visibleDialog()&&!(document.activeElement===input&&input.value.trim())) target.focus({preventScroll:true});
+  if(!on){ const status=$('#responseStatus'); if(status) status.textContent=''; syncHint(); }
+  if(box._row) box._row._asking=on;
+  if(on) clearThinking(); else if(state.busy) showStatus('tool');
 }
 function closeCard(row,t){ const close=row._closeCard; row._closeCard=null; row._asking=false; if(close) close(t); }
 // Why a reply ends where it does: stopped, failed or cut off. Saved with the chat (`ending`), so
 // this line is the same live and after coming back to it, where the reason used to be gone and
 // only the question was left. The sentences are written for the terminal too, so the part that only
 // says what a button here does is left out.
-const SAID_BY_BUTTON=/ (?:Start Ollama, then send|Download it under Models|Unload other models|Lower the context length in|Turn thinking off, or raise|Then send your message again\.$|Say "continue"|Pick another model\.$|Try again, or pick another model\.$)[^]*$/;
+const SAID_BY_BUTTON=/ (?:Start Ollama, then send|Download it under Models|Unload other models|Lower the context length in|Delete the model and download it again|Turn thinking off, or raise|Then send your message again\.$|Give the model a longer context length|Start a new chat, or pick a model that can read more|Say "continue"|Pick another model\.$|Try again, or pick another model\.$)[^]*$/;
 function endingText(text,ways){
-  if(!ways.length) return text;
+  // LM Studio and its like load a model with a length that is set there, so no button here says that.
+  if(!ways.length||atHome(state.settings.model)&&text.includes('a longer context length')) return text;
   return text.replace(SAID_BY_BUTTON,'').replace(/^"([^"]+)"(?= isn't installed)/,(all,name)=>modelTitle(name));
 }
 function addEnding(e){
   if(!e||!e.text) return null;
+  if(live.row&&!live.body) closeLastLine(live.row);
   const failed=e.how==='failed', n=document.createElement('div');
   n.className='note-row ending'+(failed?' err':''); n.setAttribute('role',failed?'alert':'status'); n.ending=e;
   n.innerHTML=(failed?'<svg class="ico" aria-hidden="true"><use href="#i-warning"/></svg>':'')+'<div class="note-text"></div><div class="note-acts"></div>';
-  getThread().appendChild(n); paintEnding(n); scrollDown();
-  // Until it has looked again, the page still believes what this failure just disproved.
-  const look=e.code==='not_installed'?loadModelCatalog():e.code==='not_running'?memPoll():null;
+  getThread().appendChild(n);
+  // One sentence with nothing to press ends the words above it. It stood under their Copy and Regenerate.
+  if(e.how==='stopped'&&!waysOut(e,n).length){
+    const words=n.previousElementSibling.querySelector('.assistant-content');
+    words.insertBefore(n,words.querySelector(':scope > .msg-actions'));
+  }
+  paintEnding(n); scrollDown();
+  // Until it has looked again, the page still believes what this failure just disproved. One that
+  // breaks off in the middle has no code for it: Ollama being gone is the likeliest reason.
+  const look=e.code==='not_installed'?loadModelCatalog():e.code==='not_running'||failed&&state.busy&&!isCloudModel(wait.spec)?memBroke():null;
   if(look) look.then(()=>{ n.looked=true; paintEnding(n); });
   return n;
 }
@@ -2590,18 +2696,23 @@ function waysOut({how,code,text},note){
   const tune=(label,dial)=>[label,()=>openSettings('tuning',{focus:'#tn-'+dial})];
   const setup=(label,at)=>[label,()=>openSettings('models',{focus:at})];
   // Words that did arrive have Copy and Regenerate under them. A thought alone, or nothing, does not.
-  if(how==='stopped') return note.previousElementSibling?.matches('.msg-row.assistant:not(.tool-only)')?[]:[again];
+  if(how==='stopped') return note.parentElement?.matches('.assistant-content')||note.previousElementSibling?.matches('.msg-row.assistant:not(.tool-only)')?[]:[again];
   if(says('raise the limit in')) return [go,tune('Raise the limit','max_steps')];
   if(says('Say "continue"')) return how==='failed'?[go,again]:[go];
   if(code==='not_running'&&/^Ollama isn/.test(text)) return note.looked&&mem.available?[again,other]
+    :/isn.t installed/.test(text)?[['Get Ollama',getOllama],again,other]
+    :note.looked&&mem.problem?[again,other] // a service, say: nothing to start from here
     :[['Start Ollama',async()=>{ if(await startOllama()){ note.busy=false; regenerate(note); } },'Starting…'],other];
   if(code==='not_installed') return note.looked&&modelState(spec).kind!=='missing'?[again,other]:[other,['Download it',()=>findModel(spec,true)]];
+  if(code==='cant_run'&&/download it again/.test(text)&&!isBig(spec)) return [['Download it again',()=>fetchAgain(spec.replace(/^ollama:/,''))],other];
   if(code==='cant_run'||says('Pick another model.')) return [other];
+  if(code==='no_memory'&&memOthers(spec).length) return [['Unload the others',async()=>{ await memAlone(spec); note.busy=false; regenerate(note); },'Unloading…'],other,...(isBig(spec)?[]:[tune('Lower the context length','num_ctx')])];
   if(says('Lower the context length')) return [tune('Lower the context length','num_ctx'),other,again];
-  if(code==='no_memory') return [other,tune('Lower the context length','num_ctx'),again];
-  if(code==='too_long') return [['Ask in a new chat',()=>askInNewChat(note)],...(says('context length')&&_ctxUsage?.adjustable?[tune('Raise the context length','num_ctx')]:[])];
+  if(code==='no_memory') return isBig(spec)?[other,again]:[other,tune('Lower the context length','num_ctx'),again];
+  if(code==='too_long') return [['Ask in a new chat',()=>askInNewChat(note)],says('context length')&&_ctxUsage?.adjustable?tune('Raise the context length','num_ctx'):other];
   if(says('Turn thinking off')) return [tune('Change it in Tuning','think'),again,other];
   if(says('"Give up after"')) return [again,other,tune('Wait longer','read_timeout')];
+  if(says('has no credit left')&&BILLING[providerName(spec)]) return [['Add credit',()=>openSite(BILLING[providerName(spec)])],again,other];
   if(says('refused the API key')) return [setup('Change the key','#stProviders'),other];
   if(/address in Settings > Models/.test(text)) return [again,setup('Change the address',modelParts(spec).provider==='openai'?'#setOpenaiBase':'#setOllamaHost')];
   return [again,other];
@@ -2637,17 +2748,21 @@ function changeView(diff){
 }
 function showPermission(d){
   const box=document.createElement('div'); box.className='perm-box';
-  box.setAttribute('role','group'); box.setAttribute('aria-label','Approval needed');
-  // Plain words first ("Run a command"), the tool's id second for people who
-  // know it. The id alone meant nothing to anyone who had not read the source.
-  const what=d.label||('Use '+String(d.tool||'a tool').replace(/_/g,' '));
-  box.innerHTML='<div class="pq"><span class="pq-kicker">Approval needed</span><strong class="pq-what">'+esc(what)+'</strong>'+
-    (d.summary&&!d.request?'<span class="pq-sum">'+esc(d.summary)+'</span>':'')+'<code class="pq-tool">'+esc(d.tool)+'</code></div>';
+  const title=d.title||(d.label||'Use '+String(d.tool||'a tool').replace(/_/g,' '))+'?';
+  box.setAttribute('role','group'); box.setAttribute('aria-label',title);
+  box.innerHTML='<div class="pq"><strong class="pq-what">'+esc(title)+'</strong></div>';
+  // A file by its name and the folder it is in, or whatever else the call is about.
+  const about=document.createElement('div'); about.className='pq-about';
+  if(d.file){
+    about.title=d.path||'';
+    about.innerHTML='<span class="pq-sum">'+esc(d.file)+'</span><span class="pq-in">in '+esc(d.folder)+'</span>';
+  } else if(d.summary&&!d.request&&!d.plan) about.innerHTML='<span class="pq-sum">'+esc(d.summary)+'</span>';
+  if(about.firstChild) box.appendChild(about);
   // Show the patch before the buttons — approving a file change you can't see
   // is exactly what this preview exists to prevent.
   if(d.diff){
     const change=changeView(d.diff); box.appendChild(change.view);
-    if(change.size){ const n=document.createElement('span'); n.className='pq-size'; n.textContent=change.size; box.querySelector('.pq-sum')?.after(n); }
+    if(change.size){ const n=document.createElement('span'); n.className='pq-size'; n.textContent=change.size; about.append(n); }
   } else if(d.plan){
     // Drawn like a reply: it is one, and the raw version was a wall of ** and ##.
     const plan=document.createElement('div'); plan.className='perm-plan msg-body'; plan.tabIndex=0;
@@ -2659,74 +2774,72 @@ function showPermission(d){
     pre.textContent=d.request; pre.tabIndex=0; box.appendChild(pre);
   }
   // What the user needs to know before deciding, not after: what a command can
-  // reach, and whether it asked for the network.
-  const facts=[];
-  if(d.sandbox) facts.push({text:d.sandbox, warn:!!d.unconfined});
-  if(d.network) facts.push({text:'Asks for the network', warn:true});
-  if(d.note) facts.push({text:d.note, warn:true});
-  if(facts.length){
-    const row=document.createElement('div'); row.className='perm-facts';
-    facts.forEach(f=>{
-      const chip=document.createElement('span');
-      chip.className='perm-fact'+(f.warn?' warn':'');
-      chip.textContent=f.text; row.appendChild(chip);
-    });
-    box.appendChild(row);
-  }
+  // reach, and whether it asked for the network. Only what is a warning is amber.
+  const fact=(text,warn)=>{
+    const line=document.createElement('p'); line.className='perm-fact'+(warn?' warn':''); line.textContent=text; box.appendChild(line);
+  };
+  if(d.sandbox) fact(d.sandbox,!!d.unconfined);
+  if(d.network) fact('It asks for the internet.',true);
+  if(d.note) fact(d.note,true);
   const btns=document.createElement('div'); btns.className='perm-btns';
-  const summary=d.plan?'':d.summary||String(d.request||'').split('\n')[0].slice(0,120);
-  const decide=(past,denied)=>{
-    box.classList.add('decided');
-    box.innerHTML='<div class="pq"><strong class="pq-what">'+esc(what)+'</strong>'+(summary?'<span class="pq-sum">'+esc(summary)+'</span>':'')+'</div>'+
-      '<div class="perm-decided'+(denied?' denied':'')+'"><svg class="ico sm" aria-hidden="true"><use href="#'+(denied?'i-close':'i-check')+'"/></svg>'+esc(past)+'</div>';
+  const decide=a=>{
+    box.classList.add('decided'); asking(box,false);
+    // A plan is what the next minutes are about, so it stays. Everything else is told by its step.
+    if(d.plan) box.replaceWith(planCard(d.plan,a==='yes')); else box.remove();
   };
-  const answer=(a,past,rule)=>{
-    decide(past,a==='no'); asking(box,false);
+  box._prompt=d.id;
+  box._answered=a=>{
+    const focused=box.contains(document.activeElement); decide(a);
+    if(focused&&!_visibleDialog()) input.focus({preventScroll:true});
+  };
+  const answer=(a,covers,rule)=>{
+    if(box.classList.contains('decided')||tooSoon(box)) return;
+    decide(a);
     // The buttons that had focus are gone; go back to the composer, not <body>.
-    if(!_visibleDialog()) input.focus();
-    // "Approved" is only true once Cagentic has taken the answer.
+    if(!_visibleDialog()) input.focus({preventScroll:true});
     postAnswer('/api/permission',rule?{answer:a,id:d.id,rule}:{answer:a,id:d.id})
-      .then(taken=>{ if(!taken&&a!=='no') decide('Too late: this was no longer waiting, so nothing ran',true); });
-    if(a!=='always'&&a!=='rule') return;
-    // The way back, where it was given. Settings > Tools lists it too.
-    const undo=document.createElement('button'); undo.type='button'; undo.className='perm-undo'; undo.textContent='Undo';
-    undo.onclick=async()=>{
-      try{ await api('/api/settings',{ask_again:rule||d.tool}); decide('Approved once. You will be asked next time'); }
-      catch(e){ toast(e.message||'That could not be undone. Try again.',true); }
-    };
-    box.querySelector('.perm-decided').append(undo);
+      .then(taken=>{ if(!taken&&a!=='no') toast('That was no longer waiting, so nothing ran.',true); });
+    if(covers) addAllowed(covers,rule||d.tool);
+    scrollDown();
   };
-  const choices=[['yes','Approve','Approved',null]];
-  // Offer the narrow standing grant ahead of the blanket one — "always allow
-  // git status" is a far smaller decision than "always allow every command".
-  // Both end when Cagentic closes, and say so.
-  if(d.rule){
-    const covers=d.rule_label||d.rule;
-    choices.push(['rule','Always allow '+covers,'Approved. Won’t ask again for '+covers+' until you close Cagentic',d.rule]);
-  }
-  if(!d.once) choices.push(['always','Always allow '+(d.any_label||'this tool'),'Approved. Won’t ask again for '+(d.any_label||'this tool')+' until you close Cagentic',null]);
-  choices.push(d.plan?['no','Keep planning','Not approved',null]:['no','Deny','Denied',null]);
-  choices.forEach(([a,l,p,rule])=>{
-    const b=document.createElement('button'); b.type='button';
-    b.className=a==='rule'?'rule':a; b.textContent=l;
-    if(a==='rule'||a==='always') b.title='Until you close Cagentic';
-    if(a==='yes') b.innerHTML=esc(l)+'<kbd>Enter</kbd>';
-    if(a==='no') b.innerHTML=esc(l)+'<kbd>Esc</kbd>';
-    b.onclick=()=>answer(a,p,rule); btns.appendChild(b);
-  });
-  // Esc denies while focus is inside the prompt. Scoped to the box, and stopped
-  // here, so it is not also read as "stop the reply".
-  box.addEventListener('keydown',e=>{
-    if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); btns.querySelector('.no').click(); }
-  });
+  const button=(cls,label,key,...how)=>{
+    const b=document.createElement('button'); b.type='button'; b.className=cls;
+    b.innerHTML=esc(label)+(key?'<kbd>'+esc(key)+'</kbd>':''); b.onclick=()=>answer(...how); return b;
+  };
+  btns.append(button('yes','Approve',sendKey(),'yes'),
+    button('no',d.plan?'Keep planning':'Deny','Esc','no'));
+  // Offer the narrow standing grant ahead of the blanket one — "allow git status" is a
+  // far smaller decision than "allow every command". Both end with the app, and say so.
+  const standing=document.createElement('div'); standing.className='perm-standing';
+  if(d.rule){ const covers=d.rule_label||d.rule; standing.append(button('rule','Allow '+covers+' until I quit','','rule',covers,d.rule)); }
+  if(!d.once){ const covers=d.any_label||'this tool'; standing.append(button('always','Allow '+covers+' until I quit','','always',covers)); }
+  if(standing.firstChild) btns.append(standing);
+  box._answer=a=>answer(a); box._refuse=()=>answer('no');
   box.appendChild(btns);
   placeCard(box,d.tool,()=>{
     // Answered on another screen, or the reply was stopped: buttons nobody waits for go too.
-    const focused=box.contains(document.activeElement); box.remove();
-    if(focused&&!_visibleDialog()) input.focus();
+    const focused=box.contains(document.activeElement); box.remove(); syncHint();
+    if(focused&&!_visibleDialog()) input.focus({preventScroll:true});
   });
-  // Enter approves at once. It used to need the mouse or a long Shift+Tab.
-  focusCard(box);
+}
+// The plan that was agreed on, or not. It used to go with the card, and it is the one text worth
+// reading again while the work goes on.
+function planCard(text,approved){
+  const box=document.createElement('div'); box.className='plan-kept';
+  box.innerHTML='<div class="plan-kept-head"><strong>Plan</strong><span>'+(approved?'Approved':'Not approved')+'</span></div><div class="perm-plan msg-body" tabindex="0">'+md(text)+'</div>';
+  return box;
+}
+// The way back from a standing yes, until the next message. It sat on the card, which goes as soon
+// as the step is done: after a quick command that was 14 ms.
+function addAllowed(covers,what){
+  const n=document.createElement('div'); n.className='allowed-note';
+  n.innerHTML='<span>Allowed until you quit: '+esc(covers)+'.</span><button type="button" class="perm-undo">Undo</button>';
+  n.querySelector('button').onclick=async()=>{
+    try{ await api('/api/settings',{ask_again:what}); n.remove(); toast('You will be asked again.'); }
+    catch(e){ toast(e.message||'That couldn\u2019t be undone. Try again.',true); }
+    if(!_visibleDialog()) input.focus({preventScroll:true});
+  };
+  addPart(n);
 }
 
 // Whether the turn that asked was still waiting for this answer.
@@ -2741,90 +2854,181 @@ async function postAnswer(url,body){
 // permission, and the turn is parked on the answer exactly the same way. Before this the tool
 // was terminal-only, so on the web the model was told to ask in its reply instead — which turned
 // a question with defined options into prose somebody had to answer in prose.
+// What the model is told: an empty answer would count as nobody being there.
+const SKIPPED='The user skipped this question. Go on without an answer.';
 function showQuestion(d,saved){
   const box=document.createElement('div'); box.className='perm-box ask-box';
-  box.setAttribute('role','group'); box.setAttribute('aria-label','Question');
-  const question='<div class="pq">'+esc(d.question||'')+'</div>';
+  box.setAttribute('role','group'); box.setAttribute('aria-label',d.question||'Question');
+  const question='<div class="pq"><strong class="pq-what">'+esc(d.question||'')+'</strong></div>';
   // The question stays in the chat with its answer: what follows makes no sense without them.
-  const settle=(text,denied)=>{
+  const settle=text=>{
     const focused=box.contains(document.activeElement);
     box.classList.add('decided');
-    box.innerHTML=question+'<div class="perm-decided'+(denied?' denied':'')+'">'+esc(text)+'</div>';
-    if(focused&&!_visibleDialog()) input.focus();
+    box.innerHTML=question+'<div class="ask-said">'+esc(text===SKIPPED?'Skipped':text)+'</div>';
+    if(focused&&!_visibleDialog()) input.focus({preventScroll:true});
   };
-  if(saved){ addPart(box); settle(d.answer||'Not answered',!d.answer); return; }
+  if(saved){ addPart(box); settle(d.answer||'Not answered'); return; }
+  box._prompt=d.id; box._answered=a=>{ settle(a||'Not answered'); asking(box,false); };
   box.innerHTML=question;
-  const send=(text)=>{
+  const send=text=>{
+    if(box.classList.contains('decided')||tooSoon(box)) return;
     settle(text); asking(box,false);
     postAnswer('/api/answer',{id:d.id,answer:text})
-      .then(taken=>{ if(!taken) settle('Too late: this was no longer waiting for an answer',true); });
+      .then(taken=>{ if(!taken){ settle('Not answered'); toast('That was no longer waiting for an answer.',true); } });
   };
 
   const options=Array.isArray(d.options)?d.options.filter(Boolean):[];
   if(options.length){
-    const btns=document.createElement('div'); btns.className='perm-btns';
+    const row=document.createElement('div'); row.className='ask-options';
     options.forEach(opt=>{
-      const b=document.createElement('button'); b.type='button';
-      b.className='yes'; b.textContent=opt;
-      b.onclick=()=>send(opt); btns.appendChild(b);
+      const b=document.createElement('button'); b.type='button'; b.textContent=opt;
+      b.onclick=()=>send(opt); row.appendChild(b);
     });
-    box.appendChild(btns);
+    box.appendChild(row);
   }
 
   // Always offer free text, even with options: a list the model wrote may not contain the
   // answer, and the turn is parked until there is one.
-  const row=document.createElement('div'); row.className='ask-row';
+  const row=document.createElement('div'); row.className='perm-btns ask-row';
   const field=document.createElement('input');
-  field.type='text'; field.className='ask-input';
+  field.type='text'; field.className='ask-input'; field.autocomplete='off';
   field.placeholder=options.length?'Or answer in your own words…':'Your answer…';
   field.setAttribute('aria-label','Your answer');
-  const go=document.createElement('button');
-  go.type='button'; go.className='yes'; go.textContent='Answer';
+  const go=document.createElement('button'), skip=document.createElement('button');
+  go.type=skip.type='button'; go.className='yes'; go.textContent='Answer'; go.disabled=true;
+  skip.className='no'; skip.innerHTML='Skip<kbd>Esc</kbd>'; skip.title='Go on without an answer';
   const submit=()=>{ const v=field.value.trim(); if(v) send(v); };
-  go.onclick=submit;
+  go.onclick=submit; skip.onclick=()=>send(SKIPPED);
+  field.addEventListener('input',()=>{ go.disabled=!field.value.trim(); syncHint(); });
+  field.addEventListener('focus',syncHint); field.addEventListener('blur',syncHint);
   field.addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.isComposing){ e.preventDefault(); submit(); } });
-  row.appendChild(field); row.appendChild(go); box.appendChild(row);
+  row.append(field,go,skip); box.appendChild(row);
+  box._refuse=()=>send(SKIPPED);
 
   placeCard(box,'ask_user_question',t=>{
-    if(!box.classList.contains('decided')) settle(t.ok?t.result||t.first_line:'Not answered',!t.ok);
+    if(!box.classList.contains('decided')) settle(t.ok?t.result||t.first_line:'Not answered');
+    syncHint();
   });
-  focusCard(box);
+  offerCursor(box);
 }
 
-// ---- SSE STREAM READER (shared) -------------------------------------------
+// ---- THE REPLY BEING WRITTEN --------------------------------------------------
+// It is the gateway's, and goes on without this page. The page reads its events: from the first one
+// after a reload or in another window, and from where it was when the connection broke.
 async function readSSE(response, onEvent){
-  if(!response||!response.body) throw new Error('Response stream is unavailable.');
-  const reader=response.body.getReader(), dec=new TextDecoder(); let buf='', ended=false, hadError=false, errorText='', refused=false;
+  const reader=response.body.getReader(), dec=new TextDecoder(); let buf='';
   while(true){
-    let chunk;
-    try{chunk=await reader.read();}catch(e){
-      if(e&&e.name==='AbortError') throw e;
-      throw new Error('Response stream interrupted.');
-    }
-    if(chunk.done){ buf+=dec.decode(); break; }
+    const chunk=await reader.read();
+    if(chunk.done) throw new Error('The connection was cut.');
     buf+=dec.decode(chunk.value,{stream:true}); let i;
     while((i=buf.indexOf('\n\n'))>=0){ const line=buf.slice(0,i); buf=buf.slice(i+2);
       if(line.startsWith('data: ')){
-        let event; try{event=JSON.parse(line.slice(6));}catch(e){throw new Error('The gateway sent an invalid stream event.');}
-        // `refused`: the turn never began, so the saved chat doesn't have this message.
-        if(event.kind==='error'){ hadError=true; errorText=String((event.data&&event.data.text)||''); refused=!!(event.data&&event.data.refused); }
+        const event=JSON.parse(line.slice(6));
         onEvent(event);
         /* "end" is the turn's last word. Waiting for the socket to close as well
            kept Stop showing, and the next message queued, for as long as the
            gateway had anything left to do after the reply (it used to write a new
            chat's title there: minutes on a large local model). */
-        if(event.kind==='end'){ ended=true; try{ reader.cancel(); }catch(e){} break; }
+        if(event.kind==='end'){ reader.cancel().catch(()=>{}); return; }
       }
     }
-    if(ended) break;
   }
-  if(!ended) throw new Error('Response stream ended before completion.');
-  return {hadError,errorText,refused};
+}
+// The name of a reply is made here, so that a Stop can say which one it means, also when it gets to
+// the gateway before the message does.
+const newReplyId=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,12);
+// The page gets ready to draw the reply to the message in *row*: a new one, or *joined*, one that
+// was already being written when this chat was opened.
+function beginReply(row, joined, name){
+  resetLive(); live.userRow=row; live.chat=state.currentId; live.sending=!joined;
+  live.id=joined?joined.id:name||newReplyId(); live.old=joined?joined.events:0;
+  live.began=Date.now()-(joined?joined.age:0);
+  _eventAt=live.began; showThinking(); _eventAt=0;
+  setBusy(true); compactOrb(true);
+  return _abortCtrl=new AbortController();
+}
+// Leaving a chat ends nothing but the reading of its reply, which goes on and is joined when the chat
+// is opened again. It used to be stopped, and the chat that was opened had to wait for that.
+function leaveReply(){
+  if(!state.busy) return;
+  _waitsKnown[openCard()?'add':'delete'](state.currentId);
+  hangUp(); _abortCtrl=null; clearThinking(); setBusy(false); resetLive();
+  _chatLeft=true; watchChats();
+}
+// Not while the message is on its way: hanging up could be faster than the message.
+function hangUp(){ if(_abortCtrl&&!live.sending) _abortCtrl.abort(); }
+function takeEvent(ev){
+  // What was there before this page was is put together at once, as a saved chat is.
+  const old=ev.n<=live.old;
+  live.seen=ev.n||live.seen;
+  _drawing=old; _eventAt=Math.min(Date.now(),live.began+(ev.at||0));   // `began` is a moment late, by what the answer took to get here
+  // One event that can't be drawn must not cost the rest of the reply.
+  try{ handle(ev); }catch(e){ console.error('Part of the reply could not be drawn:',e); }
+  _drawing=false; _eventAt=0;
+  if(old&&ev.n===live.old) scrollDown();
+}
+// Draws the reply until it is over, and tells how it went. Without a *response* it asks for one.
+async function followReply(response, ctrl){
+  const mine=live, out={ok:true,errorText:'',refused:false,undone:false};
+  for(let tries=0;;){
+    try{
+      if(!response) response=await fetch('/api/chat/events?chat='+encodeURIComponent(mine.chat)+'&reply='+encodeURIComponent(mine.id)+'&after='+mine.seen,{signal:ctrl.signal});
+      if(!response.ok) throw new Error('This reply is no longer being written.');
+      await readSSE(response,ev=>{
+        if(live!==mine) return;
+        const d=ev.data||{}; tries=0;
+        // `refused`: the turn never began, so the saved chat doesn't have this message.
+        if(ev.kind==='error'){ out.ok=false; out.errorText=String(d.text||''); out.code=d.code; out.refused=!!d.refused; }
+        if(ev.kind==='end'){ out.undone=!!d.undone; if(d.undone||d.ending) out.ok=false; }
+        takeEvent(ev);
+      });
+      return out;
+    }catch(e){
+      const gone=response&&!response.ok; response=null;
+      if(ctrl.signal.aborted||gone||++tries>5) throw e;
+      await new Promise(go=>setTimeout(go,tries*200));
+    }
+  }
+}
+async function joinReply(reply){
+  const row=[...getThread().querySelectorAll('.msg-row.user')].pop(), ctrl=beginReply(row,reply), mine=live;
+  try{
+    const out=await followReply(null,ctrl);
+    if(live!==mine) return;
+    clearThinking();
+    if(state.busy) finishTurn(out.ok,!out.undone);
+    if(out.undone||out.refused) await reconcileCurrent();
+  }catch(e){ await replyLost(ctrl,mine); }
+}
+// The connection broke and there was no way back to the reply. The chat is drawn as it is saved, and
+// if the reply is still being written after all, that joins it.
+async function replyLost(ctrl,mine){
+  if(ctrl.signal.aborted||live!==mine) return;   // Stop and leaving the chat tidy up themselves
+  setConnectionState('offline'); settleLiveBody(); clearThinking(); settleStaleTurnUI();
+  setBusy(false); resetLive(); _abortCtrl=null;
+  if(await reconcileCurrent()&&!state.busy) unqueue(true);
+}
+// A message that the gateway didn't take goes back into the box it came from, also when another chat
+// has been opened since. *shown* is what the window showed when it was sent (see shownChat).
+function giveBack(shown,text,presentation){
+  const key=shown.empty?'new':shown.chat;
+  if(key===_draftKey){ restoreComposerDraft(text,presentation); return; }
+  const said=presentation.displayText!==undefined?presentation.displayText:_splitUserPayload(text).text;
+  addToDraft(key,{text:said,files:(presentation.attachments||[]).filter(a=>a.path)});
+}
+// The same, said where the person is by now.
+async function notSent(shown,text,presentation,why){
+  if(shown.chat===state.currentId) await reconcileCurrent();
+  giveBack(shown,text,presentation);
+  const c=state.chats.find(c=>c.id===shown.chat);
+  toast('Couldn’t send your message'+(c&&shown.chat!==state.currentId?' in \u201c'+plainTitle(c.title)+'\u201d':'')+'. '+(why?why+' ':'')+'It is back in its box.',true);
 }
 
 // ---- LIVE TURN --------------------------------------------------------------
-// The reply being drawn. `toolRows` holds its rows by call id; `planned` is set once the plan is final.
-const newLive=()=>({row:null,body:null,raw:'',toolRows:new Map(),planBox:null,planned:false,thinking:null,thinkBox:null,stepThoughts:null,retrying:false,turnStart:null,tokensIn:0,tokensOut:0});
+// The reply being drawn. `toolRows` holds its rows by call id; `planned` is set once the plan is
+// final; `seen` counts its events, and the first `old` of them were there before this page was.
+// `sending`: the message is on its way, and the gateway hasn't said yet that it has it.
+const newLive=()=>({chat:'',id:'',sending:false,stopping:false,began:0,old:0,seen:0,row:null,body:null,raw:'',toolRows:new Map(),planBox:null,planned:false,thinking:null,thinkBox:null,stepThoughts:null,retrying:false,tokensIn:0,tokensOut:0});
 let live=newLive();
 let _liveRenderFrame=0;
 let _liveLastPaint=0;
@@ -2838,7 +3042,7 @@ function ensureLiveAssistant(){
   live.row=addAssistant();
   // Copy and Regenerate appear when the reply is finished: while it streamed
   // they looked ready, but Regenerate did nothing and Copy took half a reply.
-  live.row.classList.add('live');
+  live.row.classList.add('live'); keepThinkingLast();
   return live.row;
 }
 function ensureLiveBody(){
@@ -2884,6 +3088,13 @@ function completeStreamingMarkdown(src,final){
   if(open) return all.trimEnd()+open[1];
   return tail.split('$$').length%2?all:all.trimEnd()+'$$';
 }
+// What ended in the middle keeps the look it had on its way. Stopped in a bold word, a reply turned
+// into "**Day 2: Bel". A number in brackets is whole, though: only on its way can it become a link.
+function cutOff(said){ return completeStreamingMarkdown(said,/\]\s*$/.test(said)); }
+function closeLastLine(row){
+  const said=(row._rawParts||[]).at(-1), body=said&&[...row.querySelectorAll('.assistant-content > .msg-body')].at(-1);
+  if(body&&body.nextElementSibling?.matches('.msg-actions,.thinking-row')!==false) paintBlocks(body,mdBlocks(cutOff(shownText(said))));
+}
 // Only from the first block that changed. Drawing the whole reply again for every piece of text
 // threw away the reader's selection and any click on a code block's Copy, and made a long reply
 // slower with every line.
@@ -2900,8 +3111,8 @@ function paintLiveBody(final){
   if(!final&&!live.planned) addPlanBlock(planSteps(live.raw));
   const text=shownText(live.raw,final!==true);
   // Copy and Regenerate belong to text; a reply that has only called tools has none yet.
-  if(text.trim()) live.row.classList.remove('tool-only');
-  paintBlocks(live.body,mdBlocks(completeStreamingMarkdown(text,final===true)));
+  if(text.trim()){ live.row.classList.remove('tool-only'); clearThinking(); }
+  paintBlocks(live.body,mdBlocks(completeStreamingMarkdown(text,final===true),final!==true));
   live.body.classList.add('cursor'); scrollDown();
 }
 // Re-parsing and re-inserting the whole answer at 60fps is both wasteful and
@@ -2940,10 +3151,10 @@ function dropStep(){
   live.retrying=false; finishThinking(); dropLiveBody();
   const row=live.row, box=row&&thinkBoxOf(row), before=live.stepThoughts; live.stepThoughts=null;
   if(box&&before){
-    box._text.data=box._text.data.slice(0,before.length); box._ms=before.ms;
+    box._said=box._said.slice(0,before.length); paintThoughts(box); box._ms=before.ms;
     if(before.length) labelThinkBox(box); else box.remove();
   }
-  if(row&&!row.querySelector('.tool-row')&&row.querySelector('.assistant-content').children.length===2){ row.remove(); live.row=null; }
+  if(row&&[...row.querySelector('.assistant-content').children].every(el=>el.matches('.msg-actions,.thinking-row'))){ row.remove(); live.row=null; keepThinkingLast(); }
 }
 // The finished text of one step, live or saved, and the panels it asked for below it.
 function showAnswer(text){
@@ -2958,7 +3169,7 @@ function showAnswer(text){
 // model only once it is in memory, so "not listed yet" is loading and "listed, but silent" is
 // reading. Each label is something that is really going on (see `showThinking`'s old verbs:
 // "hello" was answered with "Reviewing…").
-const wait={phase:'',spec:'',since:0,timer:0,again:false,told:false,waitsFor:'',size:0};
+const wait={phase:'',spec:'',since:0,timer:0,again:false,told:false,waitsFor:'',size:0,chat:null,why:'',until:0};
 const LOAD_TIMES_KEY='cagentic_load_times';
 function loadTimes(){ try{ return JSON.parse(localStorage.getItem(LOAD_TIMES_KEY))||{}; }catch(e){ return {}; } }
 function noteLoadTime(spec,seconds){
@@ -2974,15 +3185,24 @@ function loadWaits(spec,why){
   return why==='engine'?'Starting '+(isBig(spec)?'Magnitude':'Ollama')
     :why==='room'?'Making room in memory'
     :why==='load'?'Waiting for another model to finish loading'
-    :why==='reply'?'Waiting for an answer to finish':'';
+    :why==='reply'?'Waiting for an answer to finish'
+    :why==='silent'?'Waiting for Ollama to answer':'';
 }
 function waitLabel(){
   if(wait.phase==='loading') return loadWaits(wait.spec,wait.waitsFor)
-    ||'Loading '+modelParts(wait.spec).title+' into memory'+(wait.size?' ('+fmtSize(wait.size)+')':'');
-  if(wait.phase==='reading') return wait.again?'Reading the result':'Reading your message';
+    ||'Loading '+modelTitle(wait.spec)+' into memory'+(wait.size?' ('+fmtSize(wait.size)+')':'');
+  if(wait.phase==='reading'&&!wait.again) return 'Reading your message';
+  if(wait.phase==='tool') return toolNow()?._tool.doing||'Working';
+  // The other chat's name as the list has it: it can get one meanwhile.
+  if(wait.phase==='line') return 'Waiting for the reply in \u201c'+plainTitle((state.chats.find(c=>c.id===wait.chat.id)||wait.chat).title)+'\u201d';
+  if(wait.phase==='pause') return 'Trying again';
   return 'Thinking';
 }
+function toolNow(){ return [...live.toolRows.values()].find(row=>row.classList.contains('pending')&&!row._asking); }
 function waitHint(seconds){
+  if(wait.phase==='loading'&&wait.waitsFor==='silent') return 'It is open but doesn’t react. If it stays like this, quit Ollama and start it again.';
+  if(wait.phase==='line'&&seconds>=4) return 'Models on this computer answer one chat after the other.';
+  if(wait.phase==='pause') return wait.why;
   if(wait.phase==='loading'&&seconds>=4) return seconds>=60&&!usualLoadTime(wait.spec)?'Large models can take a few minutes.':'The next messages won’t wait for this.';
   if(wait.phase==='reading'&&seconds>=12&&!wait.again) return getThread().querySelectorAll('.msg-row.user').length>1
     ?'It reads the whole chat before it answers.':'The first message takes longest: the model reads Cagentic’s instructions too.';
@@ -2990,22 +3210,35 @@ function waitHint(seconds){
 }
 function paintWait(){
   const row=live.thinking; if(!row) return;
-  const seconds=(Date.now()-wait.since)/1000, usual=wait.phase==='loading'?usualLoadTime(wait.spec):0;
+  const left=wait.phase==='pause'?Math.ceil((wait.until-Date.now())/1000):0;
+  if(wait.phase==='pause'&&left<1) return setWaitPhase('thinking');
+  const loads=wait.phase==='loading', seconds=(Date.now()-(loads&&loadSince(wait.spec)||wait.since))/1000, usual=loads?usualLoadTime(wait.spec):0;
+  if(loads) paintModelState();
   const label=row.querySelector('.thinking-label'), text=waitLabel();
-  if(label.textContent!==text){ label.textContent=text; const busy=$('#busyLabel'); if(busy) busy.textContent=text+'…'; }
-  row.querySelector('.thinking-timer').textContent=seconds<1?'':fmtSeconds(seconds*1000)+(usual>seconds?' of about '+fmtSeconds(usual*1000):'');
+  if(label.textContent!==text){
+    // A step that is done in a blink is not announced: with many of them the line flickered.
+    if(label.textContent&&wait.phase==='tool'&&Date.now()-wait.since<300) return;
+    label.textContent=text;
+    const busy=$('#busyLabel'); if(busy) busy.textContent=text+'…';
+  }
+  row.querySelector('.thinking-timer').textContent=left?'in '+fmtSeconds(left*1000):seconds<1?'':fmtSeconds(Math.floor(seconds)*1000)+(usual>seconds?' of about '+fmtSeconds(usual*1000):'');
+  // What a step is about: "Running a command", then the command.
+  const tool=wait.phase==='tool'&&toolNow(), about=row.querySelector('.thinking-about'), at=row.querySelector('.thinking-at');
+  const what=tool&&tool.querySelector('.tsum')?.textContent||'', step=tool&&tool._at?'\u00b7 '+tool._at:'';
+  if(about.textContent!==what) about.textContent=what;
+  if(at.textContent!==step) at.textContent=step;
   const hint=row.querySelector('.thinking-hint'), more=waitHint(seconds);
   if(hint.textContent!==more){ hint.textContent=more; if(more) scrollDown(); }
 }
 function setWaitPhase(phase,since){
   if(wait.phase===phase) return;
-  if(wait.phase==='loading') noteLoadTime(wait.spec,(Date.now()-wait.since)/1000);
-  wait.phase=phase; wait.since=since||Date.now();
+  if(wait.phase==='loading'&&phase) noteLoadTime(wait.spec,(clock()-wait.since)/1000); // '': stopped, or it failed
+  wait.phase=phase; wait.since=since||clock();
   paintWait(); paintModelState();
 }
 // What the last look at the engines says about the model being waited for.
 function syncWait(){
-  if(!wait.phase||wait.phase==='thinking'||wait.told) return;
+  if(!wait.phase||wait.phase==='thinking'||wait.phase==='tool'||wait.told) return;
   const row=memRow(wait.spec);
   if(row&&row.state==='loaded') setWaitPhase('reading');
   else if(memCan(wait.spec)&&mem.known) setWaitPhase('loading',memSince(wait.spec));
@@ -3014,34 +3247,55 @@ function syncWait(){
 // what the last look at the engines says: it knows of a load that waits for something else.
 function waitForModel(d){
   if(!live.thinking) return;
-  wait.told=true; wait.spec=d.model; wait.waitsFor=d.waits_for||''; wait.size=d.size||0;
-  setWaitPhase(d.state==='ready'?'reading':'loading'); paintWait();
+  if(wait.spec!==d.model) wait.since=clock(); // another one was chosen, and its load begins now
+  wait.told=true; wait.spec=d.model; wait.waitsFor=d.waits_for||''; wait.size=d.size||0; wait.chat={id:d.chat,title:d.title};
+  if(d.state==='ready') memHeard();
+  setWaitPhase(d.state==='queued'?'line':d.state!=='ready'?'loading':wait.again?'thinking':'reading'); paintWait(); paintModelState();
+}
+// A service that takes no more for the moment is asked again by itself, and this line counts down
+// to it. As notes in the chat, a long job would collect one for every pause.
+function waitForService(d){
+  wait.why=(d.text||'').replace(/ Trying again in [^.]*\.$/,''); wait.until=clock()+d.wait*1000;
+  setWaitPhase('pause'); paintWait();
 }
 function stopWaiting(){
   if(wait.timer){ clearInterval(wait.timer); wait.timer=0; }
   if(!wait.phase) return;
   setWaitPhase(''); wait.again=false;
 }
+/* The one line at the end of a reply that says what is going on, whenever nothing is being written
+   and nobody is asked anything. Its words change where they stand. There used to be three such
+   lines in three places, so while a reply used tools the text jumped up and down with them. */
+function statusLine(){
+  if(!live.thinking){
+    const t=live.thinking=document.createElement('div'); t.className='thinking-row';
+    t.setAttribute('role','status'); t.setAttribute('aria-live','polite');
+    // Before the first word it is where the reply will be: the mark, what is happening, for how
+    // long, and, once it takes a while, one line on why.
+    t.innerHTML=avatarHTML()+'<span class="thinking-text"><span class="thinking-main"><span class="thinking-label"></span><span class="thinking-about"></span><span class="thinking-at"></span><span class="thinking-timer" aria-hidden="true"></span></span><span class="thinking-hint"></span></span>';
+  }
+  keepThinkingLast(); clearInterval(wait.timer); wait.timer=setInterval(paintWait,250);
+}
+function showStatus(phase){ statusLine(); wait.again=true; setWaitPhase(phase); scrollDown(); }
 function showThinking(again){
-  const t=document.createElement('div'); t.className='thinking-row';
-  t.setAttribute('role','status'); t.setAttribute('aria-live','polite');
-  // In the reply's own column: the mark, what is happening, for how long, and, once it takes a
-  // while, one line on why.
-  t.innerHTML=avatarHTML()+'<span class="thinking-text"><span class="thinking-main"><span class="thinking-label"></span><span class="thinking-timer" aria-hidden="true"></span></span><span class="thinking-hint"></span></span>';
-  getThread().appendChild(t); scrollDown(); live.thinking=t;
-  if(!live.turnStart) live.turnStart=Date.now();
-  const spec=state.settings.model, row=memRow(spec);
-  wait.spec=spec; wait.again=!!again; wait.phase=''; wait.told=false; wait.waitsFor=''; wait.size=0;
+  statusLine(); scrollDown();
+  const spec=modelNamed(), row=memRow(spec);
+  wait.spec=spec; wait.again=!!again; wait.told=false; wait.waitsFor=''; wait.size=0;
   const local=spec&&!isCloudModel(spec)&&(!isBig(spec)||!mem.known||mem.big);
   if(local&&!isBig(spec)&&(ollamaOff()||mem.ollama==='starting')) wait.waitsFor='engine';
-  setWaitPhase(!local?'thinking':row&&row.state==='loaded'?'reading':'loading',local?memSince(spec):0);
-  clearInterval(wait.timer); wait.timer=setInterval(paintWait,250);
-  if(local) memPoll();
+  const phase=!local?'thinking':row&&row.state==='loaded'?'reading':'loading';
+  // After a step it goes on "thinking", also while it reads what came back: one word, one clock.
+  setWaitPhase(again&&phase==='reading'?'thinking':phase,local&&phase==='loading'?memSince(spec):0);
+  if(local&&!_drawing) memPoll();
 }
 function clearThinking(){ stopWaiting(); if(live.thinking){live.thinking.remove();live.thinking=null;} }
-// A note ("Compacting context…") is not the model answering. It used to
-// dismiss the indicator, so the slowest part of a turn showed nothing at all.
-function keepThinkingLast(){ if(live.thinking&&live.thinking.isConnected) getThread().appendChild(live.thinking); }
+// In the reply once there is one, in the column of its text.
+function keepThinkingLast(){
+  const t=live.thinking; if(!t) return;
+  const row=live.row&&live.row.isConnected?live.row:null;
+  t.classList.toggle('in-reply',!!row);
+  if(row) row.querySelector('.msg-actions.reply').before(t); else getThread().appendChild(t);
+}
 // What the line under a reply is for: which model wrote it, and how fast. The speed counts writing
 // only. It used to divide by the whole wait, loading included, so a 28 tokens/s model read
 // "↓7.3k ↑82 · 28.4s · 3 tok/s" the first time anyone tried it.
@@ -3071,17 +3325,28 @@ function placeStats(reply,stats){
 function handle(ev){
   const k=ev.kind, d=ev.data||{};
   if(k==='model'){ waitForModel(d); return; }
-  if(k==='ping') return;
-  // `context` is a measurement, not conversation: it arrives before the model has said
-  // anything and must not dismiss the thinking indicator.
-  if(k!=='user'&&k!=='context'&&k!=='info'&&k!=='warn'&&k!=='compact'&&k!=='chat_titled') clearThinking();
+  if(k==='answered'){
+    // In another window, if the card is still open here.
+    const box=[...getThread().querySelectorAll('.perm-box:not(.decided)')].find(b=>b._prompt===d.id);
+    if(box) box._answered(d.answer);
+    // The time it took to answer is not the step's, also for a page that comes later.
+    else if(wait.phase==='tool'){ wait.since=clock(); paintWait(); }
+    return;
+  }
+  if(!_drawing&&/^(?:delta|assistant|narration|thinking|tool_call)$/.test(k)) memHeard();
+  // The waiting line ends with the first word that can be seen (`paintLiveBody`), a card, or the
+  // reply. Everything else happens above it.
+  if(k==='assistant'||k==='narration'||k==='error'||k==='done') clearThinking();
   // Every step of a turn starts with one. After a tool has run, a local model reads the result for
   // seconds or minutes, and the screen showed nothing at all.
-  if(k==='context'&&state.busy&&!live.thinking&&live.row) showThinking(true);
+  if(k==='context'&&state.busy&&live.row&&wait.phase!=='thinking') showThinking(true);
   if(k!=='thinking'&&k!=='chat_titled') finishThinking();
   if(live.retrying&&!['info','warn','error','compact','chat_titled'].includes(k)) dropStep();
   if(k==='user'){
     if(d.id&&live.userRow) live.userRow._id=d.id;
+  } else if(k==='versions'){
+    const row=[...getThread().querySelectorAll('.msg-row.user')].find(el=>el._id===d.id);
+    if(row){ row._versions=d.versions; drawVersions(row); }
   } else if(k==='delta'){
     if(!live.body) ensureLiveBody();
     live.raw+=d.text||'';
@@ -3092,7 +3357,7 @@ function handle(ev){
     // left out here, and there after a reload.
     const txt=(d.text||'');
     showAnswer(txt);
-    if(state.voiceOut){ const p=plain(txt); if(p) speak(p); }
+    if(state.voiceOut&&!_drawing){ const p=plain(txt); if(p) speak(p); }
   } else if(k==='thinking'){
     liveThinking(d);
   } else if(k==='plan'){
@@ -3100,11 +3365,16 @@ function handle(ev){
   } else if(k==='tool_call'){
     // Text still open here was the call itself, written out by a model without tool support:
     // anything meant for the reader has arrived as `assistant` by now.
-    dropLiveBody(); addToolRow(d);
+    dropLiveBody(); addToolRow(d); showStatus('tool');
   } else if(k==='tool_result'){
     const row=toolRowFor(d); if(row) finishToolRow(row,d);
-  } else if(k==='permission'){ showPermission(d);
-  } else if(k==='question'){ showQuestion(d);
+    if(state.busy) showStatus(toolNow()?'tool':'thinking');
+    if(/_async$/.test(d.name)) lookBeside();
+  } else if(k==='tool_progress'){
+    // "Asking a helper" stood there for minutes, and nothing said whether it got anywhere.
+    const row=live.toolRows.get(d.id); if(row){ row._at=d.text; if(live.thinking) paintWait(); }
+  } else if(k==='permission'){ if('answer' in d) addPart(planCard(d.plan,d.answer==='yes')); else showPermission(d);
+  } else if(k==='question'){ showQuestion(d,'answer' in d);
   } else if(k==='context'){
     // Used to arrive as an `info` message reading "sending ~N tokens to <model>", which this
     // had to recognise by its wording to keep out of the transcript. It is a number now.
@@ -3120,7 +3390,9 @@ function handle(ev){
     // arrives; when that fails too, half an answer is better than none.
     if(d.restart){ live.retrying=true; finishThinking(); if(!live.thinking) showThinking(!!live.row); }
     else { live.retrying=false; settleLiveBody(); }
-    const note=addNote(d.text,{once:true});
+    if(d.wait){ waitForService(d); return scrollDown(); }
+    const see=[{label:'Choose one that can',keep:true,run:()=>toggleModelMenuSoon(0,()=>askAgain(note),true)}];
+    const note=addNote(d.text,{once:true,actions:d.topic==='unseen'?see:[]});
     if(note&&d.restart&&live.body) live.body.before(note);
     keepThinkingLast();
   } else if(k==='error'){
@@ -3131,9 +3403,10 @@ function handle(ev){
     // workspace, using the same renderer as fenced visual-output directives.
     renderWidget(d);
   } else if(k==='chat_titled'){
+    if(_drawing) return;   // the list this page got has the name it has by now
     // A new chat joins the sidebar as soon as its first message is sent, under its first words.
     // This comes again when the model has thought of a name, which can take as long as it loads.
-    const known=state.chats.find(c=>c.id===d.id);
+    const known=state.chats.find(c=>c.id===d.id); listsChanged();
     if(known) known.title=d.title;
     else state.chats.unshift({id:d.id,title:d.title,updated_at:Date.now()/1000,turns:1,project_id:d.project_id||''});
     if(d.id===state.currentId) setConversationTitle(d.title);
@@ -3148,24 +3421,30 @@ function handle(ev){
     const stats=statsRow(d.stats||{...(d.turn_usage||{}),cost:d.cost});
     if(stats) placeStats(live.row,stats);
     addEnding(d.ending);
-    live.turnStart=null;
+  } else if(k==='end'&&!d.undone){
+    settleLiveBody(); addEnding(d.ending);   // stopped in another window
   }
   scrollDown();
 }
 // Clipboard helper that survives a non-secure origin (the gateway is plain
 // http on localhost, where navigator.clipboard is available in Chrome but not
 // everywhere) — falls back to a hidden textarea + execCommand.
-function copyText(text){
+// *html* is the same text for a program that shows formatting. Word, a mail and Notion take that
+// one, and a table arrives as a table there, not as bars and dashes. An editor takes the text.
+function copyText(text,html){
   // Refused in some windows (no permission, or not in front), where the older way still works.
-  if(navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text).catch(()=>copyBySelection(text));
-  return copyBySelection(text);
+  if(!navigator.clipboard||!window.isSecureContext) return copyBySelection(text,html);
+  const as=(type,what)=>new Blob([what],{type}), both=html&&window.ClipboardItem&&navigator.clipboard.write;
+  return (both?navigator.clipboard.write([new ClipboardItem({'text/plain':as('text/plain',text),'text/html':as('text/html',html)})])
+    :navigator.clipboard.writeText(text)).catch(()=>copyBySelection(text,html));
 }
-function copyBySelection(text){
+function copyBySelection(text,html){
   return new Promise((resolve,reject)=>{
     try{
       const ta=document.createElement('textarea'), was=document.activeElement;
       ta.value=text; ta.setAttribute('readonly','');
       ta.style.cssText='position:fixed;top:-1000px;opacity:0';
+      if(html) ta.addEventListener('copy',e=>{ e.preventDefault(); e.stopPropagation(); e.clipboardData.setData('text/plain',text); e.clipboardData.setData('text/html',html); });
       document.body.appendChild(ta); ta.select();
       const ok=document.execCommand('copy');
       document.body.removeChild(ta); if(was) was.focus({preventScroll:true});
@@ -3173,6 +3452,36 @@ function copyBySelection(text){
     }catch(err){ reject(err); }
   });
 }
+// The page's HTML without what only this page knows: its classes, colours, buttons and boxes.
+function cleanHTML(...from){
+  const box=document.createElement('div'); box.append(...from);
+  box.querySelectorAll('input[type="checkbox"]').forEach(c=>c.replaceWith(c.checked?'\u2611 ':'\u2610 '));
+  box.querySelectorAll('button,svg,input,.cb-head,.sr-only,img:not([src^="http"])').forEach(el=>el.remove());
+  box.querySelectorAll('.user-message-text').forEach(el=>{ const p=document.createElement('p'); p.innerHTML=el.innerHTML.replace(/\n/g,'<br>'); el.replaceWith(p); });
+  box.querySelectorAll('*').forEach(el=>{
+    const side=el.style.textAlign;
+    for(const name of el.getAttributeNames()) if(!/^(href|src|alt|start|colspan|rowspan)$/.test(name)) el.removeAttribute(name);
+    if(el.matches('table')) el.style.borderCollapse='collapse';
+    else if(el.matches('th,td')) el.style.cssText='border:1px solid #999;padding:4px 8px;text-align:'+(side||'left');
+    else if(el.matches('pre,code')) el.style.cssText='font-family:Consolas,Menlo,monospace'+(el.matches('pre')?';white-space:pre-wrap':'');
+  });
+  box.querySelectorAll('div,span').forEach(el=>el.replaceWith(...el.childNodes));
+  return box.innerHTML;
+}
+function replyHTML(row){ return cleanHTML(...[...row.querySelectorAll('.msg-body')].flatMap(b=>[...b.cloneNode(true).childNodes])); }
+// Copied with the mouse, a sentence took the page's colours along: out of the dark look it arrived
+// in Word as white on black, and a code block brought its label and "Copy" with it.
+document.addEventListener('copy',e=>{
+  const sel=getSelection(); if(e.defaultPrevented||!sel.rangeCount||sel.isCollapsed||inUse(e.target)) return;
+  const range=sel.getRangeAt(0), inside=range.commonAncestorContainer, at=inside.nodeType===1?inside:inside.parentElement;
+  if(!log.contains(at)) return;
+  e.preventDefault(); e.clipboardData.setData('text/plain',sel.toString());
+  if(at.closest('pre')) return;   // code is text, and its lines would run together
+  // Half a list is a list too: what the selection stands in comes along, up to the message.
+  let part=range.cloneContents();
+  for(let el=at;el&&el!==log&&!el.matches('.msg-body,.msg-row,.j-thread');el=el.parentElement){ const shell=el.cloneNode(false); shell.append(part); part=shell; }
+  e.clipboardData.setData('text/html',cleanHTML(part));
+});
 function flashBtn(btn, done, revert){
   // Only the label changes. Setting the button's textContent wiped its icon,
   // so after one copy the button was a bare word for the rest of the session.
@@ -3223,6 +3532,9 @@ function speak(text){
   next();
 }
 let _speechRun=0;
+// The voice went on with the last reply after the next message was sent, another chat was opened or
+// Esc was pressed. Only switching the whole setting off ended it.
+function hush(){ _speechRun++; window.__jSpeak=false; if(window.speechSynthesis) speechSynthesis.cancel(); }
 function populateVoiceSelect(){
   const sel=$('#setVoice'); if(!sel) return;
   // Every voice, this device's language first. Only the English ones used to be listed, so
@@ -3240,7 +3552,7 @@ let recog=null, recognizing=false;
 let _dictationBase='', _dictationStart=0, _dictationEnd=0;
 function setVoiceInputState(active){
   recognizing=active; const mic=$('#micBtn'); mic.classList.toggle('listening',active); $('#cmdBox').classList.toggle('listening',active);
-  if(active) mic.title='Listening\u2026'; else if(mic.title==='Listening\u2026') mic.title='Voice input (Ctrl+M)';
+  if(active) mic.title='Listening\u2026'; else if(mic.title==='Listening\u2026') keyTitle(mic,'Voice input');
   document.body.classList.toggle('listening',active);
 }
 function announceVoiceError(message){
@@ -3248,6 +3560,13 @@ function announceVoiceError(message){
   // Say it where it can be seen: this used to change only a tooltip.
   toast(message,true);
   setTimeout(()=>{ if(status&&status.textContent===message) status.textContent=''; },3000);
+}
+// What to do about it. "Microphone access was denied." left everybody to find out where.
+function micNotAllowed(){
+  const where=!IS_DESKTOP?'in your browser, beside this page’s address'
+    :IS_MAC?'in System Settings, under Privacy & Security, Microphone'
+    :/Win/.test(navigator.platform)?'in Windows Settings, under Privacy & security, Microphone':'in your computer’s settings';
+  return 'Cagentic isn’t allowed to use the microphone. You can allow it '+where+'.';
 }
 if(!SR){
   // No speech engine in this window (some desktop web views have none). Say so
@@ -3261,8 +3580,8 @@ if(SR){
   recog.onend=()=>setVoiceInputState(false);
   recog.onerror=e=>{
     setVoiceInputState(false); if(e.error==='aborted') return;   // see dropDictation
-    announceVoiceError({'not-allowed':'Microphone access was denied.','audio-capture':'No microphone was found.','no-speech':'Nothing was heard. Try again.',
-      'service-not-allowed':'Voice input isn\u2019t available in this window.','network':'Voice input could not reach the speech service.'}[e.error]||'Voice input stopped. You can keep typing your draft.');
+    announceVoiceError({'not-allowed':micNotAllowed(),'audio-capture':'No microphone was found.','no-speech':'Nothing was heard. Try again.',
+      'service-not-allowed':'Voice input isn\u2019t available in this window.','network':'Voice input couldn’t reach the speech service.'}[e.error]||'Voice input stopped. You can keep typing.');
   };
   recog.onresult=e=>{
     let txt=''; for(let i=0;i<e.results.length;i++) txt+=e.results[i][0].transcript;
@@ -3281,7 +3600,7 @@ function toggleMic(){
     _dictationBase=input.value; _dictationStart=input.selectionStart??input.value.length; _dictationEnd=input.selectionEnd??_dictationStart;
     // It always listened for English, whatever the person speaks.
     recog.lang=navigator.language||'en-US';
-    try{ recog.start(); }catch(e){ setVoiceInputState(false); announceVoiceError('Voice input could not start. You can keep typing your draft.'); }
+    try{ recog.start(); }catch(e){ setVoiceInputState(false); announceVoiceError('Voice input couldn’t start. You can keep typing.'); }
   }
 }
 
@@ -3352,10 +3671,11 @@ function showCtx(e,chatId){
 let _newProjectForChat=null;
 function showNewProjectModal(forChat=null){
   _newProjectForChat=forChat||null;
-  $('#newProjectInput').value=''; $('#newProjectOk').disabled=true;
+  $('#newProjectInput').value=''; $('#newProjectOk').disabled=true; newProjectSays('');
   openDialog('#newProjectModal','#newProjectInput');
 }
 function closeNewProjectModal(){ closeDialog('#newProjectModal'); }
+function newProjectSays(wrong){ const p=$('#newProjectWrong'); p.textContent=wrong; p.hidden=!wrong; $('#newProjectWhat').hidden=!!wrong; }
 
 function showProjectCtx(e,projectId){
   if(_ctxToggles(e)) return;
@@ -3387,11 +3707,11 @@ document.addEventListener('click',e=>{
     const chatId=_ctxChatId, projId=_projCtxId;
     hideCtx(true);
     if(action==='delete'){ confirmDeleteChat(chatId); }
-    else if(action==='rename'){ showRename(chatId); }
+    else if(action==='rename'){ startNaming('chat',chatId); }
     else if(action==='project'){ showProjectPicker(chatId); }
     else if(action==='unfile'){ removeFromProject(chatId); }
     else if(action==='proj-new-chat'){ newChatInProject(projId); }
-    else if(action==='proj-rename'){ showRenameProject(projId); }
+    else if(action==='proj-rename'){ startNaming('project',projId); }
     else if(action==='proj-delete'){
       const p=state.projects.find(p=>p.id===projId);
       showConfirm('Its chats are kept and move back to Chats. The project\u2019s instructions are deleted.',async()=>{
@@ -3399,7 +3719,7 @@ document.addEventListener('click',e=>{
           const r=await api('/api/projects/delete',{id:projId});
           state.projects=r.projects; state.activeProjectId=null; renderSessions();
           toast('Project deleted');
-        }catch(e){ toast('The project could not be deleted. Try again.',true); }
+        }catch(e){ toast('Couldn’t delete the project. Try again.',true); }
       },{title:'Delete \u201c'+(p?p.name:'this project')+'\u201d?',ok:'Delete project'});
     }
     else if(action==='proj-config'){ showProjectConfig(projId); }
@@ -3421,7 +3741,7 @@ $('#ctxMenu').addEventListener('focusout',e=>{
 
 function confirmDeleteChat(chatId){
   const c=state.chats.find(c=>c.id===chatId), name=c?plainTitle(c.title):'';
-  showConfirm('It will be removed from this computer, along with the copies of files you attached to it. This can\u2019t be undone.',()=>deleteChat(chatId),
+  showConfirm('The chat and the files you attached to it are deleted. The daily backups keep a copy for up to 7 days.',()=>deleteChat(chatId),
     {title:name?'Delete \u201c'+name+'\u201d?':'Delete chat?',ok:'Delete chat'});
 }
 async function removeFromProject(chatId){
@@ -3429,7 +3749,7 @@ async function removeFromProject(chatId){
   try{
     const r=await api('/api/projects/remove_chat',{project_id:c.project_id,chat_id:chatId});
     state.projects=r.projects; state.chats=r.chats; renderSessions(); toast('Moved back to Chats');
-  }catch(e){ toast(e.message||'The chat could not be moved.',true); }
+  }catch(e){ toast(e.message||'Couldn’t move the chat. Try again.',true); }
 }
 // A project had no way to start a chat inside it: you made a chat, then filed it.
 async function newChatInProject(projectId){
@@ -3438,11 +3758,20 @@ async function newChatInProject(projectId){
   if(!p||!await newChat()) return;
   try{
     const r=await api('/api/projects/add_chat',{project_id:projectId,chat_id:state.currentId});
-    state.projects=r.projects; state.chats=r.chats;
+    state.projects=r.projects; state.chats=r.chats; state.startedIn=projectId;
     state._openProjectsRoot=true; state._openProjects.add(projectId);
-    renderSessions(); toast('New chat in '+p.name);
-  }catch(e){ toast(e.message||'The chat could not be added to the project.',true); }
+    renderSessions(); if(log.querySelector('.j-empty')) showEmpty();
+  }catch(e){ toast(e.message||'Couldn’t add the chat to the project. Try again.',true); }
 }
+$('#sessionList').addEventListener('scroll',e=>$('#sessionsPanel').classList.toggle('scrolled',e.target.scrollTop>0),{passive:true});
+// A name that doesn't fit is shown whole when the pointer rests on it, with what its mark means: that
+// one makes room for the row's buttons just then. The others need no label.
+$('#sessionList').addEventListener('pointerover',e=>{
+  const name=e.target.closest('.ci-title,.sg-name'); if(!name) return;
+  const mark=name.closest('.chat-item-j,.sess-group-head')?.querySelector('.chat-mark');
+  const says=[name.scrollWidth>name.clientWidth?name.textContent:'',mark?mark.title:''].filter(Boolean).join('\n');
+  if(says) name.title=says; else name.removeAttribute('title');
+},{passive:true});
 // Right-click is what a desktop app's sidebar rows are expected to answer to.
 $('#sessionList').addEventListener('contextmenu',e=>{
   const chat=e.target.closest('.chat-item-j'), head=e.target.closest('.sess-group-head');
@@ -3453,46 +3782,68 @@ $('#sessionList').addEventListener('contextmenu',e=>{
   if(chat) showCtx(at,chat.dataset.id); else showProjectCtx(at,head.dataset.project);
 });
 
-// ---- RENAME MODAL -----------------------------------------------------------
-let _renameId=null;
-let _renameMode='chat'; // 'chat' or 'project'
-function showRename(chatId){
-  _renameId=chatId; _renameMode='chat';
-  const c=state.chats.find(c=>c.id===chatId);
-  askNewName('Rename chat',c?plainTitle(c.title):'');
+// ---- RENAME -------------------------------------------------------------------
+// A name turns into a field where it stands: with a double click, F2, or Rename in a menu. It took a
+// window over the whole app to change three words. Enter or a click elsewhere keeps what was
+// typed, Esc keeps the old name.
+let _naming=null;   // {kind,id,was,field,head}
+const _named=n=>(n.kind==='chat'?state.chats:state.projects).find(it=>it.id===n.id);
+function nameRow(n){
+  return [...document.querySelectorAll('#sessionList '+(n.kind==='chat'?'.chat-item-j':'.sess-project'))].find(row=>(n.kind==='chat'?row.dataset.id:row.dataset.project)===n.id);
 }
-function showRenameProject(projectId){
-  _renameId=projectId; _renameMode='project';
-  const p=state.projects.find(p=>p.id===projectId);
-  askNewName('Rename project',p?p.name:'');
+// `head` is the title at the top, for the open chat. Otherwise it is the row in the sidebar.
+function startNaming(kind,id,head=false){
+  endNaming(true);
+  const n={kind,id,head:head&&!!$('#conversationTitle').offsetParent}, it=_named(n); if(!it) return;
+  n.was=kind==='chat'?plainTitle(it.title):it.name;
+  const field=n.field=document.createElement('input');
+  Object.assign(field,{type:'text',className:'name-field',value:n.was,autocomplete:'off',spellcheck:false});
+  field.setAttribute('aria-label',kind==='chat'?'Name of this chat':'Name of this project');
+  field.addEventListener('keydown',e=>{
+    if(e.isComposing) return;
+    if(!e.ctrlKey&&!e.metaKey) e.stopPropagation();   // around the field these keys mean something else
+    if(e.key==='Enter'||e.key==='Escape'){ e.preventDefault(); endNaming(e.key==='Enter',true); }
+  });
+  field.addEventListener('blur',()=>{ if(_naming===n&&!n.moving) endNaming(true); });
+  // The list may be folded away or closed, as when F2 is pressed in the chat of a narrow window.
+  if(!n.head&&!nameRow(n)){ openSessions(); _listedChat=''; renderSessions(); }
+  _naming=n; if(!placeNaming()) _naming=null; else field.select();
 }
-// The old name is selected, so typing replaces it.
-function askNewName(title,name){
-  $('#renameTitle').textContent=title; $('#renameInput').value=name; $('#renameOk').disabled=!name.trim();
-  openDialog('#renameModal','#renameInput'); $('#renameInput').select();
+function placeNaming(){
+  const n=_naming, host=n.head?$('.conversation-heading'):nameRow(n); if(!host) return false;
+  host.classList.add('naming');
+  if(n.kind==='project') host.querySelector('.sg-disclosure').after(n.field); else if(n.head) host.append(n.field); else host.prepend(n.field);
+  n.field.focus({preventScroll:n.head});
+  return true;
 }
-function closeRename(){ closeDialog('#renameModal'); _renameId=null; _renameMode='chat'; }
-$('#renameClose').onclick=closeRename;
-$('#renameCancel').onclick=closeRename;
-$('#renameOk').onclick=async()=>{
-  const val=$('#renameInput').value.trim(); if(!val||!_renameId) return;
+async function endNaming(keep,byKey=false){
+  const n=_naming; if(!n) return;
+  _naming=null; n.field.closest('.naming')?.classList.remove('naming'); n.field.remove();
+  const name=n.field.value.trim(), it=_named(n), key=n.kind==='chat'?'title':'name', before=it&&it[key];
+  const show=value=>{ const now=_named(n); if(now) now[key]=value; listsChanged(); if(n.kind==='chat'&&n.id===state.currentId) setConversationTitle(value); renderSessions(); };
+  const changed=keep&&it&&name&&name!==n.was;
+  // The new name stands there at once, not after the old one has flashed up again.
+  if(changed) show(name);
+  if(byKey) (n.head?input:nameRow(n)?.querySelector('.ci-title,.sg-disclosure')||input).focus({preventScroll:true});
+  if(!changed) return;
   try{
-    if(_renameMode==='project'){
-      const r=await api('/api/projects/rename',{id:_renameId,name:val});
-      state.projects=r.projects;
-    } else {
-      const r=await api('/api/chats/rename',{id:_renameId,title:val});
-      state.chats=r.chats;
-      if(_renameId===state.currentId) setConversationTitle(val);
-    }
-    renderSessions(); closeRename();
-  }catch(e){ toast(e.status?e.message:'The new name could not be saved. Try again.',true); }
-};
-$('#renameInput').addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.isComposing) $('#renameOk').click(); });
-// Without a name these buttons did nothing and didn't say why.
-$('#renameInput').addEventListener('input',e=>{ $('#renameOk').disabled=!e.target.value.trim(); });
-$('#newProjectInput').addEventListener('input',e=>{ $('#newProjectOk').disabled=!e.target.value.trim(); });
-$('#renameModal').addEventListener('click',e=>{ if(e.target.id==='renameModal') closeRename(); });
+    await api('/api/'+n.kind+'s/rename',{id:n.id,[key]:name});
+    // A double click also opens the chat, and its answer can still bring the old name.
+    if((_named(n)||{[key]:name})[key]!==name) show(name);
+  }catch(e){ show(before); toast(e.status?e.message:'Couldn’t save the new name. Try again.',true); }
+}
+$('#sessionList').addEventListener('dblclick',e=>{
+  const row=e.target.closest('.ci-title')&&e.target.closest('.chat-item-j');
+  if(row&&row.dataset.id) startNaming('chat',row.dataset.id);
+});
+// F2, on whatever has the focus in the sidebar and otherwise on the open chat.
+function nameByKey(){
+  const at=document.activeElement, chat=at.closest('.chat-item-j'), project=at.closest('.sess-project');
+  if(chat&&chat.dataset.id) startNaming('chat',chat.dataset.id);
+  else if(project) startNaming('project',project.dataset.project);
+  else if(state.chats.some(c=>c.id===state.currentId)) startNaming('chat',state.currentId,true);
+}
+$('#newProjectInput').addEventListener('input',e=>{ $('#newProjectOk').disabled=!e.target.value.trim(); newProjectSays(''); });
 $('#newProjectModal').addEventListener('click',e=>{ if(e.target.id==='newProjectModal') closeNewProjectModal(); });
 
 // ---- PROJECT PICKER MODAL ---------------------------------------------------
@@ -3505,12 +3856,12 @@ async function showProjectPicker(chatId){
   if(!state.projects.length){
      body.innerHTML='<div class="empty-hint md">No projects yet. Create one below.</div>';
   } else {
-    state.projects.forEach(p=>{
+    projectsInOrder().forEach(p=>{
       const d=document.createElement('button');
       d.type='button';
       d.className='proj-item-j';
       const here=!!chat&&chat.project_id===p.id;
-      d.innerHTML='<span class="proj-dot" style="background:'+esc(p.color)+'"></span><span class="proj-name">'+esc(p.name)+'</span>'+
+      d.innerHTML='<svg class="ico sm" aria-hidden="true"><use href="#i-folder"/></svg><span class="proj-name">'+esc(p.name)+'</span>'+
         (here?'<svg class="ico sm proj-here" aria-hidden="true"><use href="#i-check"/></svg><span class="sr-only">Current project</span>':'');
       if(here) d.setAttribute('aria-current','true');
       d.onclick=async()=>{
@@ -3522,7 +3873,7 @@ async function showProjectPicker(chatId){
           // into a collapsed group, which looked like it had been deleted.
           state._openProjectsRoot=true; state._openProjects.add(p.id);
           renderSessions(); closeProjectPicker(); toast('Moved to '+p.name);
-        }catch(e){ toast(e.message||'The chat could not be moved.',true); }
+        }catch(e){ toast(e.message||'Couldn’t move the chat. Try again.',true); }
       };
       body.appendChild(d);
     });
@@ -3533,6 +3884,10 @@ function closeProjectPicker(){ closeDialog('#projectModal'); _projPickChatId=nul
 $('#projectModalClose').onclick=closeProjectPicker;
 $('#projectModalCancel').onclick=closeProjectPicker;
 $('#projectModal').addEventListener('click',e=>{ if(e.target.id==='projectModal') closeProjectPicker(); });
+$('#projectModalBody').addEventListener('keydown',e=>{
+  const step={ArrowDown:1,ArrowUp:-1}[e.key], rows=[...e.currentTarget.querySelectorAll('.proj-item-j')], at=rows.indexOf(e.target);
+  if(step&&at>=0){ e.preventDefault(); rows[(at+step+rows.length)%rows.length].focus(); }
+});
 $('#projectModalNewBtn').onclick=()=>{
   const chatId=_projPickChatId;
   closeProjectPicker();
@@ -3540,36 +3895,62 @@ $('#projectModalNewBtn').onclick=()=>{
 };
 
 // ---- PROJECT CONFIG MODAL ---------------------------------------------------
-let _projConfigId=null;
+// Saved while it is written, as in Settings. Esc, Cancel and the x threw it away without a word,
+// and it is the longest text anybody writes outside a chat.
+let _projConfigId=null, _projTimer=null, _projLine=Promise.resolve(), _projStatusTimer=null;
+const _projUnsaved=new Map();  // what couldn't be saved is there again the next time it is opened
+function projStatus(text,isErr){
+  const el=$('#projConfigStatus'); clearTimeout(_projStatusTimer);
+  el.textContent=text||''; el.classList.toggle('error',!!isErr);
+  if(text==='Saved') _projStatusTimer=setTimeout(()=>{ el.textContent=''; },1800);
+}
 function showProjectConfig(projectId){
-  _projConfigId=projectId;
-  const p=state.projects.find(p=>p.id===projectId);
-  $('#projConfigPrompt').value=p?(p.system_prompt||''):'';
-  $('#projConfigContext').value=p?(p.context||''):'';
+  const p=state.projects.find(p=>p.id===projectId); if(!p) return;
+  const has=_projUnsaved.get(projectId)||p;
+  _projConfigId=projectId; projStatus('');
+  $('#projConfigName').value=has.name||'';
+  $('#projConfigPrompt').value=has.system_prompt||'';
+  $('#projConfigContext').value=has.context||'';
   openDialog('#projConfigModal','#projConfigPrompt');
 }
-function closeProjectConfig(){ closeDialog('#projConfigModal'); _projConfigId=null; }
+function saveProjectConfig(){
+  clearTimeout(_projTimer); _projTimer=null;
+  const id=_projConfigId, p=state.projects.find(p=>p.id===id); if(!p) return;
+  const now={name:$('#projConfigName').value.trim()||p.name,system_prompt:$('#projConfigPrompt').value,context:$('#projConfigContext').value};
+  if(!_projUnsaved.has(id)&&now.name===p.name&&now.system_prompt===(p.system_prompt||'')&&now.context===(p.context||'')) return;
+  _projUnsaved.set(id,now); projStatus('Saving\u2026');
+  // One after the other, or an older text could be the last to arrive.
+  _projLine=_projLine.then(async()=>{
+    const open=()=>_projConfigId===id;
+    try{
+      const r=await api('/api/projects/config',{id,...now});
+      state.projects=r.projects; if(_projUnsaved.get(id)===now) _projUnsaved.delete(id);
+      renderSessions(); if(log.querySelector('.j-empty')) showEmpty();
+      if(r.name_taken){ if(open()) projStatus(r.name_taken,true); else toast(r.name_taken+' The other changes are saved.',true); }
+      else if(open()&&!_projUnsaved.has(id)) projStatus('Saved');
+    }catch(e){
+      const why=(e&&e.message)||'Try again.';
+      if(open()) projStatus('Not saved. '+why,true);
+      else toast('The settings of \u201c'+p.name+'\u201d are not saved. '+why,true,{label:'Open',run:()=>showProjectConfig(id)});
+    }
+  });
+}
+function closeProjectConfig(){ saveProjectConfig(); closeDialog('#projConfigModal'); _projConfigId=null; }
 $('#projConfigClose').onclick=closeProjectConfig;
-$('#projConfigCancel').onclick=closeProjectConfig;
-$('#projConfigModal').addEventListener('click',e=>{
-  if(e.target.id!=='projConfigModal') return;
-  // Clicking beside it closes a dialog, but not over instructions that aren't saved yet.
-  const p=state.projects.find(p=>p.id===_projConfigId)||{};
-  if($('#projConfigPrompt').value===(p.system_prompt||'')&&$('#projConfigContext').value===(p.context||'')) closeProjectConfig();
-});
-$('#projConfigSave').onclick=async()=>{
-  if(!_projConfigId) return;
-  try{
-    const r=await api('/api/projects/config',{
-      id:_projConfigId,
-      system_prompt:$('#projConfigPrompt').value,
-      context:$('#projConfigContext').value
-    });
-    state.projects=r.projects; closeProjectConfig(); toast('Project settings saved');
-  }catch(e){ toast(e.status?e.message:'The project settings could not be saved. Try again.',true); }
-};
+$('#projConfigModal').addEventListener('click',e=>{ if(e.target.id==='projConfigModal') closeProjectConfig(); });
+$('#projConfigModal').addEventListener('input',()=>{ clearTimeout(_projTimer); _projTimer=setTimeout(saveProjectConfig,900); });
+$('#projConfigModal').addEventListener('change',saveProjectConfig);
+$('#projConfigName').addEventListener('blur',e=>{ const p=state.projects.find(p=>p.id===_projConfigId); if(p&&!e.target.value.trim()) e.target.value=p.name; });
+$('#projConfigName').addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.isComposing){ e.preventDefault(); $('#projConfigPrompt').focus(); } });
 
 // ---- SESSIONS ---------------------------------------------------------------
+// By the last message in one of their chats, as the chats themselves. A project went up when it was
+// renamed or a chat was moved, and stayed where it was when it was used.
+function projectsInOrder(){
+  const last={}; state.chats.forEach(c=>{ last[c.project_id]=Math.max(last[c.project_id]||0,c.updated_at||0); });
+  const at=p=>Math.max(p.created_at||0,last[p.id]||0);
+  return [...state.projects].sort((a,b)=>at(b)-at(a));
+}
 function plainTitle(t){ return String(t||'').replace(/[*_`#]+/g,'').replace(/\s+/g,' ').trim(); }
 function currentTitle(){ const c=state.chats.find(c=>c.id===state.currentId); return c?c.title:'New Chat'; }
 function setConversationTitle(value){
@@ -3577,9 +3958,18 @@ function setConversationTitle(value){
   // "untitled" is the stored placeholder until a title is written; the list
   // already maps it, the header showed it raw while the first reply streamed.
   if(/^(new chat|untitled)$/i.test(title)) title='New chat';
+  if(_naming&&_naming.head&&_naming.id!==state.currentId) endNaming(true);
   const heading=$('#conversationTitle'); if(heading) heading.textContent=title;
+  paintProject();
   document.title=title==='New chat'?'Cagentic':title+' · Cagentic';
 }
+// "House move /" before the title. The project was named only in the sidebar, and there only while
+// it was open.
+function paintProject(){
+  const p=projectHere(), at=$('#conversationProject'); at.hidden=!p; if(!p) return;
+  at.firstElementChild.textContent=p.name; at.title='Project settings of \u201c'+p.name+'\u201d'; at.setAttribute('aria-label',at.title);
+}
+$('#conversationProject').onclick=()=>{ const p=projectHere(); if(p) showProjectConfig(p.id); };
 // Search takes capitals, accents and the dot on an i as the same letter, and finds words in any
 // order (sessions.fold and sessions.search); what is marked follows the same rule.
 function foldText(text){ return String(text||'').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g,'').replace(/\u0131/g,'i'); }
@@ -3615,7 +4005,11 @@ function wireDisclosure(el,isOpen,label,focusKey,onToggle){
 let _listDay='';   // the day "Today" stood for when the list was drawn
 let _listedChat='';   // the chat whose row was last brought into view
 function renderSessions(){
-  const list=$('#sessionList'); if(!list) return; list.innerHTML='';
+  const list=$('#sessionList'); if(!list) return;
+  // The list is drawn anew while a name in it is being typed, say when a title arrives.
+  const naming=_naming&&!_naming.head?_naming:null, typed=naming&&[naming.field.selectionStart,naming.field.selectionEnd];
+  if(naming) naming.moving=true;
+  list.innerHTML='';
   _listDay=new Date().toDateString();
   // Opening a chat shows where it is, also from the search: its project opens and its row comes
   // into view. Once per chat, so the project can be closed again.
@@ -3630,6 +4024,7 @@ function renderSessions(){
   // A chat whose project was deleted still carries that id; it belongs under
   // Chats again rather than nowhere.
   const unaffiliated=state.chats.filter(c=>!c.project_id||!projChats[c.project_id]);
+  const projects=projectsInOrder(), started=here?null:projectHere();
   const icon=(name,cls)=>'<svg class="ico '+cls+'" aria-hidden="true"><use href="#'+name+'"/></svg>';
   const section=(name,key,open,toggle,extra)=>{
     const group=document.createElement('div'); group.className='sess-group';
@@ -3638,6 +4033,7 @@ function renderSessions(){
     const body=document.createElement('div'); body.id=key+'Body'; body.className='sess-group-chats'+(open?' open':'');
     wireDisclosure(head.querySelector('.sg-disclosure'),open,name.toLowerCase(),key+'-root',()=>{ toggle(); renderSessions(); });
     head.querySelector('.sg-disclosure').setAttribute('aria-controls',body.id);
+    head._chats=open?[]:key==='chats'?unaffiliated:Object.values(projChats).flat();
     group.append(head,body); list.appendChild(group);
     return {head,body};
   };
@@ -3653,11 +4049,11 @@ function renderSessions(){
     const {head,body}=section('Projects','projects',state._openProjectsRoot,()=>{ state._openProjectsRoot=!state._openProjectsRoot; },
       '<button class="sg-add" type="button" title="New project" aria-label="New project">'+icon('i-plus','sm')+'</button>');
     head.querySelector('.sg-add').onclick=e=>{ e.stopPropagation(); showNewProjectModal(); };
-    state.projects.forEach((p,projectIndex)=>{
-      const chats=projChats[p.id]||[], isOpen=state._openProjects.has(p.id), name=esc(p.name);
+    projects.forEach((p,projectIndex)=>{
+      const chats=projChats[p.id], isOpen=state._openProjects.has(p.id), name=esc(p.name);
       const pHead=document.createElement('div'); pHead.className='sess-group-head sess-project'+(isOpen?' open':'');
-      pHead.dataset.project=p.id;
-      pHead.innerHTML='<button class="sg-disclosure" type="button">'+icon('i-folder','sg-folder')+'<span class="sg-name" title="'+name+'">'+name+'</span>'+icon('i-chevron-right','sm sg-caret')+'</button>'+
+      pHead.dataset.project=p.id; pHead._chats=isOpen?[]:chats;
+      pHead.innerHTML='<button class="sg-disclosure" type="button">'+icon('i-folder','sg-folder')+'<span class="sg-name">'+name+'</span>'+icon('i-chevron-right','sm sg-caret')+'</button>'+
         '<button class="sg-new" type="button" title="New chat in this project" aria-label="New chat in '+name+'">'+icon('i-plus','sm')+'</button>'+
         '<button class="sg-menu" type="button" title="Project menu" aria-label="Open menu for '+name+'" aria-haspopup="menu" aria-expanded="false">'+icon('i-more','sm')+'</button>';
       wireDisclosure(pHead.querySelector('.sg-disclosure'),isOpen,p.name,'project-'+p.id,()=>{
@@ -3669,8 +4065,9 @@ function renderSessions(){
       const pBody=document.createElement('div'); pBody.id='projectChats'+projectIndex;
       pBody.className='sess-group-chats sess-in-project'+(isOpen?' open':'');
       pHead.querySelector('.sg-disclosure').setAttribute('aria-controls',pBody.id);
+      if(p===started) pBody.innerHTML='<div class="chat-item-j active" aria-current="page"><span class="ci-title">New chat</span></div>';
       chats.forEach(c=>{ pBody.appendChild(makeChatItem(c)); });
-      if(!chats.length) pBody.innerHTML='<div class="empty-hint">No chats yet</div>';
+      if(!pBody.childElementCount) pBody.innerHTML='<div class="empty-hint">No chats yet</div>';
       body.append(pHead,pBody);
     });
     chatBody=section('Chats','chats',state._openUnaffiliated!==false,()=>{ state._openUnaffiliated=state._openUnaffiliated===false; }).body;
@@ -3684,15 +4081,123 @@ function renderSessions(){
     [...unaffiliated].sort((a,b)=>(b.updated_at||0)-(a.updated_at||0)).forEach(c=>{
       const label=chatDateBucket(c.updated_at);
       if(label!==bucket){
+        // "Chats" with "Today" right under it was two headings for one list.
+        if(bucket||label!=='Today'||chatBody===list){
+          const head=document.createElement('div'); head.className='sess-date'; head.textContent=label;
+          chatBody.appendChild(head);
+        }
         bucket=label;
-        const head=document.createElement('div'); head.className='sess-date'; head.textContent=label;
-        chatBody.appendChild(head);
       }
       chatBody.appendChild(makeChatItem(c));
     });
   }
   if(found) list.querySelector('.chat-item-j.active')?.scrollIntoView({block:'nearest'});
+  if(naming){ if(placeNaming()) naming.field.setSelectionRange(...typed); else _naming=null; naming.moving=false; }
+  paintProject(); saveFolds(); paintMarks(); watchChats();
 }
+// ---- THE OTHER CHATS ----------------------------------------------------------
+// A reply goes on when its chat is left. The list says in which chat one is being written, which one
+// waits for the person, and where one has come that nobody has seen yet. Of several chats that are
+// folded away, the row over them says what needs the person most.
+const MARKS={waiting:'Waiting for you',answering:'Writing a reply',new:'New reply',helping:'A helper is at work'};
+function markOf(chats){ return Object.keys(MARKS).find(m=>chats.some(c=>c.mark===m&&c.id!==state.currentId))||''; }
+function setMark(button,mark){
+  const old=button.parentElement.querySelector(':scope > .chat-mark');
+  if((old?old.dataset.mark:'')===mark) return;
+  if(old) old.remove(); else button._name=button.getAttribute('aria-label')||button.textContent;
+  button.setAttribute('aria-label',button._name+(mark?', '+MARKS[mark].toLowerCase():''));
+  if(!mark) return;
+  const el=document.createElement('span'); el.className='chat-mark '+mark; el.dataset.mark=mark; el.title=MARKS[mark];
+  button.after(el);
+}
+// Said once, and not of a question that was on the screen when its chat was left.
+const _waitsKnown=new Set();
+function tellWaiting(){
+  state.chats.forEach(c=>{
+    if(c.mark!=='waiting'){ _waitsKnown.delete(c.id); return; }
+    if(c.id===state.currentId||_waitsKnown.has(c.id)) return;
+    _waitsKnown.add(c.id);
+    toast('\u201c'+plainTitle(c.title)+'\u201d is waiting for you.',false,{label:'Open',run:()=>loadChat(c.id)});
+  });
+}
+function paintMarks(){
+  const list=$('#sessionList'), known=new Map(state.chats.map(c=>[c.id,c])); tellWaiting();
+  list.querySelectorAll('.chat-item-j[data-id]').forEach(row=>{ const c=known.get(row.dataset.id); if(c) setMark(row.querySelector('.ci-title'),markOf([c])); });
+  list.querySelectorAll('.sess-group-head').forEach(head=>setMark(head.querySelector('.sg-disclosure'),markOf(head._chats)));
+  // With the sidebar away, the button that brings it back says it, where somebody is needed.
+  const mark=markOf(state.chats), show=$('#logsBtn'), news=mark==='waiting'?', a chat is waiting for you':mark==='new'?', there is a new reply':'';
+  show.dataset.mark=news?mark:''; show.setAttribute('aria-label','Show or hide the sidebar'+news);
+}
+// One small request for all of them, and only while something goes on in one that isn't shown.
+let _chatsTimer=0, _chatLeft=false;
+const goesOn=mark=>mark==='waiting'||mark==='answering', turns=mark=>goesOn(mark)||mark==='helping';
+function watchChats(){
+  clearTimeout(_chatsTimer);
+  if(_chatLeft||state.chats.some(c=>c.id!==state.currentId&&turns(c.mark))||waitingElsewhere().length) _chatsTimer=setTimeout(lookAtChats,document.hidden?10000:1500);
+}
+// A message waits for the reply before it in its own chat, also when that one has been left: it goes
+// out from here then. It used to be back in the box when the chat was opened again.
+function waitingElsewhere(){
+  return Object.entries(_drafts()).filter(([chat])=>chat!=='new'&&chat!==_draftKey)
+    .map(([chat,kept])=>({chat,...(_draftOf(kept).queue[0]||{held:true})})).filter(q=>!q.held);
+}
+const _goingOut=new Set();
+async function sendElsewhere(q){
+  const mine=_waitingOf(q), shown={chat:q.chat,empty:false};
+  if(!q.id||_goingOut.has(q.id)||[..._underway.values()].some(([at])=>at.chat===q.chat)) return;
+  _goingOut.add(q.id);
+  let res=null, no={}, refused='';
+  const ctrl=new AbortController();
+  try{
+    res=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:mine.message,reply:q.id,chat:q.chat,away:true}),signal:ctrl.signal});
+    if(!res.ok) no=await res.json().catch(()=>({}));
+    // The reply goes on without a reader. Its first event says that the message was taken.
+    else await readSSE(res,ev=>{ if(ev.kind==='error'&&ev.data.refused) refused=ev.data.text; ctrl.abort(); });
+  }catch(e){}
+  _goingOut.delete(q.id); _chatLeft=true;
+  if(!res||no.code==='busy') return;
+  if(no.code==='held') changeWaiting(q,w=>({...w,held:true}));   // for the box, once the chat is opened
+  else if(no.code==='gone') forgetDraft(q.chat);
+  else if(res.status!==403){
+    changeWaiting(q,()=>null);
+    if(refused||(!res.ok&&no.code!=='sent')) await notSent(shown,mine.message,mine.presentation,refused||no.error||'');
+  }
+}
+// Only when the message was taken, or a page that is closed just then would lose it.
+function changeWaiting({chat,id},change){
+  if(chat===_draftKey){ _queue=_queue.filter(q=>q.id!==id||change(q)); saveDraft(); renderQueue(); syncHint(); return; }
+  const all=_drafts(), draft=_draftOf(all[chat]);
+  draft.queue=draft.queue.map(q=>q.id===id?change(q):q).filter(Boolean);
+  if(draft.text||draft.files.length||draft.queue.length) all[chat]=draft; else delete all[chat];
+  _keepDrafts(all);
+}
+async function lookAtChats(){
+  _chatLeft=false;
+  let marks; try{ marks=(await api('/api/chats/marks',undefined,8000)).marks; }catch(e){ _chatsTimer=setTimeout(lookAtChats,10000); return; }
+  // One that was left with its first message has just joined the list; one that is done has another
+  // name and another place in it.
+  let changed=Object.keys(marks).some(id=>id!==state.currentId&&goesOn(marks[id])&&!state.chats.some(c=>c.id===id));
+  state.chats.forEach(c=>{
+    const was=c.mark; c.mark=marks[c.id]||'';
+    if(c.id!==state.currentId&&was!==c.mark&&turns(was)&&!goesOn(c.mark)) changed=true;
+  });
+  await Promise.all(waitingElsewhere().filter(q=>!goesOn(marks[q.chat])).map(sendElsewhere));
+  if(changed) await refreshChats(); else paintMarks();
+  watchChats();
+}
+// What is folded away stays so after a restart.
+let _folds='';
+function saveFolds(){
+  const now=JSON.stringify({open:[...state._openProjects].filter(id=>state.projects.some(p=>p.id===id)),projects:state._openProjectsRoot,chats:state._openUnaffiliated});
+  if(now!==_folds) try{ localStorage.setItem('cagentic_folds',_folds=now); }catch(e){}
+}
+function loadFolds(){
+  try{
+    const f=JSON.parse(localStorage.getItem('cagentic_folds')||'null'); if(!f) return;
+    state._openProjects=new Set(Array.isArray(f.open)?f.open:[]); state._openProjectsRoot=f.projects!==false; state._openUnaffiliated=f.chats!==false;
+  }catch(e){}
+}
+loadFolds();
 // The app speaks English on every computer, so its weekdays and months do too: on a German Windows
 // the list read "Yesterday", "Previous 7 days", "Dezember". The clock stays the computer's own.
 const UI_LANG='en';
@@ -3724,7 +4229,8 @@ function makeChatItem(c){
   const item=document.createElement('div'); item.className='chat-item-j'+(c.id===state.currentId?' active':'');
   item.dataset.id=c.id;
   item.innerHTML='<button class="ci-title" type="button"'+(c.id===state.currentId?' aria-current="page"':'')+'>'+esc(plainTitle(c.title))+'</button><button class="ci-menu-btn" type="button" title="Chat menu" aria-label="Open menu for '+esc(plainTitle(c.title))+'" aria-haspopup="menu" aria-expanded="false"><svg class="ico sm" aria-hidden="true"><use href="#i-more"/></svg></button>';
-  item.querySelector('.ci-title').onclick=()=>loadChat(c.id);
+  // The second click of a double click is for the name (see startNaming).
+  item.querySelector('.ci-title').onclick=e=>{ if(e.detail<2) loadChat(c.id); };
   item.querySelector('.ci-menu-btn').onclick=e=>{ e.stopPropagation(); showCtx(e,c.id); };
   return item;
 }
@@ -3745,27 +4251,32 @@ function saveDraft(){
     // A slash command is an action, not a thought to come back to.
     text:commandIn(input.value)?'':input.value, files:files(_attachments),
     // A message waiting for the reply to end has not been sent either: closing the window lost it.
-    queue:_queue.map(q=>({text:q.presentation.displayText||'',files:files(q.presentation.attachments)})),
+    queue:_queue.map(q=>({id:q.id,text:q.presentation.displayText||'',files:files(q.presentation.attachments)})),
   };
   if(draft.text.trim()||draft.files.length||draft.queue.length) all[_draftKey]=draft; else delete all[_draftKey];
   // Bounded: drafts for chats long gone must not pile up for ever.
   const keys=Object.keys(all); if(keys.length>40) keys.slice(0,keys.length-40).forEach(k=>delete all[k]);
-  try{ localStorage.setItem(DRAFTS_KEY,JSON.stringify(all)); }catch(e){}
+  _keepDrafts(all);
 }
 function _draftFile({name,path,size,kind,chars}){ return {name,path,size,kind,chars}; }
 // Up to 0.7.0 a draft was its text.
 function _draftOf(kept){ return {text:'',files:[],queue:[],...(typeof kept==='string'?{text:kept}:kept)}; }
-// A file that was still being added when its chat was left waits there.
-function addToDraft(key,entry){
+// Something for the box of a chat that has been left: a file that was still being added, a message
+// that could not be sent.
+function addToDraft(key,{text='',files=[]}){
   const all=_drafts(), draft=_draftOf(all[key]);
-  draft.files.push(_draftFile(entry)); all[key]=draft;
-  try{ localStorage.setItem(DRAFTS_KEY,JSON.stringify(all)); }catch(e){}
+  draft.text=[text,draft.text].filter(t=>t.trim()).join('\n\n'); draft.files.push(...files.map(_draftFile)); all[key]=draft;
+  _keepDrafts(all);
 }
+function forgetDraft(key){ const all=_drafts(); delete all[key]; _keepDrafts(all); }
+function _keepDrafts(all){ try{ localStorage.setItem(DRAFTS_KEY,JSON.stringify(all)); }catch(e){} }
 function scheduleDraftSave(){ clearTimeout(_draftTimer); _draftTimer=setTimeout(saveDraft,300); }
 function clearDrafts(){ try{ localStorage.removeItem(DRAFTS_KEY); }catch(e){} }
+function _waitingOf({id,text,files}){ return {id:id||newReplyId(),message:withMentions(text,files),presentation:{displayText:text,attachments:files}}; }
+// Returns whether it is another one.
 function switchDraft(cur){
   const key=(cur.messages&&cur.messages.length)?cur.id:'new';
-  if(key===_draftKey) return;
+  if(key===_draftKey) return false;
   dropDictation();
   if(_draftKey) saveDraft();
   _draftKey=key;
@@ -3774,70 +4285,89 @@ function switchDraft(cur){
   // Attached files and waiting messages stay with the chat they were meant for. They used to stay
   // where they were, and went out in whichever chat was opened.
   _attachments=draft.files.map(a=>({...a,pending:false,error:null,thumb:null}));
-  _queue=draft.queue.map(q=>({message:withMentions(q.text,q.files),presentation:{displayText:q.text,attachments:q.files}})); _queueAt=null;
+  _queue=draft.queue.filter(q=>!cur.reply||q.id!==cur.reply.id).map(_waitingOf); _queueAt=null;
   renderAttachments(); renderQueue(); autoGrow();
-  // No reply left to wait for (the window was closed, or the chat was left): as after a stop.
-  if(!state.busy&&state.settings.model) unqueue(true);
+  return true;
 }
-window.addEventListener('pagehide',saveDraft);
+// A chat is opened in which messages wait and no reply is being written: the next one goes out now, or
+// is back in the box when the reply before it was stopped or failed.
+function goOnWaiting(messages){
+  if(!_queue.length||!state.settings.model) return;
+  const last=messages[messages.length-1];
+  if(last&&last.role!=='user'&&!/stopped|failed/.test((last.ending||{}).how)) setTimeout(sendWaiting,0); else unqueue(true);
+}
+// After a reload the window shows the chat it was showing, also when another window has opened a
+// different one since. One that was just being opened is the one that was wanted.
+const SHOWN_KEY='cagentic_shown';
+window.addEventListener('pagehide',()=>{
+  const here=state.creatingChat?{}:_openingId?{chat:_openingId}:shownChat();
+  saveDraft(); try{ sessionStorage.setItem(SHOWN_KEY,JSON.stringify(here)); }catch(e){}
+});
+function shownBefore(){ try{ return JSON.parse(sessionStorage.getItem(SHOWN_KEY))||{}; }catch(e){ return {}; } }
 
 // A saved chat goes through the code that draws the live one, step by step, so the two cannot
 // drift apart.
 function drawSaved(messages){
-  let i=0;
-  const endReply=()=>{ if(live.row) live.row.classList.remove('live'); resetLive(); };
+  const endReply=()=>{ if(live.row) closeReply(live.row); resetLive(); };
   endReply();
   // Every message scrolled to the end as it was added, and each time the browser laid out all of
   // the chat so far: 300 messages took two seconds to open.
   _drawing=true;
-  try{ messages.forEach(m=>{
+  try{ messages.forEach(m=>{ try{
     if(m.role==='user'){
       endReply();
-      const row=addUser(m.content,{id:m.id,attachments:m.attachments}); row._replaced=m.replaced; row.style.setProperty('--i',Math.min(i++,5));
+      const row=addUser(m.content,{id:m.id,attachments:m.attachments}); row._versions=m.versions;
       if(m.summary_above) markSummary(row);
       if(m.note) addNote(m.note,{once:true});
     } else {
+      // What has ended in the background between two replies is no part of the one before it.
+      if(m.apart) endReply();
       liveThinking({text:(m.thinking||[]).join('\n\n'),ms:m.thinking_ms});
       addPlanBlock(m.plan,true);
-      if(m.content) showAnswer(m.content);
+      if(m.content&&!m.apart) showAnswer(m.content);
       // Chats from before the results were kept have only the names of their tools.
-      const tools=(m.tool_details&&m.tool_details.length)?m.tool_details:(m.tools||[]).map(t=>typeof t==='string'?{name:t,ok:true}:t);
+      const tools=m.tool_details||(m.tools||[]).map(t=>typeof t==='string'?{name:t,ok:true}:t);
       tools.forEach(t=>{
         const row=addToolRow(t);
         if(t.question) showQuestion(t.question,true);
         finishToolRow(row,t);
+        if(t.plan) addPart(planCard(t.plan.text,t.plan.approved));
         if(t.widget) renderWidget(t.widget);
       });
+      if(m.apart){ if(m.content) showAnswer(m.content); live.row.classList.add('apart'); endReply(); }
     }
     (m.notes||[]).forEach(n=>addNote(n.text,{once:true}));
     addEnding(m.ending);
     const stats=m.stats&&statsRow(m.stats); if(stats) placeStats(live.row,stats);
-  }); } finally { _drawing=false; }
-  endReply(); scrollDown();
+  }catch(e){
+    // One message that can't be drawn must not keep the whole chat shut.
+    console.error('A message could not be drawn:',e); addNote('Part of this chat can\u2019t be shown.',true);
+  } }); } finally { _drawing=false; }
+  endReply(); syncAnswered();
+  getThread().querySelectorAll('.msg-row.user').forEach(row=>{ if(row._versions) drawVersions(row); });
+  if(_stick) scrollDown(true);
 }
 function setCurrent(cur){
-  // Leaving a chat ends its reply on the page as well. It used to go on into the chat that was
-  // opened, and the message waiting for it was sent there.
-  if(state.busy&&cur.id!==state.currentId){ if(_abortCtrl) _abortCtrl.abort(); clearThinking(); finishTurn(false,false); }
-  switchDraft(cur);
-  state.currentId=cur.id;
+  leaveReply(); const other=switchDraft(cur);
+  state.currentId=cur.id; state.startedIn=cur.project_id||'';
   adoptModel(cur.model);
   _userMsgIdx=0;
   setConversationTitle(cur.title);
   const s=$('#jSession'); if(s) s.textContent=(cur.id||'--------').slice(0,8).toUpperCase();
   setOrbLabel(cur.title||'New Chat');
-  clearLog();
+  clearLog(); lookBeside();
   hideContextMeter();
-  if(!cur.messages||!cur.messages.length){ showEmpty(); compactOrb(false); return; }
+  if(!cur.messages||!cur.messages.length){ showEmpty(); compactOrb(false); if(other) goOnWaiting([]); return; }
   compactOrb(true);
   _stick=true;
   drawSaved(cur.messages);
-  offerOtherVersion([...getThread().querySelectorAll('.msg-row.user')].pop());
   scrollDown(true);
   refreshContextMeter();
+  if(cur.reply) joinReply(cur.reply); else if(other) goOnWaiting(cur.messages);
 }
 
 // ---- NETWORK ----------------------------------------------------------------
+function appGone(){ return state.connection==='offline'||state.connection==='restarted'; }
 function setConnectionState(kind){
   // "Local gateway ready" sat in the corner all day beside a green dot: a word nobody outside the
   // code uses, saying that nothing is wrong. Now it speaks up only when something is.
@@ -3845,57 +4375,90 @@ function setConnectionState(kind){
     loading:{label:'Starting\u2026',title:'Cagentic is starting'},
     online:{label:'',title:''},
     offline:{label:'Cagentic isn’t responding',title:'The window lost touch with the app behind it. If this stays, quit Cagentic and open it again.'},
+    restarted:{label:'Reload this page',title:'Cagentic was started again, so this page isn’t connected to it any more. Reload the page to go on.'},
   };
   if(!states[kind]) kind='offline';
   state.connection=kind;
   const next=states[kind], status=$('.gateway-status'); if(status) status.title=next.title;
   const text=$('#gatewayStatusText'); if(text) text.textContent=next.label;
-  const dot=$('#gatewayStatusDot'); if(dot) dot.className='gateway-status-dot '+kind;
+  const dot=$('#gatewayStatusDot'); if(dot) dot.className='gateway-status-dot '+(appGone()?'offline':kind);
   paintModelState();
 }
-function showBootState(kind){
+function showBootState(kind,e){
   clearLog(); setEmptyMode(false);
   const wrap=document.createElement('div'); wrap.className='boot-state '+kind;
   if(kind==='loading'){
     wrap.setAttribute('role','status');
-    wrap.innerHTML='<span class="boot-spinner" aria-hidden="true"></span><span>Opening your local workspace\u2026</span>';
+    wrap.innerHTML='<span class="boot-spinner" aria-hidden="true"></span><span>Starting Cagentic\u2026</span>';
   } else {
+    // It said to "check that the local gateway is running" whatever had happened. After a restart of
+    // the app this page has an old key, so there only a reload helps, not another try.
+    const stale=e.status===403, why=e.status||e.isNetworkError?e.message:'Something went wrong while opening. Try again.';
     wrap.setAttribute('role','alert');
     wrap.innerHTML='<span class="boot-icon" aria-hidden="true"><svg class="ico"><use href="#i-warning"/></svg></span>'+
-      '<div><h1>Could not open the workspace</h1><p>Check that the local gateway is running, then try again. Your draft and local data have not been changed.</p></div>'+
-      '<button class="btn-primary boot-retry" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-retry"/></svg>Try again</button>';
-    wrap.querySelector('.boot-retry').onclick=boot;
+      '<div><h1>Cagentic didn\u2019t start</h1><p>'+esc(why)+'</p></div>'+
+      '<button class="btn-primary boot-retry" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-retry"/></svg>'+(stale?'Reload':'Try again')+'</button>';
+    wrap.querySelector('.boot-retry').onclick=stale?()=>location.reload():boot;
   }
   log.appendChild(wrap);
 }
 // Which chat this window shows. Another window may have opened a different one since, and what is
 // typed here must not go into that one.
 function shownChat(){ return {chat:state.currentId,empty:!getThread().querySelector('.msg-row')}; }
-async function api(path,body){
-  let r;
+/* Answers can overtake each other, and many bring the whole list of chats as it was when they were
+   made. The one to "New chat in this project" came in after the reply to the first message, and that
+   chat was gone from the list; a new name turned back into the old one. An answer that was already on
+   its way when the list changed isn't taken: the list is asked for again. */
+const lists={clock:0,changed:0,timer:0};
+function listsChanged(){ lists.changed=++lists.clock; }
+function takeLists(path,data,asked){
+  if(!data||!(data.chats||data.projects)||/export/.test(path)) return;
+  if(asked>lists.changed){ listsChanged(); return; }
+  if(data.chats) data.chats=state.chats;
+  if(data.projects) data.projects=state.projects;
+  const here=data.current&&state.chats.find(c=>c.id===data.current.id); if(here) data.current.title=here.title;
+  clearTimeout(lists.timer); lists.timer=setTimeout(refreshChats,0);
+}
+const forChat=(path,{chat,empty}=shownChat())=>path+'?chat='+encodeURIComponent(chat||'')+(empty?'&empty=1':'');
+// *patience* is the longest to wait, for a question that is asked again and again: a connection can
+// die without a word (the computer slept), and one that waited for it for ever was the last. *stop*
+// ends the request from outside.
+async function api(path,body,patience=0,stop=patience?new AbortController():null){
+  const asked=++lists.clock, timer=patience?setTimeout(()=>stop.abort(),patience):0;
+  let r, data, unreadable=false;
   try{
-    r=await fetch(path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
+    r=await fetch(path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined,signal:stop?stop.signal:undefined});
+    try{ data=await r.json(); }catch(e){ if(!(e instanceof SyntaxError)) throw e; unreadable=true; }
   }catch(e){
     // The browser's own words are "Failed to fetch".
     const error=new Error('Cagentic isn\u2019t answering. If the app was closed, open it again.');
     error.isNetworkError=true;
     throw error;
-  }
-  let data;
-  try{ data=await r.json(); }catch(e){
+  }finally{ clearTimeout(timer); }
+  if(unreadable||!data){
     // Every start of the app hands out a new key, so a browser tab from before a restart (an update,
     // say) is refused from then on. "Unreadable response" gave no hint that a reload is all it takes.
     const error=new Error(r.status===403
       ?'This page isn\'t connected to Cagentic any more, most likely because the app was restarted. Reload the page.'
-      :'The gateway returned an unreadable response.');
+      :'Cagentic\u2019s answer couldn\u2019t be read. Try again, and if this stays, quit Cagentic and open it again.');
     error.status=r.status; throw error;
   }
   if(!r.ok||(data&&data.error)){
     const error=new Error((data&&data.error)||('Request failed ('+r.status+').'));
     error.status=r.status; throw error;
   }
+  takeLists(path,data,asked);
   return data;
 }
+// A question of which only the newest counts: asked again, it takes the place of the one before. The
+// browser has six connections to the app. A search typed letter by letter, while Hugging Face took ten
+// seconds to answer, held all of them, and the next message waited for answers nobody wanted any more.
+const _asking=new Map();
+function apiNewest(kind,path,patience=0){
+  const stop=new AbortController(); apiStop(kind); _asking.set(kind,stop);
+  return api(path,undefined,patience,stop).finally(()=>{ if(_asking.get(kind)===stop) _asking.delete(kind); });
+}
+function apiStop(kind){ _asking.get(kind)?.abort(); }
 // For what the person asked for and didn't get. A request the gateway turned down proves that it is
 // there, so only one without any answer makes it "unavailable".
 function noteFailure(what,e){
@@ -3906,11 +4469,25 @@ function noteFailure(what,e){
 function requireCurrent(result){
   const current=result&&result.current;
   if(!current||current.error){
-    const error=new Error((current&&current.error)||'The gateway returned an incomplete chat.');
+    const error=new Error((current&&current.error)||'This chat didn\u2019t arrive complete. Try again.');
     if(current) error.status=409;   // it answered, and said why not
     throw error;
   }
+  setTimeout(noteStandIn,0,current);   // when it has been drawn
   return current;
+}
+// A chat whose own model is gone, or has no key any more, opened with another one without a word.
+function noteStandIn(current){
+  const own=current.stands_in_for, now=current.model;
+  if(!own||state.currentId!==current.id||state.busy) return;
+  const cloud=modelParts(own.model).provider, by=now&&isCloudModel(now)&&!cloud?providerName(now)||'Ollama’s cloud':'';
+  const why=own.why==='no_key'?'which needs a key '+(cloud==='openai'&&providerName(own.model)!=='OpenAI'?'for ':'from ')+providerName(own.model):own.why==='gone'?'which isn’t on this computer any more':'which can’t be used here';
+  addNote('This chat was with '+modelTitle(own.model)+', '+why+'. '+
+    (now?modelTitle(now)+' answers from here on'+(by?', so '+by+' will read this chat':'')+'.':'Choose another model to go on.'),
+    {once:true,actions:[
+      ...(own.why==='no_key'?[{label:'Add the key',keep:true,run:()=>openSettings('models',{focus:cloud==='anthropic'?'#setAnthropicKey':'#setOpenaiKey'})}]:[]),
+      ...(own.why==='gone'?[{label:'Download it',keep:true,run:()=>findModel(own.model,true)}]:[]),
+      {label:'Another model',keep:true,run:()=>toggleModelMenuSoon()}]});
 }
 function setBootReady(ready){
   state.bootReady=!!ready;
@@ -3925,13 +4502,13 @@ function setBootReady(ready){
 // path under Installed, "qwen4:35b-a3b" beside it. And by two sizes, 21.6 GB here and 20.1 GB there,
 // because one screen divided by 1000s and the next by 1024s. Whatever a person reads now goes
 // through modelTitle() and fmtSize(); the exact tag is the tooltip.
-const _MODEL_WORDS={deepseek:'DeepSeek',gpt:'GPT',oss:'OSS',glm:'GLM',vl:'VL',ocr:'OCR',moe:'MoE',qwq:'QwQ',
-  smollm:'SmolLM',smollm2:'SmolLM2',smollm3:'SmolLM3',minicpm:'MiniCPM',codellama:'Code Llama',llava:'LLaVA',
-  olmo:'OLMo',olmo2:'OLMo 2',starcoder:'StarCoder',starcoder2:'StarCoder2',exaone:'EXAONE',tinyllama:'TinyLlama',
+const _MODEL_WORDS={deepseek:'DeepSeek',gpt:'GPT',oss:'OSS',glm:'GLM',lfm:'LFM',bge:'BGE',vl:'VL',ocr:'OCR',moe:'MoE',qwq:'QwQ',
+  smollm:'SmolLM',minicpm:'MiniCPM',codellama:'Code Llama',llava:'LLaVA',olmo:'OLMo',starcoder:'StarCoder',
+  exaone:'EXAONE',tinyllama:'TinyLlama',
   // Every model offered for chat is tuned to follow instructions; Google spells that "-it".
   it:'',latest:'',gguf:'',i1:''};
 // Families written with a space before the version ("Gemma 3"), unlike "Qwen3".
-const _MODEL_SPACED=/^(gemma|llama|mistral|mixtral|ministral|magistral|devstral|codestral|phi|granite|falcon|command|hermes|dolphin|small|nemotron|yi)(\d.*)$/i;
+const _MODEL_SPACED=/^(gemma|llama|mistral|mixtral|ministral|magistral|devstral|codestral|phi|granite|falcon|command|hermes|dolphin|small|nemotron|yi|glm|olmo|exaone)(\d.*)$/i;
 const _MODEL_BUILD=/(?:^|[-_.:])((?:ud-)?(?:i?q\d+(?:_[a-z0-9]+)*|(?:bf|fp?)(?:16|32)|mxfp\d\w*|int[48]|[48]bit))$/i;
 function _modelWord(word){
   const low=word.toLowerCase();
@@ -3940,6 +4517,9 @@ function _modelWord(word){
   if(/^\d+x\d+b$/i.test(word)) return word.slice(0,-1).toLowerCase()+'B';
   const spaced=_MODEL_SPACED.exec(word);
   if(spaced) return _modelWord(spaced[1])+' '+spaced[2];
+  // "lfm2.5" and "smollm3" are LFM2.5 and SmolLM3, with the version right behind the name.
+  const versioned=/^([a-z]+)(\d.*)$/i.exec(word), family=versioned&&_MODEL_WORDS[versioned[1].toLowerCase()];
+  if(family) return family+versioned[2];
   return /[A-Z]/.test(word)||!word?word:word[0].toUpperCase()+word.slice(1);
 }
 function _modelWords(text){ return text.split(/[-_\s]+/).map(_modelWord).filter(Boolean).join(' ').replace(/\bGPT OSS\b/,'GPT-OSS'); }
@@ -3950,16 +4530,18 @@ function modelParts(spec){
   const known=_modelParts.get(spec); if(known) return known;
   const parts={title:'',owner:'',build:'',provider:''};
   const cloud=/^(openai|anthropic):(.*)$/.exec(spec);
-  if(cloud){
-    parts.provider=cloud[1];
-    const dated=/^(.*?)-(\d{8}|\d{4}-\d{2}-\d{2}|latest)$/.exec(cloud[2]), id=dated?dated[1]:cloud[2];
+  if(cloud) parts.provider=cloud[1];
+  // A service in OpenAI's place has names of its own: "qwen/qwen3-8b", or the path of a file.
+  const way=cloud?cloud[2].replace(/\.gguf$/i,'').split(/[\\/]/):[], own=way.pop()||'';
+  if(/^(?:claude-|chatgpt|gpt-\d|o\d)/i.test(own)){
+    const dated=/^(.*?)-(\d{8}|\d{4}-\d{2}-\d{2}|latest)$/.exec(own), id=dated?dated[1]:own;
     if(dated&&dated[2]!=='latest') parts.build=dated[2];
-    parts.title=cloud[1]==='anthropic'
+    parts.title=/^claude-/i.test(own)
       // claude-haiku-4-5 is Claude Haiku 4.5, and claude-3-5-sonnet is Claude 3.5 Sonnet.
       ?id.replace(/(\d)-(\d)(?!\d)/g,'$1.$2').split('-').map(w=>w?w[0].toUpperCase()+w.slice(1):w).join(' ')
       :id.replace(/^(chat)?gpt-/i,(m,chat)=>chat?'ChatGPT-':'GPT-').replace(/^(\S*?\d\w*(?:\.\d+)?)-(.*)$/,(m,head,rest)=>head+' '+rest.replace(/-/g,' '));
   } else {
-    let name=spec.replace(/^ollama:/,''), tag='';
+    let name=cloud?own:spec.replace(/^ollama:/,''), tag='';
     const big=/^magnitude:hf:([^/]+)\/([^/]+)(?:\/(.*))?$/i.exec(name), found=/^magnitude:local:(.+):[^:]*$/i.exec(name);
     const hub=/^(?:hf\.co|huggingface\.co)\/([^/]+)\/([^/:]+)(?::(.*))?$/i.exec(name);
     if(big||hub){
@@ -3982,6 +4564,7 @@ function modelParts(spec){
     // "UD" says who squeezed it, which is not what tells two builds apart.
     parts.build=/^latest$/i.test(parts.build)?'':parts.build.replace(/^ud-/i,'').toUpperCase();
   }
+  if(way.length===1) parts.owner=way[0];
   _modelParts.set(spec,parts);
   return parts;
 }
@@ -3994,8 +4577,8 @@ function _knownModels(){
 }
 function modelTitle(spec){
   if(!spec) return '';
-  const me=modelParts(spec), bare=mbKey(spec.replace(/^ollama:/,''));
-  const twins=_knownModels().filter(s=>mbKey(s.replace(/^ollama:/,''))!==bare&&modelParts(s).title===me.title&&modelParts(s).provider===me.provider);
+  const me=modelParts(spec), bare=mbKey(spec);
+  const twins=_knownModels().filter(s=>mbKey(s)!==bare&&modelParts(s).title===me.title&&modelParts(s).provider===me.provider);
   if(!twins.length) return me.title;
   const sameBuild=twins.some(s=>modelParts(s).build===me.build);
   const apart=[me.build,sameBuild?me.owner:''].filter(Boolean).join(', ');
@@ -4009,10 +4592,8 @@ function fmtSize(n){
   if(n>=1e6) return Math.round(n/1e6)+' MB';
   return n>0?Math.max(1,Math.round(n/1e3))+' KB':'';
 }
-function setModelBadge(m){
-  const n=$('#msName'); if(!n) return;
-  n.textContent=m?modelTitle(m):'Choose a model'; paintModelState();
-  syncModelNeed();
+function setModelBadge(){
+  paintModelState(); syncModelNeed();
   // Having a model or not changes what the first screen is for.
   if(log.querySelector('.j-empty')&&$('#app').classList.contains('no-model')===!!state.settings.model) showEmpty();
 }
@@ -4022,40 +4603,48 @@ function setModelBadge(m){
 // before the request was sent: an answer from before the last change is out of date.
 function adoptModel(spec,since=mm.changes){
   if(typeof spec!=='string'||mm.switching||since!==mm.changes) return;
-  if(spec!==state.settings.model){ mm.changes++; refreshContextMeter(); }
+  const other=spec!==state.settings.model;
+  if(other) mm.changes++;
   if(spec&&!state.settings.model) setTimeout(sendWaiting,0);
   state.settings.model=spec; if(mm.catalog) mm.catalog.active=spec;
-  setModelBadge(spec); refreshModelMenu();
+  if(other) refreshContextMeter(); // which asks whether there is a model
+  setModelBadge(); refreshModelMenu(); syncAttachNote();
+  if(other&&tnOpen()) tnLoadStatus();
   const got=mbPull(spec); if(got&&got.state==='done'&&!got.warning) mbDismiss(got.model);
 }
 // The gateway's settings, as a request sent at *since* got them.
 function adoptSettings(settings,since){
-  const model=state.settings&&state.settings.model;
-  state.settings={...settings,model:model===undefined?settings.model:model};
-  if(mm.catalog&&settings.effort) mm.catalog.effort=settings.effort;
-  adoptModel(settings.model,since);
+  const {model=settings.model,effort}=state.settings||{};
+  state.settings={...settings,model,effort:since===mm.changes?settings.effort:effort};
+  adoptModel(settings.model,since); paintFree();
 }
 async function boot(){
   setBootReady(false);
   setConnectionState('loading'); showBootState('loading');
   try{
-    const b=await api('/api/bootstrap');
-    if(!b||!b.current||b.current.error||!b.settings) throw new Error((b&&b.current&&b.current.error)||'Bootstrap response is incomplete.');
+    const b=await api(forChat('/api/bootstrap',shownBefore()));
+    if(!b||!b.current||b.current.error||!b.settings) throw new Error((b&&b.current&&b.current.error)||'The answer from Cagentic was incomplete.');
     state.chats=b.chats||[]; state.settings=b.settings; state.projects=b.projects||[];
-    state.userName=b.user_name||''; state.commands=b.commands||[];
+    state.userName=b.user_name||''; state.commands=b.commands||[]; paintFree();
     const vs=$('#versionSpan'); if(vs) vs.textContent=b.version||'--';
     setBootReady(true);
-    setCurrent(b.current); renderSessions(); setConnectionState('online');
-    stNoteFileProblem(b.settings.file_problem);
+    setCurrent(b.current); takeBackUnsent(b.current); noteStandIn(b.current); renderSessions(); setConnectionState('online');
+    stNoteFileProblem([b.settings.data_problem,b.settings.file_problem].filter(Boolean).join(' '));
     // What the model is doing, and which of the known ones are really installed: the header shows
     // both, so neither can wait until the menu is opened.
-    memPoll(); loadModelCatalog();
+    memPoll(); loadModelCatalog(); mbTellInterrupted(); lookAtNotices();
     // Ready to type on launch, like every chat app; the skip link stays first in
     // the tab order for anyone who starts with Tab.
     if(!_visibleDialog()) input.focus();
+    // "Use ChatGPT or Claude instead", said the button on the start screen. The page asked for Ollama
+    // again, with that as its last line.
+    if(IS_DESKTOP&&new URLSearchParams(location.search).get('open')==='keys'){
+      history.replaceState(null,'',location.pathname+'?shell=desktop'); NO_MODEL[1].run();
+    }
   }catch(e){
+    console.error('Opening failed:',e);
     setBootReady(false);
-    setConnectionState('offline'); showBootState('error');
+    setConnectionState(e.isNetworkError?'offline':'online'); showBootState('error',e);
   }
 }
 async function newChat(){
@@ -4063,12 +4652,7 @@ async function newChat(){
   state.creatingChat=true; setBootReady(true);
   const from=_draftKey;
   try{
-    // Starting over while a response is streaming first asks the engine to
-    // stop, then lets the server serialize the session swap behind that turn.
-    // This avoids the intermittent lock conflict users saw from a direct swap.
-    if(state.busy) await abortGeneration({announce:false,refresh:false});
-    // What is typed from here on is for the new chat. A model can take seconds to stop, and by the
-    // time the new chat opened, the next question had gone into the old one or into its box.
+    // What is typed from here on is for the new chat.
     switchDraft({});
     const r=await api('/api/chats/new',{}), current=requireCurrent(r); state.chats=r.chats; setCurrent(current); renderSessions();
     clearViewport(); closeSessions(false,false); input.focus(); setConnectionState('online');
@@ -4077,13 +4661,7 @@ async function newChat(){
     state.sendInNewChat=false;
     // Still in the old chat, so its box comes back, unless something has been typed since.
     if(input.value.trim()) _draftKey=from; else if(from&&from!=='new') switchDraft({id:from,messages:[1]});
-    if(e&&e.isNetworkError){
-      setConnectionState('offline'); addNote('The local gateway could not be reached. Try New chat again.',true);
-    }else if(e&&e.status===409){
-      setConnectionState('online'); addNote('The previous response is still stopping. Try New chat again in a moment.',true);
-    }else{
-      addNote('A new chat could not be created. '+((e&&e.message)||'Try again.'),true);
-    }
+    noteFailure('Couldn’t start a new chat.',e);
   }finally{
     state.creatingChat=false; setBootReady(state.bootReady);
     if(state.sendInNewChat){ state.sendInNewChat=false; submit(); }
@@ -4091,24 +4669,31 @@ async function newChat(){
 }
 // Opening a chat is mostly done to go on with it. On a touch screen that would push the keyboard over
 // the conversation, so there the conversation gets the focus.
-function focusChat(){ (matchMedia('(hover: hover)').matches?input:$('#mainContent')).focus(); }
+function focusChat(){ if(!_naming) (matchMedia('(hover: hover)').matches?input:$('#mainContent')).focus(); }
+let _opening=0, _openingId='';
 async function loadChat(id){
   if(!state.bootReady) return;
+  const turn=++_opening; _openingId=id;
   try{
-    // As for New chat: the gateway ends the running reply to switch, and a reply that ends sends
-    // the message waiting for it, which then went to the chat being opened.
-    if(state.busy) await abortGeneration({announce:false,refresh:false});
-    const r=await api('/api/chats/load',{id}), current=requireCurrent(r); state.chats=r.chats; clearViewport(); setCurrent(current); renderSessions(); closeSessions(false,false);
-    setConnectionState('online'); requestAnimationFrame(focusChat);
-  }catch(e){ await switchFailed('That chat could not be opened.',e); }
+    // Already here, and drawing it anew would only interrupt the reply that is being written.
+    if(id!==state.currentId||!state.busy){
+      const r=await api('/api/chats/load',{id}), current=requireCurrent(r);
+      if(turn!==_opening) return;   // another one was clicked since
+      state.chats=r.chats; clearViewport(); setCurrent(current); renderSessions();
+    }
+    closeSessions(false,false); setConnectionState('online'); requestAnimationFrame(focusChat);
+  }catch(e){ await switchFailed('Couldn’t open the chat.',e); }
+  finally{ if(turn===_opening) _openingId=''; }
 }
 async function deleteChat(id){
   if(!state.bootReady) return;
+  const shown=id===state.currentId;
   try{
-    if(state.busy&&id===state.currentId) await abortGeneration({announce:false,refresh:false});
-    const r=await api('/api/chats/delete',{id}), current=requireCurrent(r); state.chats=r.chats; state.projects=r.projects||state.projects; setCurrent(current); renderSessions(); closeSessions(false,false);
-    setConnectionState('online'); requestAnimationFrame(()=>$('#mainContent').focus());
-  }catch(e){ await switchFailed('The chat could not be deleted.',e); }
+    const r=await api('/api/chats/delete',{id,shown}), current=requireCurrent(r); state.chats=r.chats; state.projects=r.projects||state.projects;
+    // Only the window that showed it gets another chat, an empty one with the cursor in its box.
+    if(shown&&id===state.currentId){ clearViewport(); setCurrent(current); requestAnimationFrame(focusChat); }
+    forgetDraft(id); renderSessions(); closeSessions(false,false); setConnectionState('online');
+  }catch(e){ await switchFailed('Couldn’t delete the chat.',e); }
 }
 // The list may be why: a chat deleted in the terminal, or in another window, still stood in it.
 async function switchFailed(what,e){
@@ -4118,8 +4703,8 @@ async function switchFailed(what,e){
 async function refreshChats(){
   const since=mm.changes;
   try{
-    const b=await api('/api/bootstrap'), current=requireCurrent(b); state.chats=b.chats||[]; state.projects=b.projects||[];
-    adoptModel(b.model,since);
+    const b=await api(forChat('/api/bootstrap')), current=requireCurrent(b); state.chats=b.chats||[]; state.projects=b.projects||[];
+    if(current.id===state.currentId) adoptModel(b.model,since);
     renderSessions(); setConversationTitle(currentTitle());
     adoptIds(current); setConnectionState('online');
   }catch(e){ setConnectionState('offline'); }
@@ -4132,30 +4717,35 @@ async function catchUp(){
   if(!state.bootReady||state.busy||state.creatingChat||Date.now()-_caughtUpAt<3000) return;
   _caughtUpAt=Date.now();
   let b;
-  try{ b=await api('/api/bootstrap'); requireCurrent(b); }catch(e){ return; }
+  try{ b=await api(forChat('/api/bootstrap')); requireCurrent(b); }catch(e){ return; }
   if(state.busy||state.creatingChat||!Array.isArray(b.chats)) return;
   const day=new Date().toDateString(), same=JSON.stringify([b.chats,b.projects])===JSON.stringify([state.chats,state.projects]);
-  if(same&&day===_listDay) return;   // drawing it again could swallow the click that brought them back
-  const turns=list=>(list.find(c=>c.id===state.currentId)||{}).turns, before=turns(state.chats);
+  // A message that was sent, asked again or taken back elsewhere, or another version of it: the last
+  // question here isn't the last one there.
+  const last=list=>[...list].pop(), row=last(getThread().querySelectorAll('.msg-row.user')), asked=last(b.current.messages.filter(m=>m.role==='user'));
+  const changed=b.current.id===state.currentId&&(b.current.reply||!row!==!asked||row&&row._id&&row._id!==asked.id);
+  if(same&&!changed&&day===_listDay) return;   // drawing it again could swallow the click that brought them back
   state.chats=b.chats; state.projects=b.projects||[];
-  if(b.current.id===state.currentId&&turns(state.chats)!==before) setCurrent(b.current);
+  if(changed) setCurrent(b.current);
   setConversationTitle(currentTitle()); renderSessions();
 }
 window.addEventListener('focus',()=>setTimeout(catchUp,300));
+// With two windows, what is chosen in this one (a model, a folder) is for the chat it shows.
+window.addEventListener('focus',()=>{ if(state.bootReady&&!state.creatingChat) api('/api/chats/shown',shownChat()).catch(()=>{}); });
 
 // ---- MODEL SWITCHER ---------------------------------------------------------
 // The menu is drawn from the gateway's catalog (groups, sizes, short names). Until that answers,
 // and if it ever fails, it is drawn from the plain list in settings, so it never opens empty.
-const mm={catalog:null,html:'',seq:0,at:0,rows:[],changes:0,switching:false,wish:'',chosenAt:-1e9};
-const MM_GROUPS=[['local','On this computer'],['openai','OpenAI'],['anthropic','Anthropic']];
+const mm={catalog:null,html:'',seq:0,at:0,rows:[],changes:0,switching:false,settled:null,wish:'',effort:'',why:'',sees:false};
+const MM_GROUPS=['local','openai','anthropic'];
 function fallbackCatalog(){
   const by={local:[],openai:[],anthropic:[]};
   (state.settings.models||[]).forEach(m=>{
     const p=/^(openai|anthropic):/.exec(m);
     by[p?p[1]:'local'].push({spec:m,name:modelTitle(m),owner:modelParts(m).owner,source:'',size:0,params:'',quant:''});
   });
-  return {active:state.settings.model,effort:state.settings.effort||'',local_available:true,
-    groups:MM_GROUPS.filter(g=>by[g[0]].length).map(g=>({id:g[0],label:g[1],models:by[g[0]]}))};
+  return {active:state.settings.model,local_available:true,
+    groups:MM_GROUPS.filter(id=>by[id].length).map(id=>({id,label:id==='local'?'On this computer':providerName(id+':'),models:by[id]}))};
 }
 // Ollama lists its cloud models with the rest, but they aren't "On this computer".
 function cloudApart(groups){
@@ -4168,11 +4758,14 @@ function cloudApart(groups){
 async function loadModelCatalog(){
   const seq=++mm.seq, since=mm.changes;
   try{
-    const c=await api('/api/models/catalog');
+    const c=await apiNewest('catalog','/api/models/catalog');
     if(seq!==mm.seq||!c||!Array.isArray(c.groups)) return;
-    c.groups=cloudApart(c.groups); mm.catalog=c;
-    state.settings.effort=c.effort||state.settings.effort;
-    adoptModel(c.active,since); setModelBadge(state.settings.model); refreshModelMenu(); stFillModels();
+    c.groups=cloudApart(c.groups); mm.catalog=c; syncAttachNote();
+    if(since===mm.changes) state.settings.effort=c.effort||state.settings.effort;
+    adoptModel(c.active,since); setModelBadge(); refreshModelMenu(); stFillModels(); drawFirstModel();
+    // Another window gave OpenAI's place to somebody else, and who reads a message is in the settings.
+    const there=c.groups.find(g=>g.id==='openai'), at=_stNewest;
+    if(there&&there.label!==providerName('openai:')) api('/api/settings').then(s=>{ if(at===_stNewest) adoptSettings(s,since); }).catch(()=>{});
   }catch(e){}
 }
 // -- what is in memory --
@@ -4180,13 +4773,18 @@ async function loadModelCatalog(){
 // asked again while anything on screen shows it, and every second while one is on its way in or
 // out. Rows are painted in place: redrawing them would drop keyboard focus from the button just
 // pressed and reset the marked row.
-const mem={known:false,ollama:'',problem:'',available:false,big:false,unified:false,rows:new Map(),since:new Map(),timer:0,seq:0};
+const mem={known:false,ollama:'',problem:'',available:false,big:false,unified:false,rows:new Map(),since:new Map(),timer:0,seq:0,failed:0,patience:15000,stale:false,slowSince:0};
 function memRow(name){ return mem.rows.get(mbKey(String(name||'').replace(/^ollama:/,''))); }
 // Two engines run local models: Ollama, and Magnitude for the ones bigger than the graphics card.
 // Only the start of a model's name tells them apart here.
 function isBig(name){ return /^magnitude:/.test(name||''); }
 function memCan(name){ return isBig(name)?mem.big:mem.available||mem.ollama==='starting'||!!memRow(name); }
 function memSince(name){ return mem.since.get(mbKey(String(name||'').replace(/^ollama:/,'')))||0; }
+// Since when, for the header and for the message that waits for it: they stood there with 7 and 8 seconds.
+function loadSince(spec){
+  const at=[memSince(spec),wait.phase==='loading'&&wait.spec===spec?wait.since:0].filter(Boolean);
+  return at.length?Math.min(...at):0;
+}
 // -- what the model in use is doing --
 // The dot beside its name was green whenever this page could reach Cagentic: with the model not
 // loaded, during a minute of loading, after it was deleted, and with Ollama stopped. It is about the
@@ -4200,39 +4798,64 @@ function modelState(spec){
   if(!spec) return {kind:'none'};
   if(isCloudModel(spec)) return {kind:'cloud'};
   if((catalogRow(spec)||{}).missing) return {kind:'missing'};
-  const row=memRow(spec);
-  if(row&&/^(loading|unloading|loaded|error)$/.test(row.state)) return {kind:row.state,row,since:memSince(spec)};
+  const row=memRow(spec), waited=wait.phase==='loading'&&wait.spec===spec;
+  // What was in memory when it last answered is no news any more once it has been silent for a while.
+  // Nor is a failure while a message has it tried again: "Couldn't load" stood over "Loading".
+  const silent=ollamaSilent()&&!isBig(spec)&&!state.busy, old=row&&(row.state==='loaded'?silent:row.state==='error'&&waited);
+  if(row&&!old&&/^(loading|unloading|loaded|error)$/.test(row.state)) return {kind:row.state,row,since:loadSince(spec)};
   // A message loads its model too, and Ollama says nothing about that until it is done.
-  if(wait.phase==='loading'&&wait.spec===spec) return {kind:'loading',row:{waits_for:wait.waitsFor},since:wait.since};
+  if(waited) return {kind:'loading',row:{waits_for:wait.waitsFor},since:loadSince(spec)};
   if(mem.ollama==='starting'&&!isBig(spec)) return {kind:'starting'};
+  if(silent) return {kind:'silent'};
   if(mem.known&&!memCan(spec)) return {kind:'off'};
   return {kind:'idle'};
 }
-const PROVIDER_NAMES={openai:'OpenAI',anthropic:'Anthropic'};
+// Who answers for a cloud model. OpenAI's place can be taken by a service with an address of its own,
+// and "Your messages are sent to OpenAI" was said of an LM Studio on the same desk. "" for Ollama's.
+function providerOf(spec){ return ((state.settings&&state.settings.providers)||{})[modelParts(spec).provider]||{}; }
+function providerName(spec){ return providerOf(spec).name||{openai:'OpenAI',anthropic:'Anthropic'}[modelParts(spec).provider]||''; }
+// Where their accounts are topped up. A service in OpenAI's place has a page that nobody here knows.
+const BILLING={OpenAI:'https://platform.openai.com/settings/organization/billing/overview',Anthropic:'https://platform.claude.com/spending/billing'};
+function atHome(spec){ return modelParts(spec).provider==='openai'&&!!providerOf(spec).at_home; }
 function describeModel(spec){
   const st=modelState(spec), name=modelTitle(spec), secs=st.since?Math.floor((Date.now()-st.since)/1000):0;
-  if(st.kind==='none') return {dot:'',text:'',tip:'Choose a model to chat with'};
-  if(st.kind==='cloud') return {dot:'',text:'Cloud',tip:name+' runs on '+(PROVIDER_NAMES[modelParts(spec).provider]||'Ollama')+'’s servers. Your messages are sent there.'};
+  if(st.kind==='none'){
+    const p=comingModel(); if(!p) return {dot:'',text:'',tip:'Choose a model to chat with'};
+    return {dot:'busy',text:p.waiting?'Waiting':'Downloading'+(p.total?' '+mbPercent(p)+'%':'…'),tip:'It answers your messages as soon as it is here.'};
+  }
+  if(st.kind==='cloud'){
+    const who=providerName(spec)||'Ollama';
+    return {dot:'',text:atHome(spec)?who:'Cloud',tip:name+' runs '+(/[.:]/.test(who)?'at '+who:'on '+who+'’s servers')+'. Your messages are sent there.'};
+  }
   if(st.kind==='missing') return {dot:'bad',text:'Not installed',tip:name+' isn’t on this computer any more. Choose another model, or download it again.'};
   if(st.kind==='off') return {dot:'bad',text:isBig(spec)?'Can’t run':'Ollama is off',tip:isBig(spec)?name+' needs Magnitude, which isn’t installed.':mem.problem||'Ollama runs the models on this computer, and it isn’t running.'};
+  if(st.kind==='silent') return {dot:'bad',text:'Ollama isn’t answering',tip:'Ollama is open but has stopped answering. If it stays like this, quit it and start it again.'};
   if(st.kind==='loading'||st.kind==='starting'){
     const why=st.row?st.row.waits_for:'engine', waits=loadWaits(spec,why);
     return {dot:'busy',text:(why==='engine'?waits:waits?'Waiting':'Loading')+(secs>=2&&why!=='engine'?' '+fmtSeconds(secs*1000):'…'),tip:waits?waits+'.':name+' is being put into memory.'};
   }
-  if(st.kind==='unloading') return {dot:'busy',text:'Freeing memory…',tip:name+' is leaving memory.'};
-  if(st.kind==='error') return {dot:'bad',text:'Couldn’t load',tip:st.row.error||name+' could not be loaded.'};
+  if(st.kind==='unloading') return {dot:'busy',text:'Unloading…',tip:name+' is leaving memory.'};
+  if(st.kind==='error') return {dot:'bad',text:'Couldn’t load',tip:st.row.error||'Couldn’t load '+name+'.'};
   if(st.kind==='loaded') return {dot:'ready',text:'',tip:name+' is in memory and ready.'};
   return {dot:'idle',text:'',tip:name+' isn’t in memory yet. Your next message loads it.'};
 }
+// While there is none to answer yet: the download that is taken as soon as it is here. The header said
+// "Choose a model" beside "Your model is on its way".
+function comingModel(){
+  const p=state.settings.model?null:firstPull();
+  return p&&p.state==='running'&&!p.stopping?p:null;
+}
 function paintModelState(){
   const sw=$('#modelSwitch'), dot=$('#msDot'), text=$('#msState'); if(!sw||!dot||!text||!state.settings) return;
-  const spec=state.settings.model, lost=state.connection==='offline';
-  const now=lost?{dot:'bad',text:'',tip:'Cagentic isn’t responding'}:describeModel(spec);
+  const spec=modelNamed();
+  const now=appGone()?{dot:'bad',text:'',tip:'Cagentic isn’t responding'}:describeModel(spec);
+  const named=spec||(comingModel()||{}).model, title=named?modelTitle(named):'Choose a model', name=$('#msName');
+  if(name.textContent!==title) name.textContent=title;
   dot.className='ms-dot '+now.dot; dot.classList.toggle('hidden',!now.dot);
   if(text.textContent!==now.text) text.textContent=now.text;
   text.classList.toggle('hidden',!now.text); text.classList.toggle('is-bad',now.dot==='bad');
   sw.title=now.tip+(spec?'\n'+spec.replace(/^ollama:/,''):'');
-  sw.setAttribute('aria-label',(spec?'Model: '+modelTitle(spec):'Choose a model')+(now.text?', '+now.text:''));
+  sw.setAttribute('aria-label',(named?'Model: '+title:title)+(now.text?', '+now.text:''));
   paintLastEnding();
 }
 function memPending(){ return [...mem.rows.values()].some(r=>r.state==='loading'||r.state==='unloading'); }
@@ -4241,37 +4864,59 @@ function memWatched(){
 }
 function memApply(r){
   if(!r||!Array.isArray(r.models)) return;
-  const before=mem.rows, turned=!!mem.ollama&&mem.available!==!!r.available;
+  // Older than the words arriving: the gateway tells what it saw last while the engine is too busy
+  // to be asked.
+  const said=r.models.find(m=>mbKey(m.name)===lastWord.key);
+  mem.stale=Date.now()-lastWord.at<2000&&!(said&&/^(?:loaded|unloading)$/.test(said.state));
+  if(mem.stale) return;
+  const before=mem.rows, turned=!!mem.ollama&&mem.available!==!!r.available, was=mem.ollama+mem.problem;
   mem.ollama=r.ollama||(r.available?'running':'stopped'); mem.problem=r.problem||''; mem.available=!!r.available; mem.big=!!r.big; mem.unified=!!r.unified;
   mem.known=mem.available||mem.ollama!=='slow';  // slow to say anything at all isn't off
+  mem.slowSince=mem.ollama==='slow'?mem.slowSince||Date.now():0;
   mem.rows=new Map(r.models.map(m=>[mbKey(m.name),m]));
   for(const [key,m] of mem.rows){
     if(m.state==='loading'&&!mem.since.has(key)) mem.since.set(key,Date.now()-(+m.since||0)*1000);
     if(m.state==='loaded'&&mem.since.has(key)) noteLoadTime(m.name,(Date.now()-mem.since.get(key))/1000);
   }
-  for(const key of [...mem.since.keys()]) if((mem.rows.get(key)||{}).state!=='loading') mem.since.delete(key);
   // Anything on screen that already shows it needs no message on top of it: they used to land on
   // the menu's own search box, repeating the row below.
   const seen=!$('#modelMenu').classList.contains('hidden')||(!$('#modelsModal').classList.contains('hidden')&&mb.tab==='installed')||!!wait.phase;
   if(!seen) for(const [key,was] of before){
     const now=mem.rows.get(key);
-    if(was.state==='loading'&&now&&now.state==='loaded') toast(modelTitle(was.name)+' is ready');
-    else if(was.state==='loading'&&now&&now.state==='error') toast(modelTitle(was.name)+' couldn’t be loaded. '+(now.error||'Try again.'),true);
-    else if(was.state==='unloading'&&!now&&memCan(was.name)) toast(modelTitle(was.name)+' is out of memory now');
+    if(was.state==='loading'&&now&&now.state==='loaded'){
+      // Beside the model's name it says so every time. A notice is for a wait worth looking away for:
+      // it came up over the question after every few seconds that a model needs once you write.
+      if(!state.busy&&!input.value.trim()&&Date.now()-(mem.since.get(key)||Date.now())>=10000) toast(modelTitle(was.name)+' is ready');
+    }
+    else if(was.state==='loading'&&now&&now.state==='error'){
+      const fix=loadFix(now); toast(modelTitle(was.name)+' couldn’t be loaded. '+(now.error||'Try again.'),true,fix?{label:fix[0],run:fix[1]}:null); $('#appToast')._about=key;
+    }
+    else if(was.state==='unloading'&&now&&now.state==='loaded'&&now.error) toast(modelTitle(was.name)+' is still in memory. '+now.error,true);
+    else if(was.state==='unloading'&&!now&&memCan(was.name)) toast(modelTitle(was.name)+' is unloaded');
   }
+  for(const key of [...mem.since.keys()]) if((mem.rows.get(key)||{}).state!=='loading') mem.since.delete(key);
   memPaint(); syncWait(); paintModelState();
+  if(mem.ollama+mem.problem!==was) drawFirstModel();
+  if(!mb.known&&!mb.listError&&mb.tab==='installed'&&mbIsOpen()&&ollamaSilent()) mbShowInstalled(); // grey bars for as long as it hung
   if(turned) loadModelCatalog();  // Ollama went or came back, and its models with it
 }
 function memDetail(row){
   if(!row) return '';
   if(row.state==='loading') return row.waits_for?loadWaits(row.name,row.waits_for)+'…':isBig(row.name)?'Loading. The first time takes a few minutes.':'Loading into memory…';
-  if(row.state==='unloading') return 'Freeing its memory…';
-  if(row.state==='error') return row.error||'It could not be loaded.';
+  if(row.state==='unloading') return 'Unloading…';
+  if(row.state==='error'||row.error) return row.error||'It couldn’t be loaded.';
   if(row.state!=='loaded') return '';
   // One line: how long it stays, or, when part of it is on the processor, why it is slow.
-  return ['In memory',fmtSize(row.size),memSlow(row)||memStays(row)].filter(Boolean).join(' · ');
+  return ['Loaded',fmtSize(row.size),memSlow(row)||memStays(row)].filter(Boolean).join(' · ');
 }
 function memSlow(row){ return row.cpu_percent>0&&!mem.unified?(row.cpu_percent<100?'partly ':'')+'on the processor':''; }
+// Why it is slow. With all of it on the processor there may be no graphics card to blame at all.
+function memWhy(row){
+  const share=row.cpu_percent, set=isBig(row.name)?null:(state.settings.tuning||{}).num_gpu;
+  if(set!=null&&!row.reload) return (share<100?share+'% of it':'All of it')+' runs on the processor, because “Layers on the graphics card” is '+set+' in Settings > Tuning. That makes it slower.';
+  return share<100?share+'% of it runs on the processor, because the graphics card is too small for all of it. That makes it slower.'
+    :'It runs on the processor alone, which makes it slower.';
+}
 function memStays(row){
   if(row.expires_in==null) return '';
   const min=Math.max(1,Math.round(row.expires_in/60));
@@ -4280,43 +4925,87 @@ function memStays(row){
 function memTip(row){
   if(!row||row.state!=='loaded') return '';
   const slow=memSlow(row), stays=memStays(row);
-  return [slow?row.cpu_percent+'% of it runs on the processor, because the graphics card is too small for all of it. That makes it slower.':'',
-    stays?'It '+stays+' if you don’t use it. The next message loads it again.':'It stays in memory until you unload it.'].filter(Boolean).join('\n');
+  return [slow?memWhy(row):'',
+    stays?'It '+stays+' if you don’t use it. The next message loads it again.':row.idle_minutes
+      ?'It goes after '+(row.idle_minutes===60?'an hour':row.idle_minutes+' minutes')+' without use, or when memory runs short. The next message loads it again.':'It stays in memory until you unload it.'].filter(Boolean).join('\n');
+}
+// What helps with a model that couldn’t be loaded, by the `code` of its row: [what the button says,
+// what it does], or null when nothing here does. "Try again" stood beside every reason, also beside a
+// file that can’t be read, and the way out was a sentence about another window.
+function loadFix(row){
+  const name=row.name, big=isBig(name), again=()=>memAct('/api/models/load',{model:name});
+  if(/^Ollama isn.t installed/.test(row.error)) return ['Get Ollama',getOllama];
+  if(row.code==='not_running'&&!big) return mem.problem?null:['Start Ollama',again]; // a load starts it by itself
+  if(row.code==='not_installed') return ['Download it',()=>{ closeModelMenu(); findModel(name,true); }];
+  if(row.code==='no_memory'&&memOthers(name).length) return ['Unload the others',()=>memAlone(name).then(again)];
+  if(row.code==='no_memory'&&!big) return ['Lower the context length',()=>{ closeModelMenu(); closeModels(); openSettings('tuning',{focus:'#tn-num_ctx'}); }];
+  if(row.code==='cant_run') return /download it again/.test(row.error)&&!big?['Download it again',()=>fetchAgain(name)]:null;
+  return ['Try again',again];
+}
+function memOthers(name){ return [...mem.rows.values()].filter(r=>/^(?:loaded|loading|unloading)$/.test(r.state)&&mbKey(r.name)!==mbKey(String(name||'').replace(/^ollama:/,''))); }
+// Frees every other model, and waits until they are gone or it is clear that one stays.
+async function memAlone(name){
+  await memAct('/api/models/unload',{all:true});
+  for(let i=0;i<40&&memOthers(name).some(r=>r.state==='unloading');i++) await new Promise(r=>setTimeout(r,500));
+}
+// A download over a damaged file finds that file and leaves it, so it is deleted first.
+function fetchAgain(name){
+  const row=mbInstalledRow(name)||catalogRow(name)||{}, title=modelTitle(name);
+  closeModelMenu();
+  showConfirm('Its file on this computer is damaged, so it is deleted first'+(row.size?'. The download is '+fmtSize(row.size):'')+'.',async()=>{
+    try{ mbTakeInstalled(await api('/api/models/delete',{model:name})); }catch(e){ mbToast(mbWhy(e),true); return; }
+    mbRefreshSettings(); mbStartPull(name,title);
+  },{title:'Download '+title+' again?',ok:'Download again',danger:false});
 }
 function memPaint(){
   const chosen=mbKey(String(state.settings.model||'').replace(/^ollama:/,''));
   document.querySelectorAll('[data-mem]').forEach(b=>{
     const row=memRow(b.dataset.mem), state=row?row.state:'', name=modelTitle(b.dataset.mem);
-    const text=state==='loaded'?'Unload':state==='loading'?'Cancel':state==='unloading'?'Unloading':state==='error'?'Try again':'Load';
+    const fix=state==='error'?loadFix(row):null;
+    const text=state==='loaded'?'Unload':state==='loading'?'Cancel':state==='unloading'?'Unloading':state==='error'?fix?fix[0]:'':'Load';
     // Choosing a model already loads it, so only the one in use offers Load.
     const spare=(!state||state==='error')&&mbKey(b.dataset.mem.replace(/^ollama:/,''))!==chosen;
-    b.classList.toggle('hidden',!memCan(b.dataset.mem)||spare);
+    b.classList.toggle('hidden',!memCan(b.dataset.mem)&&!fix||spare||!text);
     b.classList.toggle('is-in',!!state&&state!=='error');
     // aria-disabled, not disabled: a disabled button loses the keyboard focus it was pressed with.
     b.setAttribute('aria-disabled',state==='unloading'?'true':'false');
     b.setAttribute('aria-label',text+' '+name);
     b.title=state==='loaded'?'Free the memory this model is using. It loads again when you message it.'
-      :state==='loading'?'Stop loading this model':state==='unloading'?'':'Put this model in memory now, so its first reply is quick';
+      :state==='loading'?'Stop loading this model':state==='unloading'||fix?'':'Put this model in memory now, so its first reply is quick';
     if(b.textContent!==text) b.textContent=text;
   });
   document.querySelectorAll('[data-mem-detail]').forEach(el=>{
-    const row=memCan(el.dataset.memDetail)?memRow(el.dataset.memDetail):null, text=memDetail(row);
+    const has=memRow(el.dataset.memDetail), row=memCan(el.dataset.memDetail)||has&&has.state==='error'?has:null, text=memDetail(row);
     el.textContent=text; el.title=memTip(row)||text; el.classList.toggle('hidden',!text);
-    el.classList.toggle('is-bad',!!row&&row.state==='error');
+    el.classList.toggle('is-bad',!!row&&(row.state==='error'||!!row.error));
     el.classList.toggle('is-in',!!row&&row.state==='loaded');
   });
   const inside=[...mem.rows.values()].filter(r=>r.state==='loaded'), total=inside.reduce((a,r)=>a+r.size,0);
   document.querySelectorAll('[data-mem-total]').forEach(el=>{
     // One model in memory has its own Unload right there; a second button for it is only a puzzle.
     el.classList.toggle('hidden',inside.length<2);
-    if(inside.length>1) el.querySelector('span').textContent=inside.length+' models in memory'+(total?' · '+fmtSize(total):'');
+    if(inside.length>1) el.querySelector('span').textContent=inside.length+' models loaded'+(total?' · '+fmtSize(total):'');
   });
   paintOllamaStrip();
+  if(tnOpen()) tnPaintStatus();
+  // "Couldn't be loaded" goes when it is loaded again, or gone.
+  const said=$('#appToast'); if(said&&said._about&&(mem.rows.get(said._about)||{}).state!=='error') said.onclick();
 }
 // -- Ollama itself --
 // "Some models may be missing" said nothing about why or what to do. One line, one button, and it
 // goes away by itself when Ollama is back.
 function ollamaOff(){ return mem.ollama==='stopped'; }
+// Open, but it hasn't said a word for a while.
+function ollamaSilent(){ return !!mem.slowSince&&Date.now()-Math.max(mem.slowSince,lastWord.at)>8000; }
+// What to say while it isn't there, and the one button that helps. "Start Ollama" stood on every
+// screen, also on a computer without Ollama, where all it could answer was that it isn't installed.
+function ollamaAway(p=mem.problem){
+  const does='It downloads and runs the models on this computer', button=(at,text)=>cls=>'<button class="'+cls+'" type="button" '+at+'>'+text+'</button>';
+  if(/isn.t installed/.test(p)) return {title:'Ollama isn’t installed yet',text:does+', and it is free. Once it is installed, this goes on by itself.',button:button('data-ollama-get','Get Ollama')};
+  if(/^Ollama can.t be reached/.test(p)) return {title:'Ollama can’t be reached',text:p.replace(/^Ollama can.t be reached at (\S+)\. /,(all,at)=>at+' doesn’t answer. '),button:button('data-ollama-address','Change the address')};
+  if(p) return {title:'Ollama isn’t running',text:p.replace(/^Ollama isn.t running\. /,''),button:()=>''};
+  return {title:'Ollama isn’t running',text:does+'.',button:button('data-ollama-start','Start Ollama')};
+}
 function paintOllamaStrip(){
   const starting=mem.ollama==='starting', off=ollamaOff()||starting;
   document.querySelectorAll('[data-ollama-off]').forEach(el=>{
@@ -4324,7 +5013,9 @@ function paintOllamaStrip(){
     const words=el.querySelector('span'), text=starting?'Ollama is starting…':mem.problem||'Ollama isn’t running, so the models on this computer can’t answer.';
     if(off&&words&&words.textContent!==text) words.textContent=text;
     // Not where it can't help: Ollama isn't installed, or runs on another computer.
-    el.querySelector('[data-ollama-start]').classList.toggle('hidden',starting||!!mem.problem);
+    const start=el.querySelector('[data-ollama-start]'), way=off&&mem.problem?ollamaAway().button(start.className.replace(' hidden','')):'';
+    start.classList.toggle('hidden',starting||!!mem.problem);
+    if((el._way||'')!==way){ el._way=way; el.querySelectorAll('[data-ollama-get],[data-ollama-address]').forEach(b=>b.remove()); start.insertAdjacentHTML('afterend',way); }
     if(el.classList.contains('hidden')===!off) return;
     el.classList.toggle('hidden',!off);
     if(!off){ loadModelCatalog(); if(!$('#modelsModal').classList.contains('hidden')&&mb.tab==='installed') mbRefreshInstalled(); }
@@ -4337,44 +5028,98 @@ async function startOllama(){
   const asked=api('/api/ollama/start',{});
   memPoll();  // it says "starting" everywhere from now on
   try{ await asked; }
-  catch(e){ toast(e.message||'Ollama could not be started. Open it yourself, then try again.',true); }
+  catch(e){ toast(e.message||'Couldn’t start Ollama. Open it yourself, then try again.',true); }
   all.forEach(b=>{ b.disabled=false; b.textContent='Start Ollama'; });
   await memPoll();
   return mem.available;
 }
-document.addEventListener('click',e=>{ if(e.target.closest&&e.target.closest('[data-ollama-start]')) startOllama(); },true);
+document.addEventListener('click',e=>{
+  const at=what=>e.target.closest&&e.target.closest('[data-ollama-'+what+']');
+  if(at('start')) startOllama(); else if(at('get')) getOllama();
+  else if(at('address')){ closeModelMenu(); closeModels(); openSettings('models',{focus:'#setOllamaHost'}); }
+},true);
+// A click on a link, which the desktop window opens in the browser.
+function openSite(url){ Object.assign(document.createElement('a'),{href:url,target:'_blank',rel:'noopener noreferrer'}).click(); }
+function getOllama(){ openSite('https://ollama.com/download'); }
 async function memPoll(){
   clearTimeout(mem.timer); const seq=++mem.seq;
-  // An older gateway has no such route, and Ollama can stop: either way the buttons just go.
-  try{ const r=await api('/api/models/loaded'); if(seq===mem.seq) memApply(r); }
-  catch(e){ if(seq===mem.seq){ mem.available=mem.big=false; memPaint(); paintModelState(); } }
+  try{ const r=await apiNewest('loaded','/api/models/loaded',mem.patience); if(seq===mem.seq){ memFound(); memApply(r); } }
+  catch(e){ if(seq===mem.seq) memLost(e); }
   if(seq===mem.seq) mem.timer=setTimeout(memPoll,memEvery());
+}
+// Cagentic itself didn't answer. That says nothing about Ollama or about what is in memory, but the
+// header went on saying "ready", or "Ollama is off". One request can get lost when the computer wakes
+// up, so it takes two in a row.
+function memLost(e){
+  const restarted=e.status===403;  // the page's key is from before the restart; sayRestarted() offers the reload
+  if(++mem.failed<2&&!restarted) return;
+  mem.rows=new Map(); mem.since.clear(); mem.ollama=mem.problem=''; mem.known=mem.available=mem.big=false;
+  if(state.bootReady&&(restarted||e.isNetworkError)) setConnectionState(restarted?'restarted':'offline');
+  memPaint(); paintModelState();
+}
+// A reply knows more about its engine than the last look at it, which can be 20 seconds old: a model
+// that is writing is in memory. "Ollama is off" stood over an answer being written, and the green dot
+// over one that had broken off because Ollama was gone.
+const lastWord={key:'',at:0};
+function memHeard(){
+  const spec=wait.spec; if(!spec||isCloudModel(spec)) return;
+  const name=spec.replace(/^ollama:/,''), key=mbKey(name);
+  lastWord.key=key; lastWord.at=Date.now();
+  if(/^(?:loaded|unloading)$/.test(modelState(spec).kind)) return;
+  const back=!isBig(name)&&!mem.available;
+  if(!isBig(name)){ mem.ollama='running'; mem.available=true; mem.problem=''; mem.slowSince=0; }
+  mem.known=true;
+  mem.rows.set(key,{name,size:0,cpu_percent:0,context:0,expires_in:null,...mem.rows.get(key),state:'loaded',error:''});
+  memPaint(); paintModelState(); memPoll();
+  if(back) loadModelCatalog();
+}
+function memBroke(){ lastWord.at=0; return memPoll(); }
+function memFound(){
+  const gone=mem.failed>1; mem.failed=0;
+  if(state.bootReady&&appGone()) setConnectionState('online');
+  if(gone){ loadModelCatalog(); mbPoll(); }
 }
 // Every second while something is moving, a few seconds while a list of models is open, and now and
 // then for the header, so that it notices Ollama stopping or a model timing out by itself.
 function memEvery(){
-  if(memPending()||mem.ollama==='starting'||(wait.phase&&wait.phase!=='thinking')) return 1000;
-  return memWatched()||!mem.known?4000:document.hidden?120000:20000;
+  if(mem.failed) return document.hidden?20000:Math.min(5000,mem.failed*1000);
+  if(mem.stale||memPending()||mem.ollama==='starting'||(wait.phase&&wait.phase!=='thinking')) return 1000;
+  if(document.hidden) return 120000;  // coming back asks at once, see lookAtModels
+  return mem.ollama==='slow'?3000:memWatched()||!mem.known?4000:20000;
 }
 // Back from another window, from the tray or from sleep: models may have come and gone meanwhile.
-let _modelsSeen=-1e9;
+let _modelsSeen=-1e9, _lookedAt=-1e9;
 function lookAtModels(){
-  if(document.hidden||!state.bootReady) return;
-  memPoll();
+  if(document.hidden||!state.bootReady||performance.now()-_lookedAt<300) return; // both events come together
+  _lookedAt=performance.now(); memPoll();
+  if(mbIsOpen()||mb.pulls.some(p=>p.state==='running')) mbPoll();
   if(performance.now()-_modelsSeen>3000){ _modelsSeen=performance.now(); loadModelCatalog(); }
 }
 document.addEventListener('visibilitychange',lookAtModels);
 window.addEventListener('focus',lookAtModels);
 async function memAct(path,body){
-  clearTimeout(mem.timer); ++mem.seq;
-  try{ memApply(await api(path,body)); }
-  catch(e){ mbToast(e.message||'That didn’t work. Try again.',true); }
+  clearTimeout(mem.timer); const seq=++mem.seq;
+  // Shown the moment it is pressed. What the engine makes of it follows, and a busy one takes its time.
+  const into=path==='/api/models/load', before=new Map(mem.rows), keys=body.all?[...before.keys()]:[mbKey(body.model)];
+  for(const key of keys){
+    const row=before.get(key);
+    if(into) mem.rows.set(key,{name:body.model,state:'loading',size:0});
+    else if(row&&row.state==='loading') mem.rows.delete(key);
+    else if(row&&row.state!=='error') mem.rows.set(key,{...row,state:'unloading',error:''});
+  }
+  memPaint(); paintModelState();
+  try{ const r=await api(path,body); if(seq===mem.seq) memApply(r); }
+  catch(e){
+    // Nothing came of it, so nothing is on its way: "Unloading" stayed for ever.
+    for(const key of keys) if(before.has(key)) mem.rows.set(key,before.get(key)); else mem.rows.delete(key);
+    memPaint(); paintModelState(); mbToast(e.message||'That didn’t work. Try again.',true);
+  }
   memPoll();
 }
 // Into memory now, so that the first reply doesn't wait for it. Nothing happens for a cloud model or
 // one that is already there.
 function loadModel(spec){
-  if(/^(idle|error|off|starting)$/.test(modelState(spec).kind)) memAct('/api/models/load',{model:spec.replace(/^ollama:/,'')});
+  if(/^(idle|error|off|starting|silent)$/.test(modelState(spec).kind)) memAct('/api/models/load',{model:spec.replace(/^ollama:/,'')});
 }
 // One listener for every Load and Unload button, in the menu and in the Models dialog.
 document.addEventListener('click',e=>{
@@ -4384,6 +5129,7 @@ document.addEventListener('click',e=>{
   if(b.hasAttribute('data-mem-all')){ memAct('/api/models/unload',{all:true}); return; }
   if(b.getAttribute('aria-disabled')==='true') return;
   const row=memRow(b.dataset.mem), inside=!!row&&(row.state==='loaded'||row.state==='loading');
+  const fix=row&&row.state==='error'&&loadFix(row); if(fix){ fix[1](); return; }
   memAct(inside?'/api/models/unload':'/api/models/load',{model:b.dataset.mem.replace(/^ollama:/,'')});
 },true);
 function modelMenuFilter(catalog,query){
@@ -4396,53 +5142,80 @@ function modelMenuFilter(catalog,query){
 }
 // The line under a name says what the model asks of this computer, in words. The codes (35B, Q4_K_M)
 // stood beside the name and pushed it out of sight ("unsloth/Qwen4-35B-A3…"); they are in the tooltip.
+// So is who packed it ("bartowski"), which the name says itself where two would read the same.
 const FIT={good:['Runs well','Fits this computer with room to spare.'],
   slow:['Runs slowly','It loads, but part of it runs from ordinary memory, so replies are slow.'],
-  no:['Too big','It needs more memory than this computer has.'],
-  big:['Should run','Too big for the graphics card alone, so it runs across the card, memory and the SSD.'],
-  maybe:['Might run','Bigger than this computer’s memory. Cagentic checks whether it can run before downloading anything.']};
+  no:['Too big','It needs more memory than this computer has.']};
 function modelFacts(m){
+  if(mb.deleting.has(mbKey(m.spec))) return 'Deleting…';
   if(m.missing) return 'Not installed';
-  return [m.remote?'':fmtSize(m.size),m.fit==='no'?'Too big for this computer':(FIT[m.fit]||[''])[0],m.owner].filter(Boolean).join(' · ');
+  if(m.unsupported&&mm.why===m.spec) return m.unsupported;
+  return [m.remote?'':fmtSize(m.size),m.unsupported?'Can’t run':fitWords(m.fit),m.sees&&(!m.remote||mm.sees)?'Sees pictures':''].filter(Boolean).join(' · ');
 }
+function fitWords(fit){ return fit==='no'?'Too big for this computer':(FIT[fit]||[''])[0]; }
 // Every model that can be chosen: one list for the menu, the settings and the command palette.
 function mmModels(){ return (mm.catalog||fallbackCatalog()).groups.flatMap(g=>g.models); }
-function renderModelMenu(){
+// Those of them that can answer. The menu has the others too, with the reason.
+function canAnswer(m){ return !m.unsupported&&!m.missing; }
+function readyModels(){ return mmModels().filter(canAnswer); }
+function showAllModels(){ mm.sees=false; renderModelMenu(); $('#mmSearch').focus(); }
+$('#mmOnly button').onclick=showAllModels;
+// A list that draws itself again leaves the rows where they are while the pointer is in it, and what is
+// new comes last. A download that ended put its model second here and first in the Models window, and
+// the click meant for the one that had stood there chose that, or unloaded it.
+function inPlace(box,rows,nameOf){
+  const was=box.matches(':hover')?[...box.querySelectorAll('[data-m],[data-row]')].map(r=>r.dataset.m||r.dataset.row):[];
+  const at=r=>{ const i=was.indexOf(nameOf(r)); return i<0?was.length:i; };
+  return rows.sort((a,b)=>at(a)-at(b));
+}
+function renderModelMenu(again){
   const list=$('#mmList'); if(!list) return;
   const catalog=mm.catalog||fallbackCatalog(), active=state.settings.model, query=$('#mmSearch').value.trim();
-  const groups=modelMenuFilter(catalog,query);
+  let groups=modelMenuFilter(catalog,query);
+  // Opened from a picture: only those that see it, and those nobody knows it of.
+  if(mm.sees) groups=groups.map(g=>({...g,models:g.models.filter(m=>m.sees!==false&&canAnswer(m))})).filter(g=>g.models.length);
   let html='', n=0;
   groups.forEach(g=>{
     html+='<div class="mm-group" role="presentation">'+esc(g.label)+'</div>';
     // The one in use leads its group: it is what most visits here are about.
-    [...g.models].sort((a,b)=>(b.spec===active)-(a.spec===active)).forEach(m=>{
+    const rows=[...g.models].sort((a,b)=>(b.spec===active)-(a.spec===active));
+    (again===true?inPlace(list,rows,m=>m.spec):rows).forEach(m=>{
       const on=m.spec===active, local=g.id==='local'&&!m.remote, facts=modelFacts(m);
-      const tip=[m.spec.replace(/^ollama:/,''),m.params?m.params+' parameters':'',m.quant].filter(Boolean).join('\n');
-      html+='<div class="mm-row" role="presentation"><button class="mm-item'+(on?' active':'')+'" type="button" role="option" tabindex="-1" id="mmOpt'+n+'" aria-selected="'+(on?'true':'false')+'" data-i="'+n+'" data-m="'+esc(m.spec)+'" title="'+esc(tip)+'">'+
+      // Ollama counts all that is in the file, a table of n-grams too: "56B" under Qwen4 35B.
+      const size=m.params&&!/\d[BM]\b/.test(modelTitle(m.spec))?m.params+' parameters':'';
+      const tip=[m.spec.replace(/^ollama:/,''),size,m.quant,m.unsupported||m.fit_note].filter(Boolean).join('\n');
+      html+='<div class="mm-row" role="presentation"><button class="mm-item'+(on?' active':'')+(m.unsupported?' cant':'')+'" type="button" role="option" tabindex="-1" id="mmOpt'+n+'" aria-selected="'+(on?'true':'false')+'" data-i="'+n+'" data-m="'+esc(m.spec)+'" title="'+esc(tip)+'">'+
         '<span class="mm-tick" aria-hidden="true">'+(on?'<svg class="ico sm"><use href="#i-check"/></svg>':'')+'</span>'+
         '<span class="mm-text"><span class="mm-name">'+esc(modelTitle(m.spec))+'</span>'+
         (local&&!m.missing?'<span class="mm-sub mem-detail hidden" data-mem-detail="'+esc(m.spec)+'"></span>':'')+
         (facts?'<span class="mm-sub mm-facts'+(m.missing?' is-bad':'')+'">'+esc(facts)+'</span>':'')+'</span></button>'+
         (m.missing?'<button class="mm-mem" type="button" data-mm-get="'+esc(m.spec)+'">Download</button>'
-          :local?'<button class="mm-mem hidden" type="button" data-mem="'+esc(m.spec)+'"></button>':'')+'</div>';
+          :local&&!mb.deleting.has(mbKey(m.spec))?'<button class="mm-mem hidden" type="button" data-mem="'+esc(m.spec)+'"></button>':'')+'</div>';
       n++;
     });
   });
-  if(!n) html=query
+  $('#mmOnly').classList.toggle('hidden',!mm.sees||!n);
+  if(!n) html=mm.sees&&query
+    ?'<div class="mm-empty">None of these can see pictures<button type="button" class="mm-mem" data-mm-all>Show all</button></div>'
+    :mm.sees
+    ?'<div class="mm-empty">None of your models can see pictures<button type="button" class="mm-mem" data-mm-first>Get one that can</button></div>'
+    :query
     ?'<div class="mm-empty">Not on this computer<button type="button" class="mm-mem" data-mm-find>Search for “'+esc(query)+'” to download</button></div>'
     :'<div class="mm-empty">No models yet<button type="button" class="mm-mem" data-mm-first>See what runs well here</button></div>';
   // Drawn again only when something changed: a click whose row is replaced halfway never arrives.
   if(html!==mm.html){
+    const had=list.contains(document.activeElement);
     list.innerHTML=mm.html=html;
+    if(had) $('#mmSearch').focus({preventScroll:true}); // or it fell out of the menu, and Esc did nothing
     mm.rows=[...list.querySelectorAll('.mm-item')];
     mm.rows.forEach(it=>{ it.onclick=()=>switchModel(it.dataset.m); it.parentElement.onmousemove=()=>modelMenuMark(+it.dataset.i,false); });
   }
   memPaint();
   const current=mm.rows.findIndex(it=>it.dataset.m===active);
   modelMenuMark(query||current<0?0:current,true);
-  const cloud=catalog.groups.some(g=>g.id==='openai'||g.id==='anthropic');
+  const cloud=catalog.groups.some(g=>g.id==='anthropic'||g.id==='openai'&&!atHome('openai:'));
   $('#mmProviders').textContent=cloud?'Cloud models':'Use ChatGPT or Claude';
-  stSetRadio($('#mmEffort'),catalog.effort||state.settings.effort||'');
+  stSetRadio($('#mmEffort'),state.settings.effort||'');
 }
 function modelMenuMark(i,scroll){
   if(!mm.rows.length){ mm.at=-1; $('#mmSearch').removeAttribute('aria-activedescendant'); return; }
@@ -4457,72 +5230,90 @@ function modelMenuMark(i,scroll){
 function refreshModelMenu(){
   if(!modelMenuOpen()) return;
   const at=mm.rows[mm.at], kept=at&&at.getAttribute('aria-selected')!=='true'?at.dataset.m:'', top=$('#mmList').scrollTop;
-  renderModelMenu();
+  renderModelMenu(true);
   const row=kept?mm.rows.findIndex(it=>it.dataset.m===kept):-1;
-  if(row>=0){ modelMenuMark(row,false); $('#mmList').scrollTop=top; }
+  if(row>=0) modelMenuMark(row,false);
+  $('#mmList').scrollTop=top; // also for whoever scrolled by touch or with the bar, which moves no mark
 }
 // Asks the gateway for another model and answers with what went wrong, if anything did. The
 // header shows the choice at once. One made while another is on its way is sent after it, never
 // beside it, so that the last choice is the one that stands.
 async function chooseModel(spec){
-  mm.wish=spec; setModelBadge(spec);
-  if(mm.switching) return null;
-  mm.switching=true;
-  let sent, model, error;
+  const under=mm.switching; mm.wish=spec; mm.switching=true; setModelBadge();
+  if(under) return null;
+  let sent, model, error, later, done; mm.settled=new Promise(r=>{ done=r; });
   do{
     sent=mm.wish; error=null;
-    try{ model=(await api('/api/model',{model:sent})).model; setConnectionState('online'); }
+    // What somebody chooses is also what their new chats begin with.
+    try{ const r=await api('/api/model',{model:sent}); model=state.settings.default_model=r.model; later=!!r.after_reply; setConnectionState('online'); }
     catch(e){ error=e; if(e.isNetworkError) setConnectionState('offline'); }
   }while(mm.wish!==sent);
   if(error) try{ model=(await api('/api/settings')).model; }catch(e){}
   mm.switching=false; mm.changes++;
   adoptModel(model===undefined?state.settings.model:model);
-  return {error};
+  done(!error);
+  return {error,later};
 }
+// The model the header names: the one just chosen, also while the gateway is still taking the choice.
+function modelNamed(){ return mm.switching?mm.wish:state.settings.model; }
+// A message sent right after a choice is for the model just chosen, so the gateway learns of that first.
+// False when it can't be had: the one before it may be another company's, and it wasn't asked.
+async function choiceTaken(){ return !mm.switching||mm.settled; }
 // Reading a model from the disk is the longest wait there is, and it only began when a message was
 // sent. It begins with the first words typed now, so much of it is over by then. Once per model and
 // message: someone who cancels or unloads it while writing doesn't get it back at the next key.
 let _warmed='';
 function warmModel(){
   const spec=state.settings.model, text=input.value.trim();
-  if(!spec||!text||text.startsWith('/')||state.busy||_warmed===spec||!/^(idle|starting)$/.test(modelState(spec).kind)||!mem.known) return;
+  // Not while another one is being chosen: whoever typed right after the click loaded the model they had
+  // just left, and the one they wanted had to wait until that was in memory.
+  if(mm.switching||!spec||!text||text.startsWith('/')||state.busy||_warmed===spec||!/^(idle|starting)$/.test(modelState(spec).kind)||!mem.known) return;
   _warmed=spec; loadModel(spec);
 }
 // Choosing a model means wanting to use it, so it goes into memory at once and the first message
 // doesn't wait for it. (It took two clicks, Use and then Load, and the difference was a riddle.)
 // Null when another choice came after this one, else {error} with what went wrong, if anything did.
 async function takeModel(m){
-  const before=state.settings.model;
-  if(m!==before||mm.switching){ const r=await chooseModel(m); if(!r||r.error) return r; }
-  // Two models at once would fight over the memory in the middle of a reply.
-  if(state.busy){ if(m!==before) toast(modelTitle(state.settings.model)+' will answer your next message'); return {}; }
+  const before=state.settings.model; let later=false;
+  if(m!==before||mm.switching){ const r=await chooseModel(m); if(!r||r.error) return r; later=r.later; }
+  // Two models at once would fight over the memory in the middle of a reply. A message that still waits
+  // for its model gets this one, and the gateway loads it.
+  if(state.busy){ if(later) toast(modelTitle(state.settings.model)+' will answer your next message'); return {}; }
   if(m!==before&&modelState(before).kind==='loading') await memAct('/api/models/unload',{model:before.replace(/^ollama:/,'')});
   loadModel(state.settings.model);
   return {};
 }
 async function switchModel(m){
-  if(!state.bootReady) return;
+  if(!state.bootReady||mb.deleting.has(mbKey(m))) return;
+  // The gateway would refuse it. Why is said in its row, and the menu stays open for another one.
+  if((catalogRow(m)||{}).unsupported&&modelMenuOpen()&&m!==state.settings.model){ mm.why=m; refreshModelMenu(); return; }
   const then=mm.then;
-  closeModelMenu(); input.focus(); mm.chosenAt=performance.now();
+  closeModelMenu(); input.focus();
   const r=await takeModel(m);
-  if(r&&r.error) toast(r.error.message||'The model could not be switched.',true);
+  if(r&&r.error) toast(r.error.message||'Couldn’t switch the model. Try again.',true);
   else if(r&&then) then();
 }
+// As with a model, the last of several quick choices is the one that stands, and a list that was asked
+// for before it doesn't put the old one back (the menu asks for one each time it opens).
 async function setMenuEffort(level){
-  const group=$('#mmEffort'), before=(mm.catalog&&mm.catalog.effort)||state.settings.effort||'';
-  stSetRadio(group,level);
-  try{
-    const r=await api('/api/effort',{effort:level});
-    state.settings.effort=r.effort; if(mm.catalog) mm.catalog.effort=r.effort;
-  }catch(e){ stSetRadio(group,before); toast(e.message||'Effort could not be changed.',true); }
+  const first=!mm.effort; let is=state.settings.effort||'', sent, error;
+  const show=now=>{ mm.changes++; state.settings.effort=now; stSetRadio($('#mmEffort'),now); };
+  mm.effort=level; show(level);
+  if(!first) return;
+  do{
+    sent=mm.effort; error=null;
+    try{ is=(await api('/api/effort',{effort:sent})).effort; }catch(e){ error=e; }
+  }while(mm.effort!==sent);
+  mm.effort=''; show(is); loadModelCatalog();  // the list on its way was from before this, also about the model
+  if(error) toast(error.message||'Couldn’t change the effort. Try again.',true);
 }
-function toggleModelMenu(open){
+function toggleModelMenu(open,sees=false){
   if(!state.bootReady) return;
   const menu=$('#modelMenu'), opening=open===true||menu.classList.contains('hidden');
   if(!opening){ closeModelMenu(); return; }
   closeHeaderMenu();
   mm.from=document.activeElement===input?input:$('#modelSwitch'); // where Esc goes back to
-  $('#mmSearch').value='';
+  $('#mmSearch').value=''; mm.why=''; mm.sees=sees;
   menu.classList.remove('hidden');
   $('#modelSwitch').setAttribute('aria-expanded','true');
   renderModelMenu();
@@ -4530,19 +5321,54 @@ function toggleModelMenu(open){
   loadModelCatalog(); memPoll();
 }
 // From inside a click: the same click, on its way up, would close the menu again.
-// *then* runs once a model has been chosen in it ("Try another model" under a failed reply).
-function toggleModelMenuSoon(ms=0,then=null){ setTimeout(()=>{ toggleModelMenu(true); mm.then=then; },ms); }
+// *then* runs once a model has been chosen in it ("Try another model" under a failed reply), and
+// *sees* leaves out the models that can't see pictures.
+function toggleModelMenuSoon(ms=0,then=null,sees=false){ setTimeout(()=>{ toggleModelMenu(true,sees); mm.then=then; },ms); }
+// "/model qwen3": the one that is meant is chosen as if it had been clicked. With several, or none,
+// the menu opens on what was typed. (It was looked up in a list of its own, with models that can't
+// chat, and "llama" fitted every model of Ollama.)
+async function findInModelMenu(words){
+  if(words&&!mm.catalog) await loadModelCatalog();
+  const key=mbKey(words.replace(/^ollama:/,'')), found=words?modelMenuFilter(mm.catalog||fallbackCatalog(),words).flatMap(g=>g.models):[];
+  const m=found.find(m=>mbKey(m.spec.replace(/^ollama:/,''))===key)||(found.length===1?found[0]:null);
+  if(m&&!m.missing){ switchModel(m.spec); return; }
+  toggleModelMenu(true); $('#mmSearch').value=words; renderModelMenu();
+}
 function modelMenuOpen(){ return !$('#modelMenu').classList.contains('hidden'); }
 function closeModelMenu(){
   mm.then=null;
   $('#modelMenu').classList.add('hidden');
   $('#modelSwitch').setAttribute('aria-expanded','false');
 }
-// A model is chosen with the first click of a double click and the menu is gone. The second one
-// would press what lay under it, such as a suggestion that writes itself into the message box.
-for(const type of ['mousedown','mouseup','click','dblclick']) document.addEventListener(type,e=>{
-  if(e.detail>1&&performance.now()-mm.chosenAt<600){ e.preventDefault(); e.stopPropagation(); }
+// Many people double-click everything. Where the first click had put something else under the pointer,
+// the second one pressed that: Download became Cancel, and the download was gone before it began. The
+// same for a switch or a menu that says the opposite now, and for what lay under a menu that closed.
+// The words alone don't tell two buttons apart: the menu's "Delete" and the one in the question after
+// it, or the crosses of two rows. A number in a button with a name of its own may change by itself.
+const PRESSABLE='button,a,summary,label,input,[role="button"]';
+function pressOf(el){
+  const b=el.closest&&el.closest(PRESSABLE); if(!b) return '';
+  const says=b.getAttribute('aria-label')||b.textContent.trim()||b.title, box=b.control||b;
+  return [b.closest('[id]')?.id,b.closest('[data-row]')?.dataset.row,b.id?says.replace(/ ?\d+/g,''):says,box.checked,b.parentElement.open,
+    ...['expanded','pressed','checked'].map(is=>b.getAttribute('aria-'+is))].join('\n');
+}
+let _firstPress='', _begun=null;
+for(const type of ['mousedown','click']) document.addEventListener(type,e=>{
+  const is=pressOf(e.target), other=e.detail>1&&is!==_firstPress;
+  if(other){ e.preventDefault(); e.stopPropagation(); } // nor does it take the focus
+  if(type==='click') return;
+  if(e.detail<2) _firstPress=is;
+  _begun=e.button||other||!is?null:{is,b:e.target.closest(PRESSABLE)};
 },true);
+// A list can be drawn again between the press and the release. The browser drops such a click, and
+// people press again: the same button in the same row has it after all.
+document.addEventListener('mouseup',e=>{
+  const was=_begun; _begun=null;
+  if(!was||was.b.isConnected||e.button||pressOf(e.target)!==was.is) return;
+  e.target.closest(PRESSABLE).dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,view:window,detail:1,clientX:e.clientX,clientY:e.clientY}));
+},true);
+// And Enter held a moment too long is one press.
+document.addEventListener('keydown',e=>{ if(e.repeat&&e.key==='Enter'&&e.target.closest('button,a')) e.preventDefault(); },true);
 // The menu belongs to whoever is in it: Tab past its end, or a shortcut leading elsewhere, closes it.
 document.addEventListener('focusin',e=>{
   if(modelMenuOpen()&&!e.target.closest('#modelMenu,#modelSwitch')) closeModelMenu();
@@ -4560,15 +5386,21 @@ $('#mmSearch').addEventListener('input',renderModelMenu);
 $('#mmSearch').addEventListener('keydown',e=>{
   if(e.isComposing) return;
   if(e.key==='ArrowDown'||e.key==='ArrowUp'){ e.preventDefault(); modelMenuMark(mm.at+(e.key==='ArrowDown'?1:-1),true); }
-  else if(e.key==='Home'&&!e.currentTarget.value){ e.preventDefault(); modelMenuMark(0,true); }
-  else if(e.key==='End'&&!e.currentTarget.value){ e.preventDefault(); modelMenuMark(mm.rows.length-1,true); }
+  // Home and End belong to the words, when there are any.
+  else if(LIST_KEYS[e.key]&&(/^Page/.test(e.key)||!e.currentTarget.value)){ e.preventDefault(); modelMenuMark(Math.max(0,Math.min(mm.rows.length-1,mm.at+LIST_KEYS[e.key])),true); }
   else if(e.key==='Enter'){
     e.preventDefault();
     const it=mm.rows[mm.at]||$('#mmList .mm-empty button'); if(it) it.click();
   }
 });
 $('#modelMenu').addEventListener('keydown',e=>{
-  if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); closeModelMenu(); mm.from.focus(); }
+  if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); closeModelMenu(); mm.from.focus(); return; }
+  // A click on Unload leaves the keyboard on it: a word went nowhere, and the space after it pressed
+  // the button again. It looks for a model, and the arrows go through the list.
+  if(inUse(e.target,FIELDS)) return;
+  const by={ArrowDown:1,ArrowUp:-1}[e.key];
+  if(by||typesText(e)) $('#mmSearch').focus();
+  if(by){ e.preventDefault(); modelMenuMark(mm.at+by,true); }
 });
 $('#mmEffort').addEventListener('click',e=>{
   const b=e.target.closest('[data-effort]'); if(b&&b.getAttribute('aria-checked')!=='true') setMenuEffort(b.dataset.effort);
@@ -4581,12 +5413,13 @@ $('#mmEffort').addEventListener('keydown',e=>{
 });
 $('#mmList').addEventListener('click',e=>{
   const get=e.target.closest('[data-mm-get]'), first=e.target.closest('[data-mm-first]'), find=e.target.closest('[data-mm-find]');
+  if(e.target.closest('[data-mm-all]')){ showAllModels(); return; }
   if(!get&&!first&&!find) return;
   const query=$('#mmSearch').value.trim();
   closeModelMenu();
-  if(first) openModels(); else findModel(get?get.dataset.mmGet:query,!!get);
+  if(first) openModels('recommended'); else findModel(get?get.dataset.mmGet:query,!!get);
 });
-$('#mmBrowse').onclick=()=>{ closeModelMenu(); openModels(); };
+$('#mmBrowse').onclick=()=>{ closeModelMenu(); openModels('recommended'); };
 $('#mmTuning').onclick=()=>{ closeModelMenu(); openSettings('tuning'); };
 $('#mmProviders').onclick=()=>{ closeModelMenu(); openSettings('models',{focus:'#stProviders'}); };
 
@@ -4604,12 +5437,12 @@ function toggleHeaderMenu(){
   if(opening) syncHeaderMenu();
   menu.classList.toggle('hidden',!opening);
   trigger.setAttribute('aria-expanded',opening?'true':'false');
-  if(opening) requestAnimationFrame(()=>menu.querySelector('.header-menu-item:not([disabled]):not([hidden])')?.focus());
+  if(opening) requestAnimationFrame(()=>menu.querySelector('.ctx-item:not([disabled]):not([hidden])')?.focus());
 }
 $('#headerMenuBtn').addEventListener('click',e=>{ e.stopPropagation(); toggleHeaderMenu(); });
 $('#headerMenu').addEventListener('click',e=>e.stopPropagation());
 $('#headerMenu').addEventListener('keydown',e=>{
-  const items=[...e.currentTarget.querySelectorAll('.header-menu-item:not([disabled]):not([hidden])')]; if(!items.length) return;
+  const items=[...e.currentTarget.querySelectorAll('.ctx-item:not([disabled]):not([hidden])')]; if(!items.length) return;
   const at=Math.max(0,items.indexOf(document.activeElement));
   if(e.key==='ArrowDown'||e.key==='ArrowUp'){
     e.preventDefault(); items[(at+(e.key==='ArrowDown'?1:-1)+items.length)%items.length].focus();
@@ -4625,14 +5458,133 @@ document.addEventListener('click',e=>{
   if(!e.target.closest('.header-actions')) closeHeaderMenu();
 });
 
+// ---- NOTICES ----------------------------------------------------------------
+// A reminder that is due, an event about to start, a routine's result. They were a message of the
+// system and nothing else: gone after five seconds, with nothing to press and nowhere to find them.
+const notices={timer:0,seq:0,seen:null};
+async function lookAtNotices(){
+  clearTimeout(notices.timer); const seq=++notices.seq; let next=30;
+  try{ const r=await api('/api/notices'); if(seq!==notices.seq) return; paintNotices(r); next=r.next+1; }
+  catch(e){ if(seq!==notices.seq) return; }  // no answer: the bell stays as it is
+  notices.timer=setTimeout(lookAtNotices,1000*Math.max(1,Math.min(next,document.hidden?300:30)));
+}
+function noticeRow(n){
+  const act=(name,label,until)=>'<button class="st-btn'+(name==='later'?' quiet':'')+'" type="button" data-act="'+name+'"'+(until?' data-until="'+until+'"':'')+'>'+label+'</button>';
+  return '<li class="notice" data-id="'+esc(n.id)+'"><div class="notice-text"><strong>'+esc(n.title)+'</strong>'+(n.detail?'<small>'+esc(n.detail)+'</small>':'')+'</div>'+
+    '<button class="icon-btn sm" type="button" data-act="dismiss" title="Hide" aria-label="Hide: '+esc(n.title)+'"><svg class="ico sm" aria-hidden="true"><use href="#i-close"/></svg></button>'+
+    (n.kind==='reminder'?'<div class="notice-acts">'+act('done','Done')+act('later','In 1 hour','in 1 hour')+act('later','Tomorrow','tomorrow at 9:00')+'</div>':'')+
+    (n.failed?'<div class="notice-acts">'+act('again','Try again')+'</div>':n.chat?'<div class="notice-acts">'+act('open','Open')+'</div>':'')+'</li>';
+}
+function paintNotices(r){
+  const list=$('#noticeList'), html=r.items.map(noticeRow).join('');
+  const inside=$('#noticePanel').contains(document.activeElement);
+  // At the start as well, for what fell due while Cagentic was closed.
+  const fresh=r.items.filter(n=>n.unread&&!(notices.seen?notices.seen.has(n.id):n.announced));
+  notices.seen=new Set(r.items.map(n=>n.id)); notices.items=r.items;
+  if(!r.items.length) closeNotices();
+  $('#noticeWrap').hidden=!r.items.length;
+  $('#noticeCount').textContent=r.unread>9?'9+':r.unread||'';
+  $('#noticeBtn').setAttribute('aria-label',r.unread?'Notifications, '+r.unread+' new':'Notifications');
+  if(notices.html!==html){
+    // Not on every look: the button under the pointer would be a new one each time.
+    notices.html=list.innerHTML=html;
+    if(inside) (r.items.length?$('#noticePanel'):input).focus();
+  }
+  if(!$('#noticePanel').classList.contains('hidden')&&r.unread) noticeAct({action:'read_all'});
+  if(!fresh.length) return;
+  // The system has shown it already, unless that is switched off or this window was in front.
+  const quiet=fresh.filter(n=>!n.announced), say=list=>list.length>1?list.length+' new notifications':list[0].title;
+  if(quiet.length) toast(say(quiet),false,{label:'Show',run:openNotices});
+  else $('#noticeStatus').textContent=say(fresh);
+}
+async function noticeAct(body){
+  const seq=++notices.seq;
+  try{ const r=await api('/api/notices',body); if(seq===notices.seq) paintNotices(r); if(r.said) toast(r.said); }
+  catch(e){ toast(e.message||'That didn\u2019t work. Try again.',true); }
+  if(seq===notices.seq) lookAtNotices();
+}
+function openNotices(){
+  if($('#noticeWrap').hidden) return;
+  closeModelMenu(); closeHeaderMenu();
+  $('#noticePanel').classList.remove('hidden'); $('#noticeBtn').setAttribute('aria-expanded','true');
+  $('#noticePanel').focus();
+  noticeAct({action:'read_all'});
+}
+function closeNotices(restoreFocus=false){
+  const panel=$('#noticePanel'); if(panel.classList.contains('hidden')) return;
+  const inside=panel.contains(document.activeElement);
+  panel.classList.add('hidden'); $('#noticeBtn').setAttribute('aria-expanded','false');
+  if(inside&&restoreFocus) $('#noticeBtn').focus();
+}
+$('#noticeBtn').addEventListener('click',()=>{ $('#noticePanel').classList.contains('hidden')?openNotices():closeNotices(true); });
+$('#noticeList').addEventListener('click',e=>{
+  // The second half of a double click lands on the notice that moved up.
+  const b=e.target.closest('[data-act]'); if(!b||e.detail===2) return;
+  const id=b.closest('.notice').dataset.id, open=b.dataset.act==='open';
+  if(open){ closeNotices(); loadChat(notices.items.find(n=>n.id===id).chat); }
+  noticeAct({id,action:open?'dismiss':b.dataset.act,until:b.dataset.until||''});
+});
+document.addEventListener('click',e=>{ if(!e.target.closest('#noticeWrap,#appToast')) closeNotices(); });
+document.addEventListener('visibilitychange',()=>{ if(!document.hidden&&state.bootReady) lookAtNotices(); });
+
+// ---- IN THE BACKGROUND ------------------------------------------------------
+/* What this chat has running beside the conversation: a helper, or a command such as a server. It was
+   nowhere to be seen, so nobody knew why the computer was busy, or could end it. And what a helper had
+   found was only there after the next message. */
+const beside={timer:0,seq:0,chat:'',busy:false,jobs:'',told:new Set()};
+async function lookBeside(answer){
+  clearTimeout(beside.timer); const seq=++beside.seq, chat=state.currentId;
+  if(chat!==beside.chat){
+    // From here on the bell says how the work in the chat before this one ends.
+    if(beside.busy) lookAtNotices();
+    beside.chat=chat; beside.busy=false; paintBeside([]);
+  }
+  const looking=!document.hidden&&document.hasFocus(); let r;
+  try{ r=await (answer||api('/api/background?chat='+encodeURIComponent(chat)+(looking?'&looking=1':''))); }
+  catch(e){ if(answer) toast(e.message||'That didn\u2019t work. Try again.',true); r=null; }
+  if(seq!==beside.seq||chat!==state.currentId) return;
+  if(r){
+    paintBeside(r.running); beside.busy=!!r.running.length||r.more;
+    // The bell has nothing to say any more about what is on the screen now.
+    if(looking&&(notices.items||[]).some(n=>n.kind==='background'&&n.chat===chat)) lookAtNotices();
+    // Not into the middle of a reply: its end looks again.
+    const news=state.busy?[]:r.ended.filter(m=>!beside.told.has(m.tool_details[0].job));
+    if(news.length){
+      drawSaved(news); scrollDown(); refreshContextMeter(); refreshChats();
+      $('#responseStatus').textContent=news.map(m=>m.tool_details[0].step+': '+m.tool_details[0].summary).join('. ');
+    }
+  }
+  if(beside.busy) beside.timer=setTimeout(lookBeside,2000);
+}
+function paintBeside(jobs){
+  const box=$('#besideBox'), list=$('#besideList'), now=jobs.map(j=>j.id).join();
+  box.classList.toggle('hidden',!jobs.length);
+  // Only what changes is written again: the Stop button under the pointer would be a new one each time.
+  if(now!==beside.jobs){
+    beside.jobs=now;
+    list.innerHTML=jobs.map(j=>'<li class="queue-row" data-job="'+esc(j.id)+'"><span class="tool-spin" aria-hidden="true"></span><span class="queue-text" title="'+esc(j.title)+'">'+esc(j.title)+'<span class="queue-now"></span></span><span class="queue-files"></span>'+
+      '<button class="icon-btn sm" type="button" title="Stop" aria-label="Stop: '+esc(j.title)+'"><svg class="ico" aria-hidden="true"><use href="#i-stop"/></svg></button></li>').join('');
+  }
+  jobs.forEach((j,i)=>{
+    const row=list.children[i];
+    row.querySelector('.queue-files').textContent=fmtSeconds(j.seconds*1000);
+    row.querySelector('.queue-now').textContent=j.now||'';
+  });
+}
+$('#besideList').addEventListener('click',e=>{
+  const b=e.target.closest('button'); if(!b||b.disabled) return;
+  b.disabled=true; lookBeside(api('/api/background',{stop:b.closest('li').dataset.job,chat:state.currentId}));
+  input.focus({preventScroll:true});
+});
+// Somebody who comes back to the window has seen it now, and then the bell needn't say it.
+window.addEventListener('focus',()=>{ if(state.bootReady) lookBeside(); });
+
 // ---- DRAWER / MODAL ---------------------------------------------------------
 const SIDEBAR_MEDIA=window.matchMedia('(min-width: 901px)');
 let _sidebarCollapsed=false;
 let _sidebarReturnFocus=null;
 try{ _sidebarCollapsed=localStorage.getItem('cagentic_sidebar_collapsed')==='1'; }catch(e){}
-function _saveSidebarState(){
-  try{ localStorage.setItem('cagentic_sidebar_collapsed',_sidebarCollapsed?'1':'0'); }catch(e){}
-}
+function _saveSidebarState(){ keepLook('cagentic_sidebar_collapsed',_sidebarCollapsed?'1':'0'); }
 function syncSidebarUI(){
   const panel=$('#sessionsPanel'), backdrop=$('#backdrop'), app=$('#app');
   if(!panel||!backdrop||!app) return;
@@ -4693,17 +5645,17 @@ window.addEventListener('resize',()=>requestAnimationFrame(clampHudWindows));
 function toggleVoiceOut(){
   state.voiceOut=!state.voiceOut;
   const vb=$('#voiceOutBtn');
-  vb.classList.toggle('active', state.voiceOut);
-  vb.setAttribute('aria-pressed', state.voiceOut?'true':'false');
-  vb.title='Read replies aloud: '+(state.voiceOut?'on':'off');
-  const stateLabel=$('#voiceOutState'); if(stateLabel) stateLabel.textContent=state.voiceOut?'On':'Off';
+  vb.setAttribute('aria-checked', state.voiceOut?'true':'false');
   const pref=$('#prefVoiceOut'); if(pref) pref.checked=state.voiceOut;
-  if(!state.voiceOut && window.speechSynthesis){ _speechRun++; speechSynthesis.cancel(); window.__jSpeak=false; }
-  try{ localStorage.setItem('cagentic_voiceout', state.voiceOut?'1':'0'); }catch(e){}
+  if(!state.voiceOut) hush();
+  keepLook('cagentic_voiceout',state.voiceOut?'1':'0');
 }
 
 // ---- SEND -------------------------------------------------------------------
+function somethingToSend(){ return !!input.value.trim()||_attachments.length>0; }
 function syncComposerState(){
+  // Then Enter sends it, and the card above must not claim the key.
+  log.classList.toggle('to-send',somethingToSend());
   const ready=_attachments.some(a=>a.path&&!a.error&&!a.pending), uploading=_attachments.some(a=>a.pending);
   const typed=input.value.trim(), something=!!typed||ready;
   // The next message can be written, given files and sent while a reply is still coming; it waits its
@@ -4715,11 +5667,11 @@ function syncComposerState(){
   sendBtn.classList.toggle('hidden',state.busy&&!next);
   $('#stopBtn').classList.toggle('hidden',!state.busy); $('#stopBtn').classList.toggle('aside',next);
   sendBtn.disabled=!state.bootReady||uploading||!something;
-  sendBtn.title=uploading?'Your file is still being added':state.busy?'Send when this reply is done (Enter)':'Send (Enter)';
+  sendBtn.title=uploading?'Your file is still being added':(state.busy?'Send when this reply is done':'Send')+' ('+sendKey()+')';
 }
 function setBusy(on){
   state.busy=on; log.setAttribute('aria-busy',on?'true':'false');
-  if(!on) log.querySelectorAll('.msg-row.live').forEach(r=>r.classList.remove('live'));
+  if(!on) log.querySelectorAll('.msg-row.live').forEach(closeReply);
   // The in-thread indicator already says "Thinking…" with a timer; saying it a
   // second time under the composer was noise. The label stays for screen readers.
   const bl=$('#busyLabel');
@@ -4731,40 +5683,44 @@ function setBusy(on){
 function settleStaleTurnUI(){
   [...live.toolRows.values()].forEach(row=>{ if(row.classList.contains('pending')) finishToolRow(row,{}); });
 }
+// At the end of a reply the cursor is for the next message, unless something is selected (it was
+// gone before Ctrl+C) or being used.
+function takeBackCursor(){
+  if((WORKSPACE_OVERLAY_MEDIA.matches&&document.body.classList.contains('workspace-open'))||_visibleDialog()||menuOpen()) return;
+  if(inUse(document.activeElement)||!getSelection().isCollapsed) return;
+  input.focus({preventScroll:true});
+}
 function finishTurn(announce=true, refresh=true){
   settleStaleTurnUI(); _warmed='';
   // What is said from here on is not part of this reply.
   setBusy(false); resetLive(); refreshContextMeter();
+  if(beside.busy) lookBeside();
   const status=$('#responseStatus');
   if(status&&announce){ status.textContent='Response complete'; setTimeout(()=>{ if(status.textContent==='Response complete') status.textContent=''; },1800); }
   else if(status) status.textContent='';
-  if(!(WORKSPACE_OVERLAY_MEDIA.matches&&document.body.classList.contains('workspace-open'))&&!_visibleDialog()&&!modelMenuOpen()) input.focus();
+  takeBackCursor();
   _abortCtrl=null;
   // `announce` is true only for a reply that completed normally.
-  const next=unqueue(!announce);
-  if(next&&announce){
-    setTimeout(()=>send(next.message,next.presentation),0);
-    return;
-  }
+  if(!announce) unqueue(true);
+  else if(_queue.length){ setTimeout(sendWaiting,0); return; }
   if(refresh) refreshChats();
 }
-let _abortCtrl=null, _stopping=false;
-async function abortGeneration({announce=true,refresh=true}={}){
-  if(!state.busy||_stopping) return;
-  _stopping=true;
+let _abortCtrl=null;
+async function abortGeneration(){
+  if(!state.busy||live.stopping) return;
+  const mine=live, which={chat:state.currentId,reply:mine.id}; mine.stopping=true;
   // Let go of the stream before telling the gateway. The other way round, a reply that ended by
   // itself in between sent the waiting message, and this Stop then cut off its answer.
-  const own=_abortCtrl; if(own) own.abort();
+  hangUp();
   // The half-written reply stays on screen, so it has to stop looking live:
   // without this its block cursor kept blinking until the page was reloaded.
   clearThinking(); settleLiveBody(); settleStaleTurnUI();
-  try{ await fetch('/api/abort',{method:'POST'}); }catch(e){}
-  _stopping=false;
-  if(_abortCtrl!==own) return;   // another chat was opened while the gateway answered
+  try{ await fetch('/api/abort',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(which)}); }catch(e){}
+  if(live!==mine) return;   // another chat was opened while the gateway answered
   const undone=undoEmptyEdit();
-  if(announce&&!undone) addEnding({how:'stopped',text:'This reply was stopped.'});
-  finishTurn(false,refresh&&!undone);
-  if(announce&&undone){ undone(); toast('Stopped. The old reply is still here.'); }
+  if(!undone) addEnding({how:'stopped',text:'This reply was stopped.'});
+  finishTurn(false,!undone);
+  if(undone){ undone.reopen(); if(undone.answer) toast('Stopped. The old reply is still here.'); }
 }
 function restoreComposerDraft(text,presentation={}){
   const display=presentation.displayText!==undefined?presentation.displayText:_splitUserPayload(text).text;
@@ -4785,16 +5741,25 @@ function removeOptimisticTurn(row){
 // more likely a slip, and the gateway says so.
 function commandIn(text){
   const m=/^\/([a-z?]+)(?=\s|$)/i.exec(text); if(!m) return '';
-  const name=m[1].toLowerCase();
-  return m[0]===text.trim()||name==='?'||(state.commands||[]).some(c=>c.name===name)?name:'';
+  const name=m[1].toLowerCase(), known=(state.commands||[]).find(c=>c.name===name);
+  // One from the folder's .cagentic/commands is a message: the gateway fills in what it stands for.
+  if(known&&known.message) return '';
+  return m[0]===text.trim()||name==='?'||known?name:'';
 }
-// A message on its way that the gateway hasn't taken yet. A page that goes away then keeps it as a
-// draft: "What you typed is kept" stood beside Reload before the message was back in the box.
-let _unsent=null;
+// Messages on their way that the gateway hasn't taken yet. A page that goes away then keeps them:
+// "What you typed is kept" stood beside Reload before the message was back in the box. They may
+// arrive all the same, so the next page looks first.
+const UNSENT_KEY='cagentic_unsent', _underway=new Map();
 window.addEventListener('pagehide',()=>{
-  if(_unsent){ removeOptimisticTurn(live.userRow); restoreComposerDraft(..._unsent); }
-  _unsent=null;
+  if(_underway.size) try{ sessionStorage.setItem(UNSENT_KEY,JSON.stringify([..._underway.values()])); }catch(e){}
 });
+function takeBackUnsent(cur){
+  let kept=[]; try{ kept=JSON.parse(sessionStorage.getItem(UNSENT_KEY))||[]; sessionStorage.removeItem(UNSENT_KEY); }catch(e){}
+  const last=(cur.messages||[]).filter(m=>m.role==='user').pop();
+  kept.forEach(([shown,text,presentation])=>{
+    if(shown.chat!==cur.id||!last||String(last.content||'').trim()!==text.trim()) giveBack(shown,text,presentation);
+  });
+}
 async function send(text,presentation={}){
   if(state.busy||!state.bootReady) return;
   // Slash commands → /api/cmd instead of /api/chat
@@ -4805,8 +5770,8 @@ async function send(text,presentation={}){
   }
   if(cmd){
     const parts=text.split(/\s+/);
-    // Without a name it printed the model's tag into the chat; the menu shows it and can change it.
-    if(/^models?$/.test(cmd)&&!parts[1]){ toggleModelMenuSoon(); return; }
+    // It printed the model's tag into the chat; the menu shows it and can change it.
+    if(/^models?$/.test(cmd)){ findInModelMenu(parts.slice(1).join(' ')); return; }
     const arg1=parts[1]||'';
     const arg2=parts.slice(2).join(' ')||'';
     setBusy(true); _abortCtrl=new AbortController();
@@ -4814,14 +5779,14 @@ async function send(text,presentation={}){
     try{
       const r=await fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd,arg1,arg2,...shownChat()}),signal:_abortCtrl.signal});
       const d=await r.json();
-      if(!r.ok||d.error) throw new Error(d.error||('Command failed ('+r.status+').'));
+      if(!r.ok||d.error) throw new Error(d.error||('Cagentic answered with an error ('+r.status+').'));
       if(d.current){ if(d.current.error) throw new Error(d.current.error); setCurrent(d.current); }
       if(d.model) adoptModel(d.model);
       if(d.ok && d.action && d.action.type==='retry'){
         clearThinking(); setBusy(false);
         const rows=[...getThread().querySelectorAll('.msg-row.user')];
         const idx=rows.length-1, row=rows[idx];
-        if(!row){ addNote('Nothing to retry in this chat.',true); return; }
+        if(!row){ addNote('There is nothing to try again in this chat.',true); return; }
         row._id=d.action.id||row._id;
         streamEdit(idx,String(d.action.message||''));
         return;
@@ -4832,55 +5797,51 @@ async function send(text,presentation={}){
       addNote(String(d.text||'Done').replace(/(\S) {2,}/g,'$1\t'),!d.ok); done=true;
     }catch(e){
       if(e&&e.name==='AbortError') return;   // stopped: the page has already moved on
-      restoreComposerDraft(text,presentation); addNote('Command failed: '+(e.message||e),true);
+      restoreComposerDraft(text,presentation); noteFailure('Couldn’t run the command.',e);
     }
     clearThinking(); finishTurn(done);
     return;
   }
   const shown=shownChat();
   if(log.querySelector('.j-empty')) clearLog();
-  offerOtherVersion(null);
   const optimistic=addUser(text,presentation);
   // The first message gives a chat its id. What is typed from here on is filed under it: under
   // "new" it came back in the next new chat.
   if(_draftKey==='new') _draftKey=state.currentId;
-  resetLive(); live.userRow=optimistic;
-  showThinking(); setBusy(true); compactOrb(true);
-  _abortCtrl=new AbortController(); _unsent=[text,presentation];
-  let res;
-  try{ res=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text,...shown}),signal:_abortCtrl.signal}); }
-  catch(e){
-    _unsent=null;
-    if(e.name==='AbortError') return;   // Stop and leaving the chat tidy up themselves
-    setConnectionState('offline'); clearThinking(); removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation);
-    addNote('Cagentic isn\u2019t responding. Your draft was restored.',true); finishTurn(false); return;
+  const ctrl=beginReply(optimistic,null,presentation.reply), mine=live;
+  let res=null, no={};
+  _underway.set(mine.id,[shown,text,presentation]);
+  const chosen=await choiceTaken();   // the model that was just chosen answers, so the gateway knows of it first
+  if(chosen) try{
+    res=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text,reply:mine.id,...shown}),signal:ctrl.signal});
+    if(!res.ok||!res.body) no=await res.json().catch(()=>({}));
+  }catch(e){}
+  mine.sending=false; _underway.delete(mine.id);
+  const taken=!!(res&&res.ok&&res.body), why=chosen?no.error||'Cagentic isn\u2019t responding.':'';
+  if(live!==mine){   // stopped, or the chat was left, while the message was on its way
+    if(taken) ctrl.abort(); else await notSent(shown,text,presentation,why);
+    return;
   }
-  if(res&&res.ok&&res.body) _unsent=null;
-  else{
-    let detail='';
-    if(res&&!res.ok) try{ detail=String((await res.json()).error||''); }catch(e){}
-    _unsent=null;
-    const conflict=!!res&&res.status===409;
-    setConnectionState(conflict?'online':'offline'); clearThinking(); removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation);
-    if(!res||res.status!==403) addNote(conflict?(detail||'The previous response is still finishing.')+' Your message was not sent and your draft was restored.':'Your message could not be sent'+(res?' ('+res.status+')':'')+'. Your draft was restored.',true); finishTurn(false); return;
+  if(!taken){
+    setConnectionState(res||!chosen?'online':'offline'); clearThinking(); removeOptimisticTurn(optimistic);
+    // Another window has asked something in this chat. Its reply is shown, and this message waits
+    // for it like one that is sent while a reply is being written.
+    if(no.code==='busy'&&await reconcileCurrent()&&state.busy){ _queue.unshift({id:mine.id,message:text,presentation}); saveDraft(); renderQueue(); syncHint(); return; }
+    if(no.code==='sent'&&await reconcileCurrent()) return;   // by another window, where it waited too
+    restoreComposerDraft(text,presentation);
+    if(chosen&&(!res||res.status!==403)) addNote('Couldn’t send your message. '+why+' It is back in the box.',true);
+    if(state.busy) finishTurn(false);
+    return;
   }
-  setConnectionState('online');
+  setConnectionState('online'); live.began=Date.now();
   try{
-    const outcome=await readSSE(res, handle);
+    const outcome=await followReply(res,ctrl);
+    if(live!==mine) return;
     clearThinking();
-    if(outcome.hadError){
-      if(outcome.refused){ removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation); }
-      if(state.busy) finishTurn(false,!outcome.refused);
-      if(outcome.refused) await reconcileCurrent(outcome.errorText+' Your message was not sent and your draft was restored.');
-      return;
-    }
-    if(state.busy) finishTurn(true);
-  }catch(e){
-    if(e&&e.name==='AbortError') return;
-    setConnectionState('offline'); settleLiveBody(); clearThinking();
-    if(state.busy) finishTurn(false,false);
-    await reconcileCurrent('The connection to Cagentic was cut, so the reply ended early.');
-  }
+    if(outcome.refused){ removeOptimisticTurn(optimistic); restoreComposerDraft(text,presentation); }
+    if(state.busy) finishTurn(outcome.ok,!outcome.refused);
+    if(outcome.refused) await reconcileCurrent('Couldn’t send your message. '+outcome.errorText+' It is back in the box.');
+  }catch(e){ await replyLost(ctrl,mine); }
 }
 
 // ---- ATTACHMENTS ------------------------------------------------------------
@@ -4890,7 +5851,7 @@ async function send(text,presentation={}){
 const MAX_ATTACH_BYTES=16*1024*1024;
 let _attachments=[];
 function fmtBytes(n){
-  if(n<1024) return n+' B';
+  if(n<1024) return '';   // "340 B" helps nobody
   if(n<1024*1024) return (n/1024).toFixed(0)+' KB';
   return (n/(1024*1024)).toFixed(1)+' MB';
 }
@@ -4899,22 +5860,35 @@ function _attachIcon(kind){
   if(kind==='document') return '<svg viewBox="0 0 24 24" width="13" height="13"><path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" d="M14 3H6v18h12V7z M14 3v4h4"/></svg>';
   return '<svg viewBox="0 0 24 24" width="13" height="13"><path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" d="M9 9h6M9 13h6M9 17h4M6 3h8l4 4v14H6z"/></svg>';
 }
+// A file that goes with a message, in the message box and in a message that is being edited.
+function attachChip(a,remove){
+  const chip=document.createElement('div'), thumb=a.thumb||_pictures.get(a.path);
+  chip.className='attach-chip'+(a.pending?' pending':'')+(a.error?' failed':'');
+  chip.innerHTML=(thumb?'<img class="ac-thumb" src="'+esc(thumb)+'" alt="">':_attachIcon(a.kind))+'<span class="ac-name">'+esc(a.name)+'</span>'+
+    '<span class="ac-meta">'+(a.error?esc(a.error):a.pending?'adding…':a.size?fmtBytes(a.size):'')+'</span>'+
+    '<button type="button" class="ac-x" title="Remove" aria-label="Remove '+esc(a.name)+'"><svg class="ico sm" aria-hidden="true"><use href="#i-close"/></svg></button>';
+  chip.querySelector('.ac-x').onclick=remove;
+  return chip;
+}
 function renderAttachments(){
   const bar=$('#attachBar');
   bar.classList.toggle('hidden', !_attachments.length);
   bar.innerHTML='';
-  _attachments.forEach(a=>{
-    const chip=document.createElement('div');
-    chip.className='attach-chip'+(a.pending?' pending':'')+(a.error?' failed':'');
-    const thumb=a.thumb?'<img class="ac-thumb" src="'+esc(a.thumb)+'" alt="">':_attachIcon(a.kind);
-    chip.innerHTML=thumb+'<span class="ac-name">'+esc(a.name)+'</span>'+
-      '<span class="ac-meta">'+(a.error?esc(a.error):(a.pending?'adding…':fmtBytes(a.size)))+'</span>'+
-      '<button class="ac-x" title="Remove" aria-label="Remove attachment"><svg class="ico sm" aria-hidden="true"><use href="#i-close"/></svg></button>';
-    chip.querySelector('.ac-x').onclick=()=>{ a.removed=true; _attachments=_attachments.filter(x=>x!==a); renderAttachments(); input.focus({preventScroll:true}); };
-    bar.appendChild(chip);
-  });
-  syncComposerState(); scheduleDraftSave();
+  _attachments.forEach(a=>bar.append(attachChip(a,()=>{ a.removed=true; _attachments=_attachments.filter(x=>x!==a); renderAttachments(); input.focus({preventScroll:true}); })));
+  syncAttachNote(); syncComposerState(); scheduleDraftSave();
 }
+// A picture for a model that can't see one. It was said once, in red at the top of the window, and
+// was gone after three seconds. It stands under the picture now for as long as it is true.
+function blindTo(a){
+  const spec=state.settings.model, row=catalogRow(spec);
+  return a.kind==='image'&&!a.error&&(row&&typeof row.sees==='boolean'?!row.sees:a.unseenBy===spec);
+}
+function syncAttachNote(){
+  const note=$('#attachNote'), blind=!!(state.settings&&state.settings.model)&&_attachments.some(blindTo);
+  if(blind) note.firstElementChild.textContent=modelTitle(state.settings.model)+' can\u2019t see pictures.';
+  note.classList.toggle('hidden',!blind);
+}
+$('#attachNote button').onclick=()=>toggleModelMenuSoon(0,null,true);
 function _readAsBase64(file){
   return new Promise((resolve,reject)=>{
     const fr=new FileReader();
@@ -4925,7 +5899,7 @@ function _readAsBase64(file){
 }
 async function addFiles(files){
   // Every file at once: they appeared one by one, each after the one before it had been read.
-  const home=_draftKey, added=Array.from(files||[]).map(file=>{
+  const home=_draftKey, shown=shownChat(), added=Array.from(files||[]).map(file=>{
     const entry={file,name:file.name,size:file.size,kind:'text',pending:true,path:null,thumb:null};
     if(file.size>MAX_ATTACH_BYTES){ entry.pending=false; entry.error='This file is larger than '+MAX_ATTACH_BYTES/1048576+' MB.'; }
     else if(/^image\//.test(file.type)){
@@ -4936,20 +5910,30 @@ async function addFiles(files){
   });
   _attachments.push(...added); renderAttachments();
   for(const entry of added){
-    if(entry.error||entry.removed) continue;
-    try{
-      const data=await _readAsBase64(entry.file);
-      const r=await api('/api/upload',{name:entry.name,data});
-      Object.assign(entry,{name:r.name||entry.name,path:r.path,kind:r.kind||entry.kind,size:r.size,chars:r.chars||0,pending:false});
-      if(_draftKey!==home){ if(!entry.removed) addToDraft(home,entry); continue; }
-      if(r.unseen&&_attachments.includes(entry)) toast('This model can\u2019t see pictures. Choose one with vision before you send it.',true);
-    }catch(e){
-      // The gateway's own words say what is wrong with the file. "upload failed" hid all of them.
-      entry.pending=false; entry.thumb=null; entry.error=e&&e.status?e.message:'This file could not be added. Try again.';
-    }
-    renderAttachments();
+    if(!entry.error&&!entry.removed) await _added(entry,home,async()=>api('/api/upload',{name:entry.name,data:await _readAsBase64(entry.file),...shown}));
   }
 }
+async function _added(entry,home,send){
+  try{
+    const r=await send();
+    Object.assign(entry,{name:r.name||entry.name,path:r.path,kind:r.kind||entry.kind,size:r.size,chars:r.chars||0,pending:false});
+    if(_draftKey!==home){ if(!entry.removed) addToDraft(home,{files:[entry]}); return; }
+    if(r.unseen) entry.unseenBy=state.settings.model;
+  }catch(e){
+    // The gateway's own words say what is wrong with the file. "upload failed" hid all of them.
+    entry.pending=false; entry.thumb=null; entry.error=e&&e.status?e.message:'Couldn’t add this file. Try again.';
+  }
+  renderAttachments();
+}
+// "Add page" in the Chrome extension's side panel, which shows this page in a frame: the web page
+// beside it goes with the next message, like a file.
+window.addEventListener('message',e=>{
+  if(window.parent===window||e.source!==window.parent||!e.origin.startsWith('chrome-extension://')) return;
+  const page=e.data&&e.data.addPage; if(!page) return;
+  const entry={name:page.title||page.url,size:0,kind:'document',pending:!page.problem,error:page.problem||null,path:null,thumb:null};
+  _attachments.push(entry); renderAttachments(); input.focus({preventScroll:true});
+  if(entry.pending) _added(entry,_draftKey,()=>api('/api/context/page',{...page,...shownChat()}));
+});
 // Turn ready attachments into @path mentions appended to the outgoing message.
 function consumeAttachments(text){
   const ready=_attachments.filter(a=>a.path&&!a.error);
@@ -4972,6 +5956,10 @@ $('#fileInput').addEventListener('change',e=>{
 input.addEventListener('paste',e=>{
   const items=[...(e.clipboardData&&e.clipboardData.items||[])];
   const files=items.filter(it=>it.kind==='file').map(it=>it.getAsFile()).filter(Boolean);
+  // Excel and Word put a picture of what was copied beside its words. A table pasted from there came
+  // as a picture that most local models can't see. A picture copied by itself brings no words.
+  const words=e.clipboardData&&e.clipboardData.getData('text/html')&&e.clipboardData.getData('text/plain').trim();
+  if(words&&files.every(f=>f.type.startsWith('image/')&&/^image\.\w+$/.test(f.name))) return;
   if(files.length){ e.preventDefault(); addFiles(files); }
 });
 // Drag/drop over the whole page, with a counter so nested dragleave events
@@ -4991,6 +5979,22 @@ window.addEventListener('drop',e=>{
   const folders=[...e.dataTransfer.items].map(i=>i.webkitGetAsEntry&&i.webkitGetAsEntry()).filter(x=>x&&x.isDirectory).map(x=>x.name);
   if(folders.length) toast('Folders can\u2019t be added. Open \u201c'+folders[0]+'\u201d and add the files you need.',true);
   addFiles([...e.dataTransfer.files].filter(f=>!folders.includes(f.name)));
+});
+// A link or a piece of text from another program is part of the message too, wherever on the page it
+// is let go. Beside the box, a link opened in a new tab and text was gone.
+let _ownDrag=false;
+window.addEventListener('dragstart',()=>{ _ownDrag=true; }); window.addEventListener('dragend',()=>{ _ownDrag=false; });
+function _dropsText(e){
+  const kinds=e.dataTransfer?[...e.dataTransfer.types]:[];
+  return !_ownDrag&&!kinds.includes('Files')&&(kinds.includes('text/uri-list')||kinds.includes('text/plain'))&&!_visibleDialog()&&!(e.target.closest&&e.target.closest('input,textarea'));
+}
+window.addEventListener('dragover',e=>{ if(_dropsText(e)){ e.preventDefault(); e.dataTransfer.dropEffect='copy'; } });
+window.addEventListener('drop',e=>{
+  if(!_dropsText(e)) return; e.preventDefault();
+  const link=e.dataTransfer.getData('text/uri-list').split(/\r?\n/).find(l=>l&&!l.startsWith('#')), text=(link||e.dataTransfer.getData('text/plain')).trim();
+  input.focus(); const before=input.value.slice(0,input.selectionStart);
+  // Typed in, so that Ctrl+Z takes it back.
+  if(text) document.execCommand('insertText',false,(before&&!/\s$/.test(before)?' ':'')+text);
 });
 
 // ---- THEME ------------------------------------------------------------------
@@ -5026,13 +6030,6 @@ function desktopThemeChanged(dark){
   if(window.pywebview&&window.pywebview.api) send();
   else window.addEventListener('pywebviewready',send,{once:true});
 }
-// The shortcut hint used to say ⌘ K everywhere; the handler accepts Ctrl or ⌘, so the hint
-// names whichever key this keyboard actually has.
-(function(){
-  const kbd=document.getElementById('newChatKbd');
-  const mac=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent||'');
-  if(kbd) kbd.textContent=mac?'\u21e7 \u2318 O':'Ctrl \u21e7 O';
-})();
 function applyTheme(t){
   document.documentElement.setAttribute('data-theme',t);
   syncThemeChrome(t);
@@ -5045,7 +6042,7 @@ function applyTheme(t){
   const stateLabel=$('#themeState');
   if(stateLabel) stateLabel.textContent=t==='auto'?'System':t.charAt(0).toUpperCase()+t.slice(1);
   const tiles=document.querySelector('.theme-tiles'); if(tiles&&typeof stSetRadio==='function') stSetRadio(tiles,t);
-  try{ localStorage.setItem('cagentic_theme',t); }catch(e){}
+  keepLook('cagentic_theme',t);
 }
 (function initTheme(){
   let saved='auto';
@@ -5061,8 +6058,13 @@ if(THEME_MEDIA.addEventListener){
 // ---- COMPOSER + WIRING ------------------------------------------------------
 // Up to two fifths of the window: at five lines the box began to scroll, so a longer message or a
 // pasted one was written through a slot.
+// One line stands beside the buttons. More than that has the width of the box, and the buttons a row
+// of their own under it. Always measured beside them: in the wider box the same text could fit on one
+// line again, and it would jump to and fro.
 function autoGrow(){
-  input.style.height='auto';
+  const box=$('#cmdBox'), look=getComputedStyle(input);
+  box.classList.remove('tall'); input.style.height='auto';
+  box.classList.toggle('tall',!!input.value&&input.scrollHeight>parseFloat(look.lineHeight)*1.6+parseFloat(look.paddingTop)+parseFloat(look.paddingBottom));
   input.style.height=Math.min(input.scrollHeight,Math.max(130,Math.round(window.innerHeight*.4)))+'px';
   scrollDown();
 }
@@ -5071,11 +6073,13 @@ function autoGrow(){
 // is done. There used to be room for one: a second replaced the first without a word, and the only
 // way to change it was to cancel it. Stopping the reply, or a failed turn, sends nothing, since the
 // conversation didn't go the way the message assumed: the first goes back into the box and the rest
-// wait for the next reply.
+// wait for the next reply. Each has an `id`, which will be the name of its reply: two windows can
+// know of the same waiting message and both send it, and it is answered once.
 let _queue=[], _queueAt=null;   // _queueAt: the place of the one being edited in the box
 function renderQueue(){
   const box=$('#queueBox'); if(!box) return;
   box.classList.toggle('hidden',!_queue.length);
+  if($('#firstModel')){ drawFirstModel(); syncModelNeed(); } // what it says to do next is done by now
   if(!_queue.length){ $('#queueList').innerHTML=''; return; }
   const first=!state.settings.model&&firstPull();
   $('#queueHead').textContent=state.busy?'Sent when this reply is done':first&&first.state==='running'?'Sent when '+modelTitle(first.model)+' is ready'
@@ -5098,7 +6102,7 @@ function fromComposer(){
   return {message:outgoing.message,presentation:{displayText:typed,attachments:outgoing.attachments}};
 }
 function enqueue(q){
-  _queue.splice(_queueAt==null?_queue.length:_queueAt,0,q); _queueAt=null;
+  _queue.splice(_queueAt==null?_queue.length:_queueAt,0,q); _queueAt=null; q.id=q.id||newReplyId();
   saveDraft(); renderQueue(); syncHint();
   const status=$('#responseStatus'); if(status) status.textContent='Message queued. '+$('#queueHead').textContent+'.';
 }
@@ -5127,7 +6131,7 @@ $('#queueList').addEventListener('click',e=>{
     return;
   }
   // Whatever is in the box takes the place of the one being edited, so neither is lost.
-  const mine=fromComposer(), [q]=_queue.splice(i,1,...(mine?[mine]:[]));
+  const mine=fromComposer(), [q]=_queue.splice(i,1,...(mine?[{...mine,id:newReplyId()}]:[]));
   _queueAt=mine?null:i;
   restoreComposerDraft(q.message,q.presentation); renderQueue(); syncHint();
   input.focus(); input.setSelectionRange(input.value.length,input.value.length);
@@ -5135,16 +6139,19 @@ $('#queueList').addEventListener('click',e=>{
 // The one line under the composer: which key sends, or what Enter does right now.
 function syncHint(){
   const el=$('#hintText'); if(!el) return;
-  const mod=prefs.sendKey==='mod', key=mod?MOD_KEY+'+Enter':'Enter', other=mod?'Enter':'Shift+Enter';
+  const mod=prefs.sendKey==='mod', key=sendKey(), other=keyText(mod?'Enter':'Shift Enter');
+  const card=openCard(), field=card&&card.querySelector('.ask-input'), at=document.activeElement;
   let text='';
-  if(state.busy) text=input.value.trim().startsWith('/')?'Commands work when the reply is done \u00b7 Esc to stop':key+' to send next \u00b7 Esc to stop';
+  if(field) text=at===field?'Enter to answer'+(field.value.trim()?'':' \u00b7 Esc to skip'):(somethingToSend()?key+' to send next \u00b7 ':'')+'Esc to skip';
+  else if(card) text=key+(somethingToSend()?' to send next':' to approve')+' \u00b7 Esc to '+(card.querySelector('.perm-plan')?'keep planning':'deny');
+  else if(state.busy) text=input.value.trim().startsWith('/')?'Commands work when the reply is done \u00b7 Esc to stop':key+' to send next \u00b7 Esc to stop';
   else if(document.activeElement===input&&!input.value) text=key+' to send \u00b7 '+other+' for a new line';
   el.textContent=text; el.classList.toggle('show',!!text);
 }
 // A paste many times longer than the model can read went out without a word, and the answer was
 // about what was left of it. Four characters to a token is close enough to tell.
 async function tooLong(chars){
-  let d; try{ d=await api('/api/context'); }catch(e){ return ''; }
+  let d; try{ d=await api(forChat('/api/context')); }catch(e){ return ''; }
   const parts=d.parts||{}, room=(d.limit||0)-(parts.instructions||0)-(parts.tools||0), size=Math.round(chars/4);
   if(room<=0||size<room*.9) return '';
   return 'It is about '+fmtTokens(size)+' tokens long and the model has room for '+fmtTokens(room)+', so it would miss part of it. Shorten it, or '+
@@ -5170,8 +6177,9 @@ function submit(checked){
     return;
   }
   if(!state.settings.model&&!commandIn(input.value.trim())){
-    // One is on its way: the message waits for it. Otherwise, the way to one.
-    if(mb.pulls.some(p=>p.state==='running')){ queueMessage(); return; }
+    // It waits above the message box, where it says for what, and goes out by itself. Enter only moved
+    // the focus to the Download button, as if the message had been lost.
+    queueMessage(); if(mb.pulls.some(p=>p.state==='running')) return;
     const get=$('#firstModel button'); if(get) get.focus(); else toggleModelMenuSoon();
     return;
   }
@@ -5185,7 +6193,8 @@ input.addEventListener('blur',()=>syncHint());
 function sendsMessage(e){
   return e.key==='Enter'&&!e.isComposing&&(prefs.sendKey==='mod'?(e.ctrlKey||e.metaKey):!e.shiftKey);
 }
-input.addEventListener('keydown', e=>{ if(sendsMessage(e)){ e.preventDefault(); submit(); } });
+// Held down since it chose a model in the menu, it sent what stood here, half written.
+input.addEventListener('keydown', e=>{ if(sendsMessage(e)){ e.preventDefault(); if(!approveByKey(e)&&!e.repeat) submit(); } });
 // Up in an empty composer edits your last message, as in the other chat apps.
 input.addEventListener('keydown',e=>{
   if(e.key!=='ArrowUp'||input.value||state.busy||e.isComposing) return;
@@ -5217,26 +6226,30 @@ function syncHeaderMenu(){
   $('#hmProjectLabel').textContent=filed?'Move to another project':'Add to project';
   $('#hmUnfile').hidden=!filed;
 }
-function conversationText(){
-  return [...getThread().querySelectorAll('.msg-row')].map(row=>{
-    if(row.classList.contains('user')) return 'You:\n'+(row._displayMessage||row.querySelector('.bubble').textContent||'').trim();
-    const text=replyText(row);
-    return text?'Cagentic:\n'+text:'';
-  }).filter(Boolean).join('\n\n');
+// The whole chat, also what was trimmed from the top of a long one: once as text, once formatted.
+function wholeChat(){
+  const note=getThread().querySelector('.thread-trimmed'), text=[], html=[];
+  [...(note?note._rows:[]),...getThread().children].filter(el=>el.matches('.msg-row')).forEach(row=>{
+    const mine=row.matches('.user'), said=mine?(row._displayMessage||row.querySelector('.bubble').textContent||'').trim():replyText(row); if(!said) return;
+    text.push((mine?'You':'Cagentic')+':\n'+said);
+    html.push('<p><b>'+(mine?'You':'Cagentic')+'</b></p>'+(mine?'<p>'+esc(said).replace(/\n/g,'<br>')+'</p>':replyHTML(row)));
+  });
+  return [text.join('\n\n'),html.join('')];
 }
-$('#hmRename').onclick=()=>{ closeHeaderMenu(); showRename(state.currentId); };
+$('#hmRename').onclick=()=>{ closeHeaderMenu(); startNaming('chat',state.currentId,true); };
 $('#hmProject').onclick=()=>{ closeHeaderMenu(); showProjectPicker(state.currentId); };
 $('#hmUnfile').onclick=()=>{ closeHeaderMenu(true); removeFromProject(state.currentId); };
 $('#hmCopy').onclick=()=>{
   closeHeaderMenu(true);
-  copyText(conversationText()).then(()=>toast('Conversation copied')).catch(()=>toast('The conversation could not be copied.',true));
+  copyText(...wholeChat()).then(()=>toast('Chat copied')).catch(()=>toast('Couldn’t copy the chat.',true));
 };
 $('#hmDelete').onclick=()=>{ closeHeaderMenu(); confirmDeleteChat(state.currentId); };
 // The title is the chat's name; clicking it renames, as a file name would.
-$('#conversationTitle').onclick=()=>{ if(state.chats.some(c=>c.id===state.currentId)) showRename(state.currentId); };
+$('#conversationTitle').onclick=()=>startNaming('chat',state.currentId,true);
 $('#jumpBtn').onclick=()=>{
-  scrollDown(true);
-  const card=getThread().querySelector('.perm-box:not(.decided)'); if(card) focusCard(card);
+  const card=openCard();
+  scrollDown(true); input.focus({preventScroll:true});
+  if(card){ showCard(card); offerCursor(card); }
 };
 $('#voiceOutBtn').onclick=()=>{ toggleVoiceOut(); closeHeaderMenu(true); };
 
@@ -5246,11 +6259,15 @@ $('#sidebarSettingsBtn').onclick=()=>openSettings();
 $('#newProjectModalClose').onclick=closeNewProjectModal;
 $('#newProjectCancel').onclick=closeNewProjectModal;
 $('#newProjectOk').onclick=async()=>{
-  const name=$('#newProjectInput').value.trim(); if(!name) return;
+  const ok=$('#newProjectOk'), name=$('#newProjectInput').value.trim(); if(!name||ok.disabled) return;
+  ok.disabled=true;
+  let r;
+  // The window waits for the answer: closed at once, it took the name along when that was refused.
+  try{ r=await api('/api/projects/create',{name}); }
+  catch(e){ ok.disabled=false; newProjectSays(e.message||'Couldn’t create the project. Try again.'); $('#newProjectInput').select(); return; }
   const forChat=_newProjectForChat; _newProjectForChat=null;
   closeNewProjectModal();
   try{
-    const r=await api('/api/projects/create',{name});
     state.projects=r.projects; state._openProjectsRoot=true;
     // The new project by its id: the list is newest-first, so its last entry was
     // the oldest project, which is the one that used to be opened.
@@ -5262,12 +6279,36 @@ $('#newProjectOk').onclick=async()=>{
       toast('Moved to '+(made.name||name));
     }
     renderSessions();
-  }catch(e){ toast(e.message||'The project could not be created.',true); }
+  }catch(e){ toast(e.message||'Couldn’t create the project. Try again.',true); }
 };
 $('#newProjectInput').addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.isComposing) $('#newProjectOk').click(); });
 $('#backdrop').onclick=()=>{closeSessions();};
 $('#closeSettings').onclick=closeSettings;
 $('#settingsModal').addEventListener('click',e=>{if(e.target.id==='settingsModal')closeSettings();});
+/* Whatever you type goes into the message box, wherever you clicked last. After a click on a reply,
+   Copy, a closed menu or a deleted chat the letters went nowhere, and you noticed at the end of the
+   sentence. Moving the cursor while the key goes down is enough: the letter lands there. */
+function typesText(e){
+  // A letter with AltGr counts as Ctrl+Alt on Windows; Option writes letters on a Mac.
+  const writes=e.getModifierState&&e.getModifierState('AltGraph')||(!e.ctrlKey&&!e.metaKey&&(!e.altKey||IS_MAC));
+  if((e.ctrlKey||e.metaKey)&&!e.altKey&&!e.shiftKey&&e.key.toLowerCase()==='v') return true;
+  // Space presses the button it is on, and turns the page while there is nothing to go on with.
+  return writes&&e.key.length===1&&(e.key!==' '||!!input.value&&!inUse(e.target));
+}
+function cursorForTyping(){
+  const card=openCard(), field=card&&!somethingToSend()&&card.querySelector('.ask-input');
+  if(!input.disabled) (field||input).focus({preventScroll:true});
+}
+// Page Up and Page Down turn the pages of the chat, also from the message box, where they did
+// nothing. A message longer than its box keeps them for itself.
+function scrollsChat(e){
+  const own=inUse(e.target,FIELDS)&&e.target!==input, long=e.target===input&&input.scrollHeight>input.clientHeight+2;
+  if(own||long||e.altKey||e.shiftKey) return false;
+  const page=log.clientHeight*.9;
+  if(!e.ctrlKey&&!e.metaKey&&(e.key==='PageUp'||e.key==='PageDown')){ log.scrollBy({top:e.key==='PageUp'?-page:page}); return true; }
+  if((e.ctrlKey||e.metaKey)&&!input.value&&(e.key==='Home'||e.key==='End')){ if(e.key==='End') scrollDown(true); else log.scrollTo({top:0}); return true; }
+  return false;
+}
 document.addEventListener('keydown',e=>{
   if(e.isComposing) return;   // Esc drops the word an input method is offering, not the reply
   // Dialogs own the keyboard while open; global chat shortcuts must not
@@ -5276,37 +6317,45 @@ document.addEventListener('keydown',e=>{
   if(_visibleDialog()&&e.key!=='Escape') return;
   if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){ e.preventDefault(); openPalette(); return; }
   if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='o'){ e.preventDefault(); newChat(); return; }
-  if((e.ctrlKey||e.metaKey)&&e.key==='m'){ e.preventDefault(); toggleMic(); return; }
-  if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='m'&&!_visibleDialog()){ e.preventDefault(); toggleModelMenu(); return; }
+  // By Shift, not by the case of the letter: with Caps Lock on, the one opened the other.
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='m'){ e.preventDefault(); if(!e.shiftKey) toggleMic(); else if(!_visibleDialog()) toggleModelMenu(); return; }
   // Ctrl+S used to open Settings too; it means "save" everywhere else, and
   // Ctrl+, is the settings key people already know.
   if((e.ctrlKey||e.metaKey)&&e.key===','){ e.preventDefault(); openSettings(); return; }
-  if((e.ctrlKey||e.metaKey)&&!e.shiftKey&&e.key.toLowerCase()==='f'){ e.preventDefault(); openPalette(); return; }
+  // In this chat, or over everything while there is no chat to look in.
+  if((e.ctrlKey||e.metaKey)&&!e.shiftKey&&e.key.toLowerCase()==='f'){ e.preventDefault(); if(getThread().querySelector('.msg-row')) findOpen(); else openPalette(); return; }
+  if(e.key==='F2'&&!_visibleDialog()&&!menuOpen()){ e.preventDefault(); nameByKey(); return; }
+  // F3 and Ctrl/Cmd+G go on from match to match, as they do in a browser.
+  if(findIsOpen()&&(e.key==='F3'||(e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='g')){ e.preventDefault(); findGo(e.shiftKey?-1:1); return; }
   if((e.ctrlKey||e.metaKey)&&!e.shiftKey&&e.key.toLowerCase()==='b'){ e.preventDefault(); toggleSessions(); return; }
   if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='c'){ e.preventDefault(); copyLastReply(); return; }
-  // "/" from anywhere that isn't a text field puts the cursor in the composer.
-  if(e.key==='/'&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!_visibleDialog()&&!/^(INPUT|TEXTAREA|SELECT)$/.test((e.target&&e.target.tagName)||'')&&!(e.target&&e.target.isContentEditable)){
-    e.preventDefault(); input.focus(); return;
+  if(!_visibleDialog()&&!menuOpen()&&!inUse(e.target,FIELDS)){
+    if(sendsMessage(e)&&!inUse(e.target)&&approveByKey(e)){ e.preventDefault(); return; }
+    if(typesText(e)) return cursorForTyping();
   }
+  if(!e.defaultPrevented&&!_visibleDialog()&&!menuOpen()&&scrollsChat(e)){ e.preventDefault(); return; }
   if(e.key==='Escape'){
     // Whatever is open on top closes first. Stop used to win outright, so Esc in
     // Settings during a reply threw the reply away and left the dialog open.
     if(!$('#confirmModal').classList.contains('hidden')){ closeDialog('#confirmModal'); _confirmCb=null; }
+    else if(!$('#pictureModal').classList.contains('hidden')) closeDialog('#pictureModal');
     else if(!$('#ctxMenu').classList.contains('hidden')) hideCtx(true);
     else if(!$('#newProjectModal').classList.contains('hidden')) closeNewProjectModal();
-    else if(!$('#renameModal').classList.contains('hidden')) closeRename();
     else if(!$('#projectModal').classList.contains('hidden')) closeProjectPicker();
     else if(!$('#projConfigModal').classList.contains('hidden')) closeProjectConfig();
     else if(!$('#paletteModal').classList.contains('hidden')) closePalette();
     else if(!$('#settingsModal').classList.contains('hidden')) closeSettings();
     else if(!$('#modelsModal').classList.contains('hidden')) mbEsc();
     else if(!$('#headerMenu').classList.contains('hidden')) closeHeaderMenu(true);
+    else if(!$('#noticePanel').classList.contains('hidden')) closeNotices(true);
     else if(!$('#modelMenu').classList.contains('hidden')) closeModelMenu();
     else if(!$('#ctxPanel').classList.contains('hidden')) closeContextPanel(true);
     else if($('#sessionsPanel').classList.contains('open')) closeSessions();
-    // With nothing open, Escape mid-reply means "stop", as it does in the
-    // other chat apps.
-    else if(state.busy) abortGeneration();
+    else if(findIsOpen()) findClose();
+    // With nothing open, Escape ends the reading aloud and, mid-reply, means "stop", as it does in
+    // the other chat apps, unless the reply is waiting for a yes or a no. Held down, the no must
+    // not become a stop.
+    else if(!refuseByKey(e)){ hush(); if(state.busy&&!e.repeat) abortGeneration(); }
   }
 });
 
@@ -5327,7 +6376,7 @@ function stStatus(text,isErr){
   if(text&&!isErr) _stStatusTimer=setTimeout(()=>{ el.textContent=''; },1800);
 }
 function stSelectPane(name,{focus=false}={}){
-  if(!ST_PANES[name]) name='general';
+  if(!ST_PANES[name]||$('#stTab-'+name).hidden) name='general';
   _stPane=name;
   document.querySelectorAll('.st-tab').forEach(t=>{
     const on=t.dataset.pane===name;
@@ -5340,6 +6389,9 @@ function stSelectPane(name,{focus=false}={}){
   // In the strip on a phone the chosen section could be out of sight.
   requestAnimationFrame(()=>$('.st-tab.active').scrollIntoView({block:'nearest',inline:'center'}));
   if(name==='tuning') tnLoadStatus();
+  if(name==='notifications') stLoadPlanned();
+  if(name==='models') stCheckUnknown();
+  stWatchChrome();
   try{ sessionStorage.setItem('cagentic_settings_pane',name); }catch(e){}
 }
 function stFieldError(field,message){
@@ -5352,15 +6404,16 @@ function stFieldError(field,message){
   }
   note.textContent=message; field.setAttribute('aria-invalid','true'); field.setAttribute('aria-describedby',note.id);
 }
-// config.json could not be read (a hand edit, a power cut), so what is on screen may not be
-// what the person set. Said once per window; Settings > Data keeps the whole text.
+// config.json or the database could not be read (a hand edit, a power cut), so what is on screen
+// may not be what the person had. Said once per window, until it is clicked: the app may have
+// started with the computer, long before anyone looks. Settings > Data keeps the whole text.
 function stNoteFileProblem(text){
   if(!text) return;
   try{
     if(sessionStorage.getItem('cagentic_file_problem')===text) return;
     sessionStorage.setItem('cagentic_file_problem',text);
   }catch(e){}
-  toast(text.replace(/^(.+?\.) .*$/s,'$1'),true,{label:'Details',run:()=>openSettings('data')});
+  toast(text.replace(/^(.+?\.) .*$/s,'$1'),true,{label:'Details',run:()=>openSettings('data'),stays:true});
 }
 // One request per change. On failure the control goes back to what the gateway
 // last confirmed, so the page never shows a value that was not saved.
@@ -5385,7 +6438,7 @@ async function saveSetting(patch){
     stAfterSave(); stStatus('Saved'); setConnectionState('online');
     return true;
   }catch(e){
-    stStatus(e.message||'Settings could not be saved. Try again.',true);
+    stStatus(e.message||'Couldn’t save your settings. Try again.',true);
     try{ const at=mm.changes; adoptSettings(await api('/api/settings'),at); }catch(_){}
     stFill();
     return false;
@@ -5414,7 +6467,7 @@ function stAfterSave(){
   state.userName=s.user_name||'';
   refreshModelMenu(); refreshContextMeter();
   const title=document.querySelector('.j-empty-title');
-  if(title&&s.model) title.textContent=greeting();
+  if(title&&s.model) title.textContent=emptyTitle();
   stFill();
 }
 function stSetRadio(group,value){
@@ -5433,12 +6486,12 @@ function stFill(){
   set('setName',s.user_name||'');
   stFillModels();
   if($('#setTemp')!==active){ $('#setTemp').value=s.temperature; $('#tempVal').textContent=(+s.temperature||0).toFixed(2); }
-  check('setStream',s.stream); check('setYolo',s.yolo);
+  check('setStream',s.stream); stFillFree();
   stFillApprovals(s.approvals||[]);
   check('setProactive',s.proactive_enabled!==false);
   check('setDesktopNotifications',s.desktop_notifications!==false);
   $('#setDesktopNotifications').disabled=s.proactive_enabled===false;  // nothing looks, so nothing is sent
-  $('#stNotifyNote').hidden=(s.tool_groups||[]).some(g=>g.enabled&&(g.name==='reminders'||g.name==='life'));
+  $('#stNotifyNote').hidden=s.proactive_enabled===false||(s.tool_groups||[]).some(g=>g.enabled&&(g.name==='reminders'||g.name==='life'));
   check('setMemory',s.memory_enabled!==false); check('setMemoryLearn',s.memory_learn!==false);
   set('setGwPort',s.gateway_port||8700);
   const portNow=s.gateway_port_active, portMoved=portNow&&portNow!==(s.gateway_port||8700);
@@ -5451,10 +6504,10 @@ function stFill(){
   });
   document.querySelectorAll('#settingsModal input[type="checkbox"][data-pref]').forEach(c=>{ c.checked=!!prefs[c.dataset.pref]; });
   check('prefVoiceOut',state.voiceOut);
-  $('#stWorkspace').textContent=s.workspace||''; $('#stWorkspace').title=s.workspace||'';
-  $('#stWorkspaceCopy').hidden=!s.workspace;
+  stFillFolder();
   $('#stVersion').textContent=s.version||'--';
   $('#stFileProblem').hidden=!s.file_problem; $('#stFileProblemText').textContent=s.file_problem||'';
+  $('#stDataProblem').hidden=!s.data_problem; $('#stDataProblemText').textContent=s.data_problem||'';
   // Network access is read once, when the app starts listening. The app no
   // longer offers to turn it on (it isn't encrypted), so the group shows only
   // while it is on or still listening, which is someone's hand-set config.
@@ -5470,14 +6523,57 @@ function stFill(){
   if(!_stPairTimer) $('#stPairHint').textContent=s.lan_active
     ? 'Shows a one-time code to enter on the device.'
     : 'Turn on network access above and restart Cagentic first.';
-  stLoadDevices();
-  stRenderProviders(); stRenderToolGroups(); stRenderMemory(); tnFill();
+  stLoadDevices(); stRenderPlanned();
+  stRenderProviders(); stRenderToolGroups(); stRenderMemory(); tnFill(); stFoldNote();
+}
+// ---- the folder ----
+// The system's own folder window belongs to the desktop shell. A page in a browser can only say
+// where the folder is.
+function shellCall(name){ const a=IS_DESKTOP&&window.pywebview&&window.pywebview.api; return a&&a[name]?(...args)=>a[name](...args):null; }
+function stFillFolder(){
+  const s=state.settings||{}, folder=s.workspace_folder||s.workspace||'', picks=!!shellCall('choose_workspace');
+  $('#stWorkspace').textContent=folder;
+  $('#stWorkspaceCopy').hidden=!folder||picks;
+  $('#stWorkspaceOpen').hidden=$('#stWorkspaceChange').hidden=!picks;
+}
+// ---- acting without asking ----
+// What it reaches, in the words the question, the switch and the badge share. A command that isn't
+// confined can change any file, so "in this folder" would be a promise nobody keeps.
+function freeReach(){
+  const s=state.settings||{}, where=s.workspace_words||'its folder';
+  return s.commands_confined?'changes files and runs commands in '+where:'changes files in '+where+' and runs commands';
+}
+function stFillFree(){
+  const s=state.settings||{};
+  $('#setYolo').checked=!!s.yolo; $('#setYolo').closest('.st-row').classList.toggle('on',!!s.yolo);
+  $('#setYoloHint').textContent='Cagentic '+freeReach()+' without asking you first.'+(s.commands_confined?'':' Commands can change any of your files.')+' It ends when you quit Cagentic.';
+}
+// One switch lets a small local model change files, and nothing outside Settings said that it was
+// on. Whoever turned it on for one job had it on for months.
+function paintFree(){ $('#freeBadge').classList.toggle('hidden',!(state.settings&&state.settings.yolo)); }
+async function setFree(on){
+  if(!await saveSetting({yolo:on})||on) return;
+  if($('#settingsModal').classList.contains('hidden')) toast('Cagentic asks again before it changes files or runs commands');
+}
+// What was changed in there still counts while Advanced is closed, so its line says so.
+function stFoldNote(){
+  const now=state.settings.tuning||{}, was=state.settings.tuning_defaults||{};
+  const n=[...document.querySelectorAll('#tnMore [data-tune]')].filter(el=>(now[el.dataset.tune]??null)!==(was[el.dataset.tune]??null)).length;
+  $('#tnChanged').textContent=n?n+' changed':'';
 }
 function stFillModels(){
   const s=state.settings||{}, sel=$('#setModel'); if(!sel||sel===document.activeElement) return;
+  // Always among them, also when it is gone or none is chosen: a list without it would show its
+  // first model as the default.
+  const chosen=s.default_model||'', groups=((mm.catalog||fallbackCatalog()).groups||[]).map(g=>[g.label,g.models.filter(canAnswer).map(m=>m.spec)]).filter(g=>g[1].length);
   sel.innerHTML='';
-  mmModels().map(m=>m.spec).forEach(m=>{
-    const o=document.createElement('option'); o.value=m; o.textContent=modelTitle(m); if(m===s.model) o.selected=true; sel.appendChild(o);
+  const add=(to,m)=>{ const o=document.createElement('option'); o.value=m; o.textContent=m?modelTitle(m):'None chosen yet'; if(m===chosen) o.selected=true; to.appendChild(o); };
+  if(!groups.some(g=>g[1].includes(chosen))) add(sel,chosen);
+  // The same model can be here and at a service, where the messages go somewhere else.
+  groups.forEach(([label,all])=>{
+    const box=groups.length>1?sel.appendChild(document.createElement('optgroup')):sel;
+    if(box!==sel) box.label=label;
+    all.forEach(m=>add(box,m));
   });
 }
 function stPromptCount(){
@@ -5485,79 +6581,227 @@ function stPromptCount(){
   const n=ta.value.length, full=n>=ta.maxLength;  // the box cuts a longer paste without a word
   out.textContent=n?n.toLocaleString(UI_LANG)+' / 8,000'+(full?'. Anything longer is cut off here.':''):'';
 }
+// What a provider's row says beside its name: only what is known about the key. "Connected, 7 models"
+// used to stand beside any made-up key without internet, from a list of names Cagentic knew.
+const ST_CLOUD={works:'Connected',listed:'Key not tried yet',refused:'Key refused',no_credit:'No credit',unreachable:'Can’t be reached',unsuitable:'Wrong address',unchecked:'Not checked yet'};
+const _stChecking=new Set();
 function stRenderProviders(){
   const info=(state.settings&&state.settings.providers)||{};
-  document.querySelectorAll('.st-provider').forEach(card=>{
+  document.querySelectorAll('.st-provider[data-provider]').forEach(card=>{
     const name=card.dataset.provider, p=info[name]||{};
     const stateEl=card.querySelector('.st-provider-state'), dot=card.querySelector('.st-dot');
     const count=p.models?p.models+' model'+(p.models===1?'':'s'):'';
     let label, on, saved=false;
     if(name==='ollama'){
       const off=ollamaOff();
-      on=p.models>0&&!off; label=off?'Not running':on?count:'No models yet';
+      on=p.models>0&&!off; label=off?(/isn.t installed/.test(mem.problem)?'Not installed':'Not running'):on?count:'No models yet';
       const host=$('#setOllamaHost');
       if(host!==document.activeElement) host.value=p.host||'';
       host.disabled=!!p.host_from_env;
       card.querySelector('[data-act="save-host"]').disabled=!!p.host_from_env;
       if(p.host_from_env) label+=' · set by OLLAMA_HOST';
     } else {
-      // A saved key that lists no models is most often a wrong key, so it does not
-      // get the green dot a working one does.
-      saved=!!p.configured; on=saved&&p.models>0;
-      label=!saved?'Not connected':on?('Connected'+(p.key_hint?' · key ending '+p.key_hint:'')+' · '+count):'Not working';
-      const key=card.querySelector('input[type="password"]'), wrong=card.querySelector('.st-problem');
-      wrong.textContent=saved&&!on?'No models came back with this key. Check that you copied all of it.':'';
-      key.toggleAttribute('aria-invalid',saved&&!on);
-      key.placeholder=p.from_env?'Set by an environment variable':(saved?'Enter a new key to replace it':(name==='openai'?'sk-...':'sk-ant-...'));
+      saved=!!p.configured; on=saved&&p.status==='works';
+      const good=on||p.status==='listed', checking=saved&&_stChecking.has(name);
+      const own=name==='openai'&&p.name&&p.name!=='OpenAI';  // LM Studio's address was "OpenAI, Connected"
+      label=!saved?'Not connected':checking?'Checking…':[p.status==='refused'&&!p.has_key?'Needs a key':(ST_CLOUD[p.status]||ST_CLOUD.unchecked)+(own&&on?' to '+p.name:''),p.key_hint?'key ending '+p.key_hint:'',good?count:''].filter(Boolean).join(' · ');
+      const key=card.querySelector('input[type="password"]'), base=name==='openai'?$('#setOpenaiBase'):null;
+      const wrong=card.querySelector('.st-problem'), at=p.problem_field==='address'&&base?base:key;
+      const says=checking?'':p.problem||'';
+      let again=card.querySelector('[data-act="check"]');
+      if(!again){
+        const row=document.createElement('div'); row.className='st-provider-note';
+        again=document.createElement('button'); again.type='button'; again.className='st-btn'; again.dataset.act='check'; again.textContent='Check again';
+        row.appendChild(again); wrong.after(row);
+      }
+      if(wrong.previousElementSibling!==at.closest('.st-inline')) at.closest('.st-inline').after(wrong,again.parentElement); // under the box it is about
+      if(wrong.textContent!==says) wrong.textContent=says;
+      // Asking again says nothing new about credit: only an answered message does.
+      const topUp=p.status==='no_credit'&&BILLING[p.name];
+      again.textContent=topUp?'Add credit':'Check again';
+      again.parentElement.hidden=!saved||!says||p.status==='works'||p.status==='no_credit'&&!topUp;
+      [key,base].forEach(box=>{ if(box) says&&box===at&&p.problem_field?box.setAttribute('aria-invalid','true'):box.removeAttribute('aria-invalid'); });
+      key.placeholder=p.from_env?'Set by an environment variable':p.has_key?'Enter a new key to replace it':saved?'None needed so far':name==='openai'?'sk-...':'sk-ant-...';
       key.disabled=!!p.from_env;
       card.querySelector('[data-act="save-key"]').disabled=!!p.from_env;
       const remove=card.querySelector('[data-act="remove-key"]');
-      remove.hidden=!saved||!!p.from_env;
-      if(name==='openai'){ const base=$('#setOpenaiBase'); if(base!==document.activeElement) base.value=p.base_url||''; }
+      remove.hidden=!p.has_key||!!p.from_env;
+      if(base&&base!==document.activeElement) base.value=p.base_url||'';
     }
-    stateEl.textContent=label; dot.classList.toggle('on',!!on);
+    stateEl.textContent=label; stateEl.title=label; dot.classList.toggle('on',!!on);
   });
+}
+// Asks a provider whether the saved key works: when its row is first looked at, and by a click.
+async function stCheckProvider(name){
+  if(_stChecking.has(name)) return;
+  _stChecking.add(name); stRenderProviders();
+  const since=mm.changes;
+  try{ adoptSettings(await api('/api/providers/check',{provider:name}),since); loadModelCatalog(); }
+  catch(e){ stStatus(e.message||'Couldn’t check that. Try again.',true); }
+  _stChecking.delete(name); stRenderProviders();
+}
+function stCheckUnknown(){
+  const info=(state.settings&&state.settings.providers)||{};
+  for(const name of ['openai','anthropic']) if(info[name]&&info[name].configured&&/^(unchecked|unreachable)$/.test(info[name].status)) stCheckProvider(name);
 }
 function stRenderToolGroups(){
-  const host=$('#stToolGroups'); if(!host) return;
-  const groups=(state.settings&&state.settings.tool_groups)||[], names=groups.map(g=>g.name).join(' ');
+  const groups=(state.settings&&state.settings.tool_groups)||[], names=groups.map(g=>g.name+(g.more?'-':'')).join(' ');
+  const host=$('#stToolGroups');
   // Built once, then only updated: redrawing the rows after every save dropped the keyboard
   // focus from the switch that had just been used.
-  if(host.dataset.names===names){
-    groups.forEach(g=>{ const c=document.getElementById('tg-'+g.name); if(c) c.checked=!!g.enabled; });
-    return;
+  if(host.dataset.names!==names){
+    host.dataset.names=names;
+    const row=g=>'<div class="st-row"><div class="st-label"><label for="tg-'+esc(g.name)+'">'+esc(g.label)+'</label><small></small></div>'+
+      '<label class="toggle"><input id="tg-'+esc(g.name)+'" type="checkbox" data-group="'+esc(g.name)+'" /><span></span></label></div>'+
+      (ST_NEEDS[g.name]?'<div class="st-needs" id="needs-'+esc(g.name)+'" hidden></div>':'');
+    host.innerHTML=groups.filter(g=>!g.more).map(row).join('');
+    $('#stToolGroupsMore').innerHTML=groups.filter(g=>g.more).map(row).join('');
+    $('#tgMore').hidden=!groups.some(g=>g.more);
+    document.querySelectorAll('#stPane-tools input[data-group]').forEach(c=>{
+      c.onchange=()=>saveSetting({tool_groups:{[c.dataset.group]:c.checked}});
+    });
   }
-  host.dataset.names=names;
-  host.innerHTML=groups.map(g=>'<div class="st-row"><div class="st-label"><label for="tg-'+esc(g.name)+'">'+esc(g.label)+
-    '<span class="st-tag">'+g.tools+' tool'+(g.tools===1?'':'s')+'</span></label>'+(g.hint?'<small>'+esc(g.hint)+'</small>':'')+'</div>'+
-    '<label class="toggle"><input id="tg-'+esc(g.name)+'" type="checkbox" data-group="'+esc(g.name)+'"'+(g.enabled?' checked':'')+' /><span></span></label></div>').join('');
-  host.querySelectorAll('input[data-group]').forEach(c=>{
-    c.onchange=()=>saveSetting({tool_groups:{[c.dataset.group]:c.checked}});
+  groups.forEach(g=>{
+    const c=document.getElementById('tg-'+g.name); if(!c) return;
+    c.checked=!!g.enabled; c.closest('.st-row').querySelector('small').textContent=g.hint||'';
   });
+  stFillNeeds();
 }
-const IS_MAC=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent||'');
-const MOD_KEY=IS_MAC?'⌘':'Ctrl';
-document.querySelectorAll('.mod-key').forEach(el=>{ el.textContent=MOD_KEY; });
+// What a tool still needs before it can do anything, under its own switch. Browser, GitHub and MCP
+// could be switched on and said "Saved", and nothing told the person that this wasn't all.
+const ST_NEEDS={browser:stNeedsChrome,github:stNeedsGithub,mcp:stNeedsServers};
+function stFillNeeds(){
+  const s=state.settings||{}, has=s.connections||{};
+  (s.tool_groups||[]).forEach(g=>{
+    const box=ST_NEEDS[g.name]&&document.getElementById('needs-'+g.name); if(!box) return;
+    // Redrawn only when something about it changed: a half-typed token would go, and the focus.
+    const now=JSON.stringify([g.enabled,has[g.name]]);
+    if(box.dataset.now===now) return;
+    const was=box.contains(document.activeElement)?document.activeElement:null, of=was&&was.dataset.name&&'[data-name="'+CSS.escape(was.dataset.name)+'"]';
+    const same=was&&(was.id?'#'+was.id:'[data-do="'+was.dataset.do+'"]'+(of||'')), typed=box.querySelector('textarea');
+    box.dataset.now=now;
+    const html=g.enabled&&has[g.name]?ST_NEEDS[g.name](has[g.name]):'';
+    box.innerHTML=html; box.hidden=!html;
+    // One server's news mustn't cost what is being pasted for the next.
+    if(typed&&box.querySelector('textarea')) box.querySelector('textarea').value=typed.value;
+    if(was) (box.querySelector(same)||of&&box.querySelector(of)||document.getElementById('tg-'+g.name)).focus({preventScroll:true});
+  });
+  stWatchChrome();
+}
+const stDo=(what,label,cls)=>'<button class="st-btn'+(cls?' '+cls:'')+'" type="button" data-do="'+what+'"><span>'+label+'</span></button>';
+function stNeedsChrome(has){
+  const line=text=>'<p class="st-needs-line"><span class="st-dot'+(has.connected?' on':'')+'" aria-hidden="true"></span>'+text+'</p>';
+  const note=text=>text?'<small class="st-provider-note">'+esc(text)+'</small>':'';
+  if(has.connected) return line('Connected to Chrome.')+note(has.note);
+  if(!has.folder) return line('Chrome isn\u2019t connected.')+note(has.note);
+  return line('Chrome isn\u2019t connected yet.')+note(has.note||'It takes an extension, which comes with Cagentic. Add it once, and it connects by itself:')+'<ol class="st-steps">'+
+    '<li>Open <code>chrome://extensions</code> in Chrome, or <code>edge://extensions</code> in Edge. '+stDo('copy-page','Copy address')+'</li>'+
+    '<li>Switch on \u201cDeveloper mode\u201d, and leave it on.</li>'+
+    '<li>Press \u201cLoad unpacked\u201d, '+(IS_MAC?'then \u2318 Shift G, and paste':'paste')+' this folder there, and choose it. '+stDo('copy-extension','Copy path')+'<code class="st-path">'+esc(has.folder)+'</code></li></ol>';
+}
+function stNeedsGithub(has){
+  const token='Token'+(has.hint?' ending '+has.hint:'')+(has.from_env?' from an environment variable':'');
+  const says=!has.token?'GitHub needs an access token first':has.login?'Signed in as '+has.login+' \u00b7 '+token[0].toLowerCase()+token.slice(1):token+(has.problem||has.from_env?'':' saved');
+  const line='<p class="st-needs-line"><span class="st-dot'+(has.token&&!has.problem?' on':'')+'" aria-hidden="true"></span>'+esc(says)+'</p>';
+  if(has.from_env) return line;
+  return line+
+    '<div class="st-inline"><input id="setGithubToken" class="st-input mono" type="password" spellcheck="false" autocomplete="off" aria-label="GitHub access token" placeholder="'+(has.token?'Paste a new token to replace it':'Paste the token')+'" />'+
+    stDo('github-save','Save')+(has.token?stDo('github-remove','Remove','quiet'):'')+'</div>'+
+    (has.problem?'<small class="st-provider-note st-problem" role="status">'+esc(has.problem)+'</small>':'')+
+    (has.login?'':'<small class="st-provider-note"><a href="https://github.com/settings/personal-access-tokens" target="_blank" rel="noopener noreferrer">Create a token on GitHub</a>. You choose there which repositories it may see.</small>');
+}
+// Which servers there are and how each one is doing. It was a list of names, and one that couldn't
+// start said so only in the middle of a chat.
+function stNeedsServers(has){
+  const all=has.servers||[], of=s=>' data-name="'+esc(s.name)+'"';
+  const row=s=>'<div class="st-mem-row"><div class="st-mem-text"><span>'+esc(s.name)+'</span><small'+(s.state==='failed'?' class="pending"':'')+' role="status">'+esc(s.said)+'</small></div><div class="st-mem-acts">'+
+    (s.state==='idle'||s.state==='failed'?'<button class="st-btn" type="button" data-do="server-check"'+of(s)+'><span>'+(s.state==='idle'?'Check':'Try again')+'</span></button>':'')+
+    '<label class="toggle"><input type="checkbox" data-do="server-switch"'+of(s)+' aria-label="Use '+esc(s.name)+'"'+(s.state==='off'?'':' checked')+' /><span></span></label>'+
+    '<button class="icon-btn" type="button" data-do="server-remove"'+of(s)+' aria-label="Remove '+esc(s.name)+'" title="Remove"><svg class="ico sm" aria-hidden="true"><use href="#i-trash"/></svg></button></div></div>';
+  return (all.length?'<div class="st-servers">'+all.map(row).join('')+'</div>':'<p class="st-needs-line"><span class="st-dot" aria-hidden="true"></span>None is set up yet.</p>')+
+    (has.problem?'<small class="st-provider-note st-problem" role="status">'+esc(has.problem)+'</small>':'')+
+    '<div class="st-inline"><textarea id="setServer" class="st-textarea mono" rows="4" spellcheck="false" autocomplete="off" aria-label="Block or address of a server" placeholder="'+esc('{"mcpServers": {"notion": {"command": "npx", \u2026}}}')+'"></textarea>'+stDo('server-add','Add')+'</div>'+
+    '<small class="st-provider-note">Paste the block that the server\u2019s own page shows, with your key in it. It often begins with \u201cmcpServers\u201d. A server is a program that runs on this computer, so only add one you trust. <a href="https://github.com/Darthness2/Cagentic#configuring-mcp-servers" target="_blank" rel="noopener noreferrer">How to add one</a></small>';
+}
+let _stServerAt=false;
+async function stServer(change){
+  // Not by disabling the button that was pressed: it would lose the focus.
+  if(!_stServerAt){
+    _stServerAt=true;
+    const since=mm.changes;
+    try{ adoptSettings(await api('/api/servers',change),since); if(change.do==='add') $('#setServer').value=''; stStatus(change.do==='check'?'':'Saved'); }
+    catch(e){ stStatus(e.message||'That didn\u2019t work. Try again.',true); }
+    _stServerAt=false;
+  }
+  $('#needs-mcp').dataset.now='';  // a switch that changed nothing goes back
+  stRenderToolGroups();
+}
+// Chrome comes and goes while this page is open, and a server takes a while to start. The page says
+// so by itself.
+let _stChromeTimer=null;
+function stWatchChrome(){
+  const starting=(((state.settings||{}).connections||{}).mcp||{}).servers||[];
+  const looks=(stToolsOn('browser')||stToolsOn('mcp')&&starting.some(s=>s.state==='starting'))&&_stPane==='tools'&&!$('#settingsModal').classList.contains('hidden');
+  clearTimeout(_stChromeTimer); _stChromeTimer=null;
+  if(looks) _stChromeTimer=setTimeout(async()=>{
+    try{ const now=await api('/api/connections'); if(state.settings) state.settings.connections=now; }catch(e){}
+    stFillNeeds();
+  },2000);
+}
+async function stGithub(token,btn){
+  btn.disabled=true;
+  const ok=await saveSetting({github_token:token}), has=((state.settings||{}).connections||{}).github||{};
+  btn.disabled=false;
+  if(ok) stStatus(!token?'Token removed':has.problem?'':'Token saved');
+}
+$('#stPane-tools').addEventListener('click',e=>{
+  const btn=e.target.closest('button[data-do]'); if(!btn) return;
+  const what=btn.dataset.do, has=((state.settings||{}).connections||{}).browser||{};
+  const copy=(text,label)=>copyText(text).then(()=>flashBtn(btn,'Copied',label)).catch(()=>flashBtn(btn,'Failed',label));
+  if(what==='copy-page') copy('chrome://extensions','Copy address');
+  else if(what==='copy-extension') copy(has.folder,'Copy path');
+  else if(what==='github-remove') stGithub('',btn);
+  else if(what==='github-save'){
+    const box=$('#setGithubToken');
+    if(!box.value.trim()){ box.focus(); stStatus('Paste the token first.',true); return; }
+    stGithub(box.value.trim(),btn);
+  }
+  else if(what==='server-check') stServer({do:'check',name:btn.dataset.name});
+  else if(what==='server-add'){
+    const box=$('#setServer');
+    if(!box.value.trim()){ box.focus(); stStatus('Paste the block first.',true); return; }
+    stServer({do:'add',text:box.value});
+  }
+  else if(what==='server-remove') showConfirm('Its settings are deleted, and the key in them too.',()=>stServer({do:'remove',name:btn.dataset.name}),{title:'Remove \u201c'+btn.dataset.name+'\u201d?',ok:'Remove server'});
+});
+$('#stPane-tools').addEventListener('change',e=>{
+  if(e.target.dataset.do==='server-switch') stServer({do:'switch',name:e.target.dataset.name,on:e.target.checked});
+});
+$('#stPane-tools').addEventListener('keydown',e=>{
+  if(e.key==='Enter'&&e.target.id==='setGithubToken'){ e.preventDefault(); $('[data-do="github-save"]').click(); }
+});
 function stRenderKeys(){
-  const send=prefs.sendKey==='mod';
+  const mod=prefs.sendKey==='mod';
   const keys=[
-    ['Send a message',send?[MOD_KEY,'Enter']:['Enter']],
-    ['New line',send?['Enter']:['Shift','Enter']],
-    ['Stop a response',['Esc']],
-    ['Search chats, models and actions',[MOD_KEY,'K']],
-    ['New chat',[MOD_KEY,'Shift','O']],
-    ['Switch model',[MOD_KEY,'Shift','M']],
-    ['Show or hide the sidebar',[MOD_KEY,'B']],
-    ['Jump to the message box',['/']],
-    ['Edit your last message',['\u2191']],
-    ['Copy the last reply',[MOD_KEY,'Shift','C']],
-    ['Open settings',[MOD_KEY,',']],
-    ['Voice input',[MOD_KEY,'M']],
-    ['Close a dialog or menu',['Esc']],
+    ['Send a message',mod?'Mod Enter':'Enter'],
+    ['New line',mod?'Enter':'Shift Enter'],
+    ['Stop the reply','Esc'],
+    ['Search everything','Mod K'],
+    ['Find in this chat','Mod F'],
+    ['New chat','Mod Shift O'],
+    ['Switch model','Mod Shift M'],
+    ['Show or hide the sidebar','Mod B'],
+    ['See the commands','/'],
+    ['Edit your last message','\u2191'],
+    ['Rename the chat','F2'],
+    ['Copy the last reply','Mod Shift C'],
+    ['Open settings','Mod ,'],
+    ['Voice input','Mod M'],
+    ['Close a dialog or menu','Esc'],
   ];
-  $('#stKeys').innerHTML=keys.map(([what,combo])=>'<div class="st-row"><div class="st-label"><span>'+esc(what)+'</span></div>'+
-    '<span class="st-combo">'+combo.map(k=>k.length>6?'<span class="st-combo-text">'+esc(k)+'</span>':'<kbd>'+esc(k)+'</kbd>').join('')+'</span></div>').join('');
-  document.querySelectorAll('.mod-key').forEach(el=>{ el.textContent=MOD_KEY; });
+  $('#stKeys').innerHTML=keys.map(([what,combo])=>'<div class="st-row"><div class="st-label"><span>'+esc(what)+'</span></div>'+keyCaps(combo)+'</div>').join('');
+  // Not "the other combination": with Enter chosen, Ctrl Enter sends as well.
+  $('#stSendHint').textContent=keyText(mod?'Enter':'Shift Enter')+' starts a new line.';
 }
 let _stAsked=0; // opened twice in a row, the answer to the first may be the last to come
 function openSettings(pane,opts={}){
@@ -5574,7 +6818,8 @@ function openSettings(pane,opts={}){
   openDialog('#settingsModal','.st-tab.active',returnFocus);
   // A link to one part of a pane ("Manage" on a memory chip) lands on it
   // rather than at the top of a long page.
-  const target=opts&&opts.focus&&$(opts.focus);
+  const target=opts&&opts.focus&&$(opts.focus), fold=target&&target.closest('details');
+  if(fold) fold.open=true;
   if(target) requestAnimationFrame(()=>{
     const field=target.tagName==='INPUT'; // the box to paste a key into: ready to paste
     (field?target.closest('.st-provider,.st-row'):target).scrollIntoView({block:'start',behavior:motionOK()?'smooth':'auto'});
@@ -5604,7 +6849,7 @@ function stDesktopFill(){
 // -- wiring --
 document.querySelectorAll('.st-tab').forEach(t=>{ t.onclick=()=>stSelectPane(t.dataset.pane); });
 $('.st-tabs').addEventListener('keydown',e=>{
-  const tabs=[...document.querySelectorAll('.st-tab')], at=tabs.findIndex(t=>t.dataset.pane===_stPane);
+  const tabs=[...document.querySelectorAll('.st-tab:not([hidden])')], at=tabs.findIndex(t=>t.dataset.pane===_stPane);
   let next=-1;
   if(e.key==='ArrowDown'||e.key==='ArrowRight') next=(at+1)%tabs.length;
   else if(e.key==='ArrowUp'||e.key==='ArrowLeft') next=(at-1+tabs.length)%tabs.length;
@@ -5615,8 +6860,11 @@ $('.st-tabs').addEventListener('keydown',e=>{
 // Segmented controls and the theme tiles are radio groups: click or arrow keys.
 function stPickRadio(group,value){
   stSetRadio(group,value);
-  if(group.dataset.pref==='theme') applyTheme(value);
-  else if(group.dataset.pref){ setPref(group.dataset.pref,value); if(group.dataset.pref==='sendKey') stRenderKeys(); }
+  if(group.dataset.pref==='theme'){ applyTheme(value); stStatus('Saved'); }
+  else if(group.dataset.pref){
+    setPref(group.dataset.pref,value); stStatus('Saved');
+    if(group.dataset.pref==='sendKey'){ stRenderKeys(); syncComposerState(); }
+  }
   else if(group.dataset.setting) saveSetting({[group.dataset.setting]:value});
 }
 document.querySelectorAll('#settingsModal [role="radiogroup"]').forEach(group=>{
@@ -5634,18 +6882,27 @@ document.querySelectorAll('#settingsModal [role="radiogroup"]').forEach(group=>{
   });
 });
 document.querySelectorAll('#settingsModal input[type="checkbox"][data-pref]').forEach(c=>{
-  c.onchange=()=>setPref(c.dataset.pref,c.checked);
+  c.onchange=()=>{ setPref(c.dataset.pref,c.checked); stStatus('Saved'); };
 });
 document.querySelectorAll('#settingsModal input[type="checkbox"][data-setting]').forEach(c=>{
   c.onchange=()=>saveSetting({[c.dataset.setting]:c.checked});
 });
+$('#setYolo').onchange=e=>{
+  const box=e.target;
+  if(!box.checked){ setFree(false); return; }
+  box.checked=false;  // until the question is answered
+  showConfirm('Cagentic then '+freeReach()+' without a question, until you turn this off or quit Cagentic.'+
+    (state.settings.commands_confined?'':' Commands can change any of your files.'),
+    ()=>{ box.checked=true; setFree(true); },{title:'Let Cagentic act without asking?',ok:'Turn on',danger:false});
+};
+$('#freeBadge').onclick=()=>{ setFree(false); input.focus(); };
+$('#stRemindersOn').onclick=async()=>{ if(await saveSetting({tool_groups:{reminders:true}})) $('#setProactive').focus(); }; // the button is gone
 $('#setName').addEventListener('change',e=>saveSetting({user_name:e.target.value}));
 $('#setModel').addEventListener('change',async e=>{
-  stStatus('Saving\u2026');
-  const r=await chooseModel(e.target.value); if(!r) return;
+  // For new chats: the open one keeps the model it has, unless nothing was said in it yet.
+  await saveSetting({default_model:e.target.value});
   // By hand, because filling the pane leaves the control in use alone.
-  e.target.value=state.settings.model;
-  if(r.error) stStatus(r.error.message||'The model could not be switched.',true); else stStatus('Saved');
+  e.target.value=state.settings.default_model;
 });
 $('#setTemp').addEventListener('input',e=>{ $('#tempVal').textContent=(+e.target.value).toFixed(2); });
 $('#setTemp').addEventListener('change',e=>saveSetting({temperature:parseFloat(e.target.value)}));
@@ -5668,60 +6925,87 @@ $('#setSysPrompt').addEventListener('blur',e=>{
   clearTimeout(_stPromptTimer); _stPromptTimer=null; saveSetting({system_prompt:e.target.value});
 });
 $('#stProviders').addEventListener('click',async e=>{
-  const btn=e.target.closest('button[data-act]'); if(!btn) return;
+  const btn=e.target.closest('button[data-act]'); if(!btn||e.detail>1) return; // the rest of a double click finds an empty box
   const card=btn.closest('.st-provider'), provider=card.dataset.provider, act=btn.dataset.act;
-  const key=card.querySelector('input[type="password"]');
+  const key=card.querySelector('input[type="password"]'), base=provider==='openai'?$('#setOpenaiBase'):null;
+  const now=()=>(state.settings.providers||{})[provider]||{};
+  if(act==='check'){
+    const p=((state.settings||{}).providers||{})[provider]||{};
+    if(p.status==='no_credit'&&BILLING[p.name]) openSite(BILLING[p.name]); else stCheckProvider(provider);
+    return;
+  }
   let patch=null;
   if(act==='save-host') patch={ollama_host:$('#setOllamaHost').value.trim()};
-  else if(act==='save-base') patch={openai_base_url:$('#setOpenaiBase').value.trim()};
+  else if(act==='save-base') patch={openai_base_url:base.value.trim()};
   else if(act==='save-key'){
     if(!key.value.trim()){ key.focus(); stStatus('Paste the key first.',true); return; }
     patch={[provider+'_api_key']:key.value.trim()};
   } else if(act==='remove-key') patch={[provider+'_api_key']:''};
   if(!patch) return;
-  btn.disabled=true;
+  // A service of its own has an address and a key. Saved one after the other, the new key went to the
+  // old address first, or the old key to the new one: to another company, either way.
+  if(act==='save-base'&&key.value.trim()) patch.openai_api_key=key.value.trim();
+  if(act==='save-key'&&base&&base.value.trim()!==(now().base_url||'')) patch.openai_base_url=base.value.trim();
+  const asks=act!=='save-host'&&act!=='remove-key', held=document.activeElement===btn;
+  btn.disabled=true; if(asks){ _stChecking.add(provider); stRenderProviders(); }
   const ok=await saveSetting(patch);
-  btn.disabled=false;
+  btn.disabled=false; _stChecking.delete(provider);
   // Clear the field either way: a key is never left sitting in the page.
-  if(key&&(act==='save-key'||act==='remove-key')) key.value='';
-  const works=((state.settings.providers||{})[provider]||{}).models>0;
-  if(ok&&act==='save-key'&&!works){ stStatus(''); key.focus(); } // the line under it says what is wrong
+  if(key&&('openai_api_key' in patch||act==='save-key'||act==='remove-key')) key.value='';
+  if(ok&&base) base.value=now().base_url||'';  // as it was understood
+  stRenderProviders();
+  // A button that is switched off for a moment drops the keyboard, and the next Tab began at the top.
+  if(held&&document.activeElement===document.body) (btn.hidden?key:btn).focus();
+  const works=now().models>0&&/^(works|listed)$/.test(now().status);
+  if(ok&&asks&&now().configured&&!works){ stStatus(''); (now().problem_field==='address'?base:key).focus(); } // the line under it says what is wrong
   else if(ok) stStatus(act==='remove-key'?'Key removed':act==='save-key'?'Key saved':'Saved');
   // Somebody without a model came for this one's, so the next step is to choose it.
-  if(ok&&act==='save-key'&&!state.settings.model&&works){
+  if(ok&&asks&&!state.settings.model&&works){
     await loadModelCatalog(); closeSettings();
     requestAnimationFrame(()=>toggleModelMenuSoon()); // after the closing window gave the focus back
-  }
+  } else if(ok) loadModelCatalog();
 });
 $('#stProviders').addEventListener('keydown',e=>{
   if(e.key!=='Enter'||e.target.tagName!=='INPUT') return;
   e.preventDefault();
   const row=e.target.closest('.st-inline'); const btn=row&&row.querySelector('button[data-act]'); if(btn) btn.click();
 });
-$('#stBrowseModels').onclick=()=>{ closeSettings(); openModels(); };
+$('#stBrowseModels').onclick=()=>{ closeSettings(); openModels('recommended'); };
 // Without a voice on the device nothing is spoken and nothing said so.
 function stHasVoice(){
   if(!voices.length) loadVoices();
   if(!voices.length) stStatus('This device has no voices to read with.',true);
   return !!voices.length;
 }
-$('#prefVoiceOut').onchange=()=>{ toggleVoiceOut(); if(state.voiceOut) stHasVoice(); };
+$('#prefVoiceOut').onchange=()=>{ toggleVoiceOut(); if(!state.voiceOut||stHasVoice()) stStatus('Saved'); };
 $('#setVoice').addEventListener('change',e=>{
   state.voiceName=e.target.value||'';
-  try{ localStorage.setItem('cagentic_voice',state.voiceName); }catch(_){}
+  keepLook('cagentic_voice',state.voiceName);
+  stStatus('Saved');
 });
 $('#stVoiceTest').onclick=()=>stHasVoice()&&speak('This is how Cagentic sounds when it reads a reply aloud.');
 $('#setAutostart').onchange=e=>{
   const api_=window.pywebview&&window.pywebview.api; if(!api_||!api_.set_autostart) return;
   api_.set_autostart(e.target.checked).then(r=>{ e.target.checked=!!(r&&r.enabled); stStatus('Saved'); })
-    .catch(()=>stStatus('That could not be changed.',true));
+    .catch(()=>stStatus('Couldn’t change that. Try again.',true));
 };
 $('#stWorkspaceCopy').onclick=e=>{
   const btn=e.currentTarget;
   copyText($('#stWorkspace').textContent||'').then(()=>flashBtn(btn,'Copied','Copy path')).catch(()=>flashBtn(btn,'Failed','Copy path'));
 };
-$('#stOpenData').onclick=()=>{ const a=window.pywebview&&window.pywebview.api; if(a&&a.open_data_folder) a.open_data_folder(); };
-$('#stOpenLogs').onclick=()=>{ const a=window.pywebview&&window.pywebview.api; if(a&&a.open_logs) a.open_logs(); };
+$('#stWorkspaceOpen').onclick=()=>{ const open=shellCall('open_workspace'); if(open) open(); };
+$('#stWorkspaceChange').onclick=async e=>{
+  const btn=e.currentTarget, pick=shellCall('choose_workspace'); if(!pick) return;
+  btn.disabled=true;  // the system's own window is open until somebody chose or closed it
+  try{
+    const r=await pick()||{};
+    if(r.workspace){ const since=mm.changes; adoptSettings(await api('/api/settings'),since); stFill(); }
+    if(r.error) stStatus(r.error,true); else if(r.workspace) stStatus('Saved');
+  }catch(err){ stStatus('Couldn’t change the folder. Try again.',true); }
+  btn.disabled=false; btn.focus();
+};
+$('#stOpenData').onclick=()=>{ const open=shellCall('open_data_folder'); if(open) open(); };
+$('#stOpenLogs').onclick=()=>{ const open=shellCall('open_logs'); if(open) open(); };
 // Pairing: a one-time code, shown with the time it has left.
 function stPairStop(){
   clearInterval(_stPairTimer); _stPairTimer=null;
@@ -5739,7 +7023,7 @@ $('#stPairBtn').onclick=async()=>{
       $('#stPairLeft').textContent='Expires in '+Math.floor(left/60)+':'+String(left%60).padStart(2,'0'); left--;
     };
     clearInterval(_stPairTimer); tick(); _stPairTimer=setInterval(tick,1000);
-  }catch(e){ stStatus(e.message||'Pairing could not be started.',true); }
+  }catch(e){ stStatus(e.message||'Couldn’t start pairing. Try again.',true); }
 };
 $('#stPairCancel').onclick=async()=>{ try{ await api('/api/pair/cancel',{}); }catch(e){} stPairStop(); stFill(); };
 // The desktop window asks where to put the file, so "Exported" came too early there, and was
@@ -5755,44 +7039,44 @@ $('#stExport').onclick=async()=>{
   try{
     const data=await api('/api/chats/export'), n=(data.chats||[]).length;
     stSaveFile('chats',data,'Exported '+n+' chat'+(n===1?'':'s'));
-  }catch(e){ stStatus(e.message||'The export could not be made.',true); }
+  }catch(e){ stStatus(e.message||'Couldn’t make the export. Try again.',true); }
   btn.disabled=false;
 };
 $('#stExportAll').onclick=async()=>{
   const btn=$('#stExportAll'); btn.disabled=true;
   try{ stSaveFile('everything',await api('/api/export/everything'),'Exported everything'); }
-  catch(e){ stStatus(e.message||'The export could not be made.',true); }
+  catch(e){ stStatus(e.message||'Couldn’t make the export. Try again.',true); }
   btn.disabled=false;
 };
 $('#stEraseAll').onclick=()=>{
-  showConfirm('Every chat with its attachments, memory, skill, note, task, goal, calendar event, inbox item, paired device and backup is removed from this computer. Settings and keys stay. This can\u2019t be undone.',async()=>{
+  showConfirm('Chats, projects, memories, skills, notes, tasks, goals, calendar, reminders, routines, inbox, paired devices and backups are deleted from this computer. Your settings and keys stay. This can\u2019t be undone.',async()=>{
     try{
       const r=await api('/api/data/erase',{confirm:true}), current=requireCurrent(r);
       state.chats=r.chats||[]; state.projects=r.projects||[];
       stLoadMemory(); stLoadDevices();  // or this dialog goes on listing what was just erased
       clearDrafts(); clearViewport(); setCurrent(current); renderSessions();
       stStatus((r.left_behind||[]).length?'Erased, but some files were in use: '+r.left_behind.join(', '):'All data erased');
-    }catch(e){ stStatus(e.message||'The data could not be erased.',true); }
+    }catch(e){ stStatus(e.message||'Couldn’t erase the data. Try again.',true); }
   },{title:'Erase all Cagentic data?',ok:'Erase everything'});
 };
 $('#stDeleteAll').onclick=()=>{
   const n=state.chats.length;
-  showConfirm('Every conversation and its attachments are removed. Projects are kept, and the daily backups keep a copy for up to 7 days. This can\u2019t be undone.',async()=>{
+  showConfirm('Every chat and the files you attached are deleted. Projects stay, and the daily backups keep a copy for up to 7 days.',async()=>{
     try{
       const r=await api('/api/chats/delete-all',{confirm:true}), current=requireCurrent(r);
       state.chats=r.chats||[]; state.projects=r.projects||state.projects;
       clearDrafts(); clearViewport(); setCurrent(current); renderSessions();
       stStatus('Deleted '+(r.removed||0)+' chat'+(r.removed===1?'':'s'));
-    }catch(e){ stStatus(e.message||'The chats could not be deleted.',true); }
+    }catch(e){ stStatus(e.message||'Couldn’t delete the chats. Try again.',true); }
   },{title:'Delete all '+n+' chat'+(n===1?'':'s')+'?',ok:'Delete all chats'});
 };
 
 // ---- TUNING (Settings > Tuning) -------------------------------------------------
 // Every dial Ollama takes, plus how Cagentic manages the context. A control names its
 // dial in data-tune and posts only that one; an empty box is "automatic" (null). What the
-// model allows and how it is loaded right now come from /api/tuning, asked for when the
-// pane opens rather than on every settings read, because it talks to Ollama.
-let _tuneStatus=null, _tuneAsk=0;
+// model allows comes from /api/tuning, asked for when the pane opens rather than on every
+// settings read, because it talks to Ollama.
+let _tuneStatus=null, _tuneAsk=0, _tnMoving=false;
 const TN_CTX=[4096,8192,16384,24576,32768,49152,65536,98304,131072,196608,262144,524288,1048576];
 const tnK=n=>n%1024===0||n>=10240?Math.round(n/1024)+'K':n.toLocaleString(UI_LANG);
 // The slider stops at what the model supports; the box beside it takes any number.
@@ -5808,11 +7092,22 @@ async function tnLoadStatus(){
   if(ask!==_tuneAsk) return;  // a newer question is on its way
   _tuneStatus=got; tnFill();
 }
+// What an empty box means for this model. It was read as 0: "0K tokens", the slider at the far left,
+// and a warning that so little leaves no room for the chat, on every new installation.
+function tnAuto(){ return (_tuneStatus&&_tuneStatus.auto_context)||32768; }
 function tnCtxHint(value){
   const el=$('#tnCtxHint'), max=_tuneStatus&&_tuneStatus.limits&&_tuneStatus.limits.context;
-  let text='How much of the chat the model can see at once, in tokens. Longer uses more memory.'+(max?' This model supports up to '+tnK(max)+'.':''), warn=false;
-  if(max&&value>max){ text='This model only supports up to '+tnK(max)+'. Anything past that is lost.'; warn=true; }
-  else if(value<16384){ text='Cagentic\u2019s own instructions and tools can take around 10K, so this leaves little room for the chat.'; warn=true; }
+  let text='How much of the chat the model can see at once, in tokens. Longer uses more memory.'+(value?'':' Automatic is '+tnK(tnAuto())+'.')+(max?' This model supports up to '+tnK(max)+'.':''), warn=true;
+  // What this computer has room for comes first: too much of it is a load that takes minutes and fails.
+  const room=(_tuneStatus&&_tuneStatus.longest)||{}, asked=Math.min(value||tnAuto(),max||Infinity);
+  if(room.slow===0) text='This model needs more memory than this computer has, however short the context.';
+  else if(room.slow&&asked>room.slow) text='This computer has room for about '+tnK(room.slow)+' with this model. With more it probably won\u2019t load.';
+  // Below 8K there is no room for a chat, so that is no advice.
+  else if(room.good>=8192&&asked>room.good) text='On this computer, this model runs well with up to about '+tnK(room.good)+'. With more, its replies are slow.';
+  else if(max&&value>max) text='This model only supports up to '+tnK(max)+'. Anything past that is lost.';
+  else if(max&&max<16384&&!(value&&value<max)) text='This model supports no more than '+tnK(max)+'. Cagentic\u2019s own instructions and tools take much of that, so long chats don\u2019t fit.';
+  else if((value||tnAuto())<16384) text='Cagentic\u2019s own instructions and tools can take around 10K, so this leaves little room for the chat.';
+  else warn=false;
   el.textContent=text; el.classList.toggle('pending',warn);
 }
 function tnFill(){
@@ -5829,33 +7124,48 @@ function tnFill(){
       el.value=s; return;
     }
     if(el.type==='number'){ el.placeholder=params[name]!==undefined?'Auto ('+params[name]+')':'Auto'; }
-    if(el===active&&el.type==='number') return;
+    if(el.type==='number'&&(el===active||_tnMoving&&name==='num_ctx')) return;
     el.value=v===null||v===undefined?'':v;
     if(!el.closest('.st-row').querySelector('.st-field-error')) return;
     stFieldError(el,''); if(name==='num_ctx') el.setAttribute('aria-describedby','tnCtxHint');
   });
   $('#tnCompactVal').textContent=t.compact_at+'%';
-  const stops=tnStops(), range=$('#tnCtxRange'); range.max=stops.length-1;
-  if(range!==active){ let at=stops.findIndex(n=>n>=t.num_ctx); range.value=at<0?stops.length-1:at; }
-  range.setAttribute('aria-valuetext',tnK(t.num_ctx)+' tokens');
-  tnCtxHint(t.num_ctx);
+  const stops=tnStops(), range=$('#tnCtxRange'), tokens=t.num_ctx||tnAuto(); range.max=stops.length-1;
+  if(range!==active&&!_tnMoving){ let at=stops.findIndex(n=>n>=tokens); range.value=at<0?stops.length-1:at; }
+  range.setAttribute('aria-valuetext',(t.num_ctx?'':'Automatic, ')+tnK(tokens)+' tokens');
+  $('#tn-num_ctx').placeholder='Auto ('+tnK(tnAuto())+')';
+  if(!_tnMoving) tnCtxHint(t.num_ctx);
   $('#tnLayersHint').textContent='0 runs the model on the processor only. Automatic fits as many as it can.'+(limits.layers?' This model has '+limits.layers+'.':'');
-  $('#tnModel').textContent=st&&st.model?modelTitle(state.settings.model||st.model):'Local model';
-  const now=$('#tnLoaded'); now.classList.remove('pending');
-  if(!st) now.textContent='Ollama\u2019s status isn\u2019t available right now.';
-  else if(!state.settings.model) now.textContent='No model is chosen yet.';
-  else if(!st.local) now.textContent=(isBig(state.settings.model)?'Magnitude runs this one and manages its memory itself.':'This is a cloud model.')+' Only temperature, steps and how the chat is shortened affect it.';
-  else if(!st.loaded) now.textContent='Not loaded right now. Your next message loads it with these settings.';
-  else {
-    // Apple silicon shares one memory, so "on the processor" means nothing there.
-    const l=st.loaded, cpu=st.unified?0:Math.round(l.cpu_percent||0), ctx=l.context?' with '+tnK(l.context)+' context':'';
-    now.classList.toggle('pending',cpu>0);
-    now.textContent='Loaded'+ctx+', using '+fmtSize(l.size)+(cpu>0
-      ?'. '+cpu+'% of it is on the processor, which is slower. A shorter context leaves more room on the graphics card.'
-      :st.unified?' of memory.':', all of it on the graphics card.');
-  }
+  tnPaintStatus();
 }
-async function tnSave(name,value){ return saveSetting({tuning:{[name]:value}}); }
+// How the model in use is loaded, from the rows the header and the lists go by. /api/tuning was asked
+// once, when the page opened: a model that was loaded, freed or chosen after that was still described
+// as before, and nothing said that a new context length makes the next message load it again.
+function tnPaintStatus(){
+  const spec=state.settings.model, st=modelState(spec), row=st.row||{}, now=$('#tnLoaded');
+  const cpu=mem.unified?0:row.cpu_percent||0, slow=st.kind==='loaded'&&cpu>0, tuned=state.settings.tuning||{};
+  const loaded=()=>!row.size?'Loaded.':'Loaded'+(row.context?' with '+tnK(row.context)+' context':'')+', using '+fmtSize(row.size)+
+    // Apple silicon shares one memory, so "on the processor" means nothing there.
+    (slow?'. '+memWhy(row)+(cpu<100&&(tuned.num_gpu==null||row.reload)?' A shorter context leaves more room on the card.':''):mem.unified?' of memory.':', all of it on the graphics card.')+
+    (row.reload?' Your next message loads it again, with the settings you have now.':'');
+  const text=st.kind==='none'?'No model is chosen yet.'
+    :isBig(spec)?'Magnitude runs this one and manages its memory itself, so the context length and most of Memory and speed don\u2019t apply to it.'
+    :st.kind==='cloud'?(atHome(spec)?'This one runs at '+providerName(spec)+', which has settings of its own.':'This is a cloud model.')+' Only temperature, steps and how the chat is shortened affect it.'
+    :appGone()?'Cagentic isn\u2019t responding, so how it is loaded isn\u2019t known.'
+    :!mem.known?(mem.ollama==='slow'?'Ollama isn\u2019t answering right now, so how it is loaded isn\u2019t known.':'Checking how it is loaded\u2026')
+    :st.kind==='loaded'?loaded()
+    :st.kind==='idle'?'Not loaded right now. Your next message loads it with these settings.'
+    :memDetail(row)||describeModel(spec).tip;
+  $('#tnModel').textContent=spec?modelTitle(spec):'Local model';
+  if(now.textContent!==text) now.textContent=text;
+  now.classList.toggle('pending',slow);
+}
+function tnOpen(){ return !$('#settingsModal').classList.contains('hidden')&&!$('#stPane-tuning').hidden; }
+async function tnSave(name,value){
+  const saved=await saveSetting({tuning:{[name]:value}});
+  if(saved) memPoll();  // whether the model has to load again for it
+  return saved;
+}
 document.querySelectorAll('#stPane-tuning [data-tune]').forEach(el=>{
   const name=el.dataset.tune;
   el.addEventListener('change',()=>{
@@ -5866,8 +7176,8 @@ document.querySelectorAll('#stPane-tuning [data-tune]').forEach(el=>{
     }
     // A number box holding something that isn't a number reads as empty; badInput tells them apart.
     if(el.validity.badInput||(el.value!==''&&!el.validity.valid)){
-      const lo=+el.min, hi=+el.max, whole=el.step==='1'?'a whole number':'a number';
-      stFieldError(el,hi>=1048576?'Enter '+whole+', '+lo.toLocaleString(UI_LANG)+' or more.':'Enter '+whole+' from '+lo+' to '+hi.toLocaleString(UI_LANG)+'.');
+      const lo=(+el.min).toLocaleString(UI_LANG), hi=+el.max, whole=el.step==='1'?'a whole number':'a number';
+      stFieldError(el,'Enter '+whole+(hi>=1048576&&!(+el.value>hi)?', '+lo+' or more.':' from '+lo+' to '+hi.toLocaleString(UI_LANG)+'.'));
       return;
     }
     stFieldError(el,''); if(name==='num_ctx') el.setAttribute('aria-describedby','tnCtxHint');
@@ -5876,11 +7186,26 @@ document.querySelectorAll('#stPane-tuning [data-tune]').forEach(el=>{
     tnSave(name,el.value===''?(fallback===undefined?null:fallback):+el.value).then(()=>{ if(el.value==='') tnFill(); });
   });
 });
+// A number box changes by itself: the wheel over the one with the keyboard counts it up and down, and so
+// do the arrow keys. Scrolling on made an empty “Longest reply” one token, and that was saved.
+document.querySelectorAll('#settingsModal input[type=number]').forEach(el=>{
+  // While it can't be written to, the wheel passes it by and the page scrolls.
+  el.addEventListener('wheel',()=>{ if(el===document.activeElement&&!el.readOnly){ el.readOnly=true; setTimeout(()=>{ el.readOnly=false; }); } },{passive:true});
+  if(!el.dataset.tune) return;
+  el.addEventListener('keydown',e=>{ if(/^Arrow(Up|Down)$/.test(e.key)&&(el.value===''||el.step==='any')) e.preventDefault(); });
+  // An English window drops a comma without a word: “0,1” was saved as 1.
+  if(el.step==='any') el.addEventListener('beforeinput',e=>{
+    if(!/^[^,]*,[^,]*$/.test(e.data||'')) return;
+    e.preventDefault(); document.execCommand('insertText',false,e.data.trim().replace(',','.'));
+  });
+});
 $('#tn-compact_at').addEventListener('input',e=>{ $('#tnCompactVal').textContent=e.target.value+'%'; });
-$('#tnCtxRange').addEventListener('input',e=>{ const n=tnStops()[+e.target.value]; $('#tn-num_ctx').value=n; tnCtxHint(n); });
+// While the slider is held, an answer to something else doesn't put the saved number back beside it.
+for(const type of ['pointerup','change','blur']) $('#tnCtxRange').addEventListener(type,()=>{ _tnMoving=false; });
+$('#tnCtxRange').addEventListener('input',e=>{ const n=tnStops()[+e.target.value]; _tnMoving=true; $('#tn-num_ctx').value=n; tnCtxHint(n); });
 $('#tnCtxRange').addEventListener('change',e=>tnSave('num_ctx',tnStops()[+e.target.value]));
-$('#tnReset').onclick=()=>showConfirm('Every setting on this page, temperature included, goes back to how Cagentic came.',
-  ()=>{ saveSetting({tuning_reset:true}); },{title:'Reset this page?',ok:'Reset'});
+$('#tnReset').onclick=()=>showConfirm('Everything on this page goes back to its original value, temperature included.',
+  ()=>{ saveSetting({tuning_reset:true}).then(memPoll); },{title:'Reset this page?',ok:'Reset'});
 $('#tokenStats').onclick=toggleContextPanel;
 $('#ctxLength').onclick=()=>{ closeContextPanel(true); openSettings('tuning'); };
 $('#ctxTools').onclick=()=>{ closeContextPanel(true); openSettings('tools'); };
@@ -5897,8 +7222,11 @@ async function stLoadDevices(){
 }
 function stRenderDevices(){
   const list=$('#stDevices'); if(!list) return;
-  const all=_devices||[];
+  const all=_devices||[], s=state.settings||{};
   $('#stDevicesRemoveAll').hidden=all.length<2;
+  // A whole section said that nothing is paired, with no way to pair anything from it. The one
+  // that is open stays until it is left.
+  $('#stTab-devices').hidden=!(all.length||s.lan||s.lan_active||_stPane==='devices');
   list.innerHTML=all.length?all.map(d=>
     '<div class="st-mem-row" data-id="'+esc(d.id)+'"><div class="st-mem-text"><span>'+esc(d.name)+'</span>'+
     '<small>Paired '+esc(d.paired_at?new Date(d.paired_at*1000).toLocaleDateString(UI_LANG,{year:'numeric',month:'short',day:'numeric'}):'')+'</small></div>'+
@@ -5910,20 +7238,79 @@ $('#stDevices').addEventListener('click',e=>{
   const d=(_devices||[]).find(x=>x.id===row.dataset.id); if(!d) return;
   showConfirm('It is signed out at once and has to pair again with a new code to come back.',async()=>{
     try{ _devices=(await api('/api/devices/remove',{id:d.id})).devices||[]; toast('Device removed'); }
-    catch(e){ toast(e.message||'That device could not be removed.',true); }
+    catch(e){ toast(e.message||'Couldn’t remove that device. Try again.',true); }
     stRenderDevices();
-    ($('#stDevices button')||$('#setGwPort')).focus();  // the button that was used is gone
+    ($('#stDevices button')||$('#stTab-devices')).focus();  // the button that was used is gone
   },{title:'Remove “'+d.name+'”?',ok:'Remove device'});
 });
 $('#stDevicesRemoveAll').onclick=()=>{
   const n=(_devices||[]).length;
   showConfirm('Every paired device is signed out at once and has to pair again to come back.',async()=>{
     try{ _devices=(await api('/api/devices/remove',{all:true})).devices||[]; toast('All devices removed'); }
-    catch(e){ toast(e.message||'Devices could not be removed.',true); }
+    catch(e){ toast(e.message||'Couldn’t remove the devices. Try again.',true); }
     stRenderDevices();
-    ($('#stDevices button')||$('#setGwPort')).focus();
+    ($('#stDevices button')||$('#stTab-devices')).focus();
   },{title:'Remove all '+n+' devices?',ok:'Remove all'});
 };
+
+// ---- REMINDERS AND ROUTINES (Settings > Notifications) ---------------------------
+// Both are made in a chat, and could only be seen or stopped by asking for that in a chat too.
+const planned={data:null,timer:0,seq:0};
+async function stLoadPlanned(body){
+  clearTimeout(planned.timer); const seq=++planned.seq;
+  try{
+    const r=await api('/api/planned',body);
+    if(seq===planned.seq){ planned.data=r; stRenderPlanned(); }
+    if(r.said) toast(r.said);
+  }catch(e){ if(body) toast(e.message||'That didn\u2019t work. Try again.',true); }
+  if(seq!==planned.seq) return;
+  const busy=planned.data&&planned.data.routines.some(r=>r.running);
+  planned.timer=setTimeout(()=>{ if(!$('#settingsModal').classList.contains('hidden')&&_stPane==='notifications') stLoadPlanned(); },busy?2000:20000);
+}
+function stToolsOn(name){ return ((state.settings||{}).tool_groups||[]).some(g=>g.name===name&&g.enabled); }
+function stRenderPlanned(){
+  const lists={reminder:$('#stReminders'),routine:$('#stRoutines')}, d=planned.data;
+  const button=(act,label)=>'<button class="st-btn" type="button" data-act="'+act+'">'+label+'</button>';
+  const icon=(act,name,label)=>'<button class="icon-btn" type="button" data-act="'+act+'" aria-label="'+esc(label)+'" title="'+act[0].toUpperCase()+act.slice(1)+'"><svg class="ico sm" aria-hidden="true"><use href="#i-'+name+'"/></svg></button>';
+  const row=(x,text,acts)=>'<div class="st-mem-row" data-id="'+esc(x.id)+'"><div class="st-mem-text">'+text+'</div><div class="st-mem-acts">'+acts+'</div></div>';
+  const rows={
+    reminder:x=>row(x,'<span>'+esc(x.text)+'</span><small>'+esc(x.when)+'</small>',icon('done','check','Done: '+x.text)+icon('delete','trash','Delete: '+x.text)),
+    routine:x=>row(x,'<span title="'+esc(x.task)+'">'+esc(x.name)+'</span><small>'+esc(x.when)+'</small><small'+(x.failed?' class="pending"':'')+'>'+esc(x.state)+'</small>'+
+        '<span class="st-btn-row">'+(x.running?button('stop','Stop'):button('run','Run now'))+(x.chat?button('open','Open results'):'')+'</span>',
+      '<label class="toggle"><input type="checkbox" data-act="toggle" aria-label="Run '+esc(x.name)+' by itself"'+(x.enabled?' checked':'')+' /><span></span></label>'+icon('delete','trash','Delete: '+x.name)),
+  };
+  const none={
+    reminder:stToolsOn('reminders')?'No reminders. Ask for one in a chat, like \u201cremind me tomorrow at 9 to call the dentist\u201d.'
+      :'No reminders. To let Cagentic set them, turn on \u201cReminders\u201d under Tools.',
+    routine:stToolsOn('life')?'No routines. Ask for one in a chat, like \u201cevery weekday at 8, give me the news about space\u201d.'
+      :'No routines. To let Cagentic make them, turn on \u201cCalendar and goals\u201d under Tools.',
+  };
+  for(const kind in lists){
+    const items=d&&d[kind+'s'], list=lists[kind];
+    const html=!items?'<div class="st-mem-empty">Loading\u2026</div>':items.map(rows[kind]).join('')||'<div class="st-mem-empty">'+none[kind]+'</div>';
+    if(list._html===html) continue;  // the button under the pointer stays the same one
+    const at=list.contains(document.activeElement)&&document.activeElement.dataset.act, id=at&&document.activeElement.closest('.st-mem-row').dataset.id;
+    list._html=list.innerHTML=html;
+    if(!at) continue;
+    const same=[...list.querySelectorAll('.st-mem-row')].find(r=>r.dataset.id===id);
+    ((same&&(same.querySelector('[data-act="'+at+'"]')||same.querySelector('button')))||list.querySelector('button')||$('#setProactive')).focus();
+  }
+}
+for(const [box,kind] of [['#stReminders','reminder'],['#stRoutines','routine']]){
+  $(box).addEventListener('change',e=>{
+    const t=e.target.closest('[data-act="toggle"]'); if(!t) return;
+    $(box)._html='';  // it stands where it was put, whatever comes back
+    stLoadPlanned({kind,id:t.closest('.st-mem-row').dataset.id,action:t.checked?'on':'off'});
+  });
+  $(box).addEventListener('click',e=>{
+    const b=e.target.closest('button[data-act]'); if(!b) return;
+    const id=b.closest('.st-mem-row').dataset.id, act=b.dataset.act, x=planned.data[kind+'s'].find(i=>i.id===id);
+    if(act==='open'){ closeSettings(); loadChat(x.chat); return; }
+    const go=()=>stLoadPlanned({kind,id,action:act});
+    if(act!=='delete') return go();
+    showConfirm(kind==='reminder'?'It won\u2019t ring any more.':'It won\u2019t run any more. The chat with its results stays.',go,{title:'Delete \u201c'+(x.text||x.name)+'\u201d?'});
+  });
+}
 
 // ---- MEMORY (Settings > Personalization) ---------------------------------------
 // What Cagentic has learned about you, and the skills it wrote for itself. Each
@@ -5934,8 +7321,27 @@ async function stLoadMemory(){
   try{ _memData=await api('/api/memory'); }catch(e){ _memData=_memData||null; }
   stRenderMemory();
 }
+// What Cagentic noticed on its own is saved while nobody is there, so the first anyone knew of it
+// was an answer that brought it up. It is said once, when somebody is back at the window.
+const NOTICED_KEY='cagentic_noticed_seen';
+let _noticedAsked=0;
+async function tellNoticed(){
+  if(document.hidden||state.busy||Date.now()-_noticedAsked<60000) return;
+  _noticedAsked=Date.now();
+  try{
+    const d=await api('/api/memory'), seen=+localStorage.getItem(NOTICED_KEY)||0;
+    const all=[...(d.memories||[]),...(d.skills||[])].filter(x=>x.source==='noticed');
+    localStorage.setItem(NOTICED_KEY,String(Math.max(seen||Date.now()/1000,...all.map(x=>x.updated_at))));
+    const news=seen?all.filter(x=>x.updated_at>seen):[]; if(!news.length) return;
+    const one=news[0].text||'how to do “'+news[0].name+'”';
+    toast(news.length>1?'Noticed '+news.length+' things in your chats':'Noticed in your chats: '+one,false,
+      {label:'Look',run:()=>openSettings('personalization',{focus:news[0].text?'#stMemTitle':'#stSkillTitle'})});
+  }catch(e){}
+}
+window.addEventListener('focus',tellNoticed); document.addEventListener('visibilitychange',tellNoticed); tellNoticed();
 function stMemMeta(m){
-  const parts=[m.kind_label||'Memory', m.source==='noticed'?'Noticed in a chat':'You told it'];
+  // "About you, You told it" stood under nearly every one. Only what is out of the ordinary is said.
+  const parts=m.source==='noticed'?['Noticed in a chat']:[];
   if(m.folder) parts.push('Only in '+m.folder.split(/[\\/]/).filter(Boolean).pop());
   return parts.join(' · ');
 }
@@ -5950,10 +7356,10 @@ function stRenderMemory(){
   $('#stMemTitle').textContent='What Cagentic remembers'+(all.length?' ('+all.length+')':'');
   // A filter once the list is longer than a glance; the box is kept across
   // redraws so forgetting one match doesn't throw away what you typed.
-  const filt=$('#stMemFilter'), q=(filt&&filt.value||'').trim().toLowerCase();
+  const filt=$('#stMemFilter'), q=foldText(filt&&filt.value).trim();
   if(filt) filt.closest('.st-mem-filter').hidden=all.length<=6&&!q;
-  const mems=q?all.filter(m=>(m.text+' '+stMemMeta(m)).toLowerCase().includes(q)):all;
-  if(q&&!mems.length){ list.innerHTML='<div class="st-mem-empty">No memories match “'+esc(q)+'”.</div>'; }
+  const mems=q?all.filter(m=>foldText(m.text+' '+stMemMeta(m)).includes(q)):all;
+  if(q&&!mems.length){ list.innerHTML='<div class="st-mem-empty">No memories match “'+esc(filt.value.trim())+'”.</div>'; }
   else list.innerHTML=mems.length?mems.map(m=>
     '<div class="st-mem-row" data-id="'+esc(m.id)+'"><div class="st-mem-text"><span>'+esc(m.text)+'</span><small>'+esc(stMemMeta(m))+'</small></div>'+
     '<div class="st-mem-acts"><button class="icon-btn" type="button" data-act="edit" aria-label="Edit this memory" title="Edit"><svg class="ico sm" aria-hidden="true"><use href="#i-edit"/></svg></button>'+
@@ -6002,7 +7408,7 @@ function stMemEdit(row){
     if(save&&text&&text!==m.text){
       // Refused or not arrived: the box stays open with what was typed, Esc puts the old text back.
       try{ _memData=await api('/api/memory/update',{id:m.id,text}); toast('Memory updated'); }
-      catch(e){ toast(e.message||'That memory could not be saved.',true); done=false; return; }
+      catch(e){ toast(e.message||'Couldn’t save that. Try again.',true); done=false; return; }
     }
     input.remove(); stRenderMemory();
     // Back to the row's own Edit button, not to the top of the dialog.
@@ -6029,10 +7435,10 @@ $('#stMemList').addEventListener('click',e=>{
       _memData=await api('/api/memory/forget',{id:row.dataset.id});
       toast('Memory forgotten',false,m&&{label:'Undo',run:async()=>{
         try{ _memData=await api('/api/memory/restore',{text:m.text,kind:m.kind,folder:m.folder,source:m.source}); toast('Memory restored'); }
-        catch(e){ toast(e.message||'That memory could not be restored.',true); }
+        catch(e){ toast(e.message||'Couldn’t bring that back. Try again.',true); }
         stRenderMemory();
       }});
-    }catch(e){ toast(e.message||'That memory could not be forgotten.',true); }
+    }catch(e){ toast(e.message||'Couldn’t forget that. Try again.',true); }
     stRenderMemory();
     const f=nextId&&$('#stMemList .st-mem-row[data-id="'+CSS.escape(nextId)+'"] [data-act="forget"]');
     (f||$('#stMemTitle').closest('.st-section-head').querySelector('button:not([hidden])')||$('#setMemory')).focus();
@@ -6042,10 +7448,16 @@ $('#stSkillList').addEventListener('click',e=>{
   const btn=e.target.closest('button[data-act]'), row=e.target.closest('.st-mem-row'); if(!btn||!row) return;
   if(btn.dataset.act==='steps'){ stSkillSteps(row,btn.getAttribute('aria-expanded')!=='true'); return; }
   const name=row.dataset.skill;
-  showConfirm('Cagentic will stop using it. A copy is kept in the skills history folder, so it can be put back by hand.',()=>{
+  showConfirm('Cagentic will stop using it.',()=>{
     stMemLeave(row,async()=>{
-      try{ _memData=await api('/api/skills/delete',{name}); toast('Skill removed'); }
-      catch(e){ toast(e.message||'That skill could not be removed.',true); }
+      try{
+        _memData=await api('/api/skills/delete',{name});
+        toast('Skill removed',false,{label:'Undo',run:async()=>{
+          try{ _memData=await api('/api/skills/restore',{name}); toast('Skill restored'); }
+          catch(e){ toast(e.message||'Couldn’t bring that back. Try again.',true); }
+          stRenderMemory();
+        }});
+      }catch(e){ toast(e.message||'Couldn’t remove that skill. Try again.',true); }
       stRenderMemory();
       ($('#stSkillList button')||$('#setMemory')).focus();
     });
@@ -6060,80 +7472,205 @@ $('#stMemForgetAll').onclick=()=>{
   const n=((_memData&&_memData.memories)||[]).length;
   showConfirm('Everything in this list is gone. Your name, your instructions and the skills Cagentic wrote are kept. This can\'t be undone.',async()=>{
     try{ _memData=await api('/api/memory/forget',{all:true}); toast('All memories forgotten'); }
-    catch(e){ toast(e.message||'Memory could not be cleared.',true); }
+    catch(e){ toast(e.message||'Couldn’t clear the memory. Try again.',true); }
     stRenderMemory();
     $('#setMemory').focus();
   },{title:'Forget all '+n+' memor'+(n===1?'y':'ies')+'?',ok:'Forget all'});
 };
 
 // ---- SEARCH -------------------------------------------------------------------
-// "Search chats" in the sidebar and Ctrl/Cmd+K: one box that finds a chat, switches model, or runs
-// an action. There were two, a box in the sidebar and this window, and they found different things.
-// Titles match instantly from what the sidebar already holds; what was said is searched on the
-// gateway after a short pause and added at the end, so nothing moves under the pointer.
-const pal={items:[],at:0,timer:null,seq:0,looking:false,go:false};
+// "Search" in the sidebar and Ctrl/Cmd+K: one box that finds a chat, a project, a setting or
+// a model, or runs an action. There were two, a box in the sidebar and this window, and they found
+// different things. Names match instantly from what the page already holds; what was said is
+// searched on the gateway after a short pause and added at the end, so nothing moves under the pointer.
+const pal={items:[],at:0,timer:null,seq:0,looking:false,go:false,settings:null};
+// What people call it who don't know the name it has here: a section of Settings, or a row by the
+// id its label is for. "font", "bigger" and "key" found nothing.
+const SEARCH_WORDS={
+  general:'preferences options', setName:'nickname me', lblSendKey:'enter return keyboard', prefStarters:'ideas examples start home',
+  stFolderTitle:'workspace directory files path project', setAutostart:'startup boot launch login automatically background', setGwPort:'network address',
+  appearance:'look design', lblTheme:'dark light night mode colours colors black white', lblTextSize:'font bigger smaller larger letters zoom',
+  lblWidth:'wide narrow', lblDensity:'spacing compact tight', prefStats:'tokens speed time model', prefMotion:'animations',
+  personalization:'about me tone', setSysPrompt:'system prompt language tone rules', lblStyle:'tone short long length words',
+  setMemory:'facts about me', stMemTitle:'memories facts about me forget delete', stSkillTitle:'delete',
+  models:'ai provider cloud local chatgpt claude', setModel:'ai llm', lblEffort:'thinking reasoning', setStream:'typing live streaming', setOllamaHost:'server host url',
+  setOpenaiKey:'password token secret chatgpt gpt login account', setOpenaiBase:'server host url endpoint', setAnthropicKey:'password token secret claude login account',
+  tuning:'advanced speed slow performance memory', 'tn-num_ctx':'memory tokens window', 'tn-think':'reasoning', setTemp:'creative random',
+  'tn-keep_alive':'ram vram unload', 'tn-num_gpu':'gpu vram', 'tn-num_thread':'cpu cores', 'tn-read_timeout':'timeout wait', 'tn-num_predict':'tokens length',
+  tools:'permissions abilities plugins', setYolo:'permission ask confirm approve approval allow yolo', setWinSandbox:'sandbox',
+  'tg-shell':'terminal shell bash powershell', 'tg-browser':'extension websites', 'tg-github':'token', 'tg-mcp':'connect connectors', 'tg-life':'events appointments',
+  voice:'speech speak talk sound audio', prefVoiceOut:'speak talk sound voice', setVoice:'speaker language', lblRate:'faster slower voice', stVoiceTest:'voice test',
+  notifications:'alerts', setProactive:'calendar notifications', setDesktopNotifications:'alerts popups quiet mute reminders',
+  devices:'phone mobile tablet network', setLan:'phone wifi wlan', stPairBtn:'phone tablet connect', stDevicesRemoveAll:'phone tablet remove',
+  shortcuts:'keyboard keys hotkeys', data:'privacy backup files', stExport:'save download backup', stExportAll:'save download backup',
+  stOpenData:'files where backup', stOpenLogs:'problem error debug', stDeleteAll:'clear remove history', stEraseAll:'delete clear remove reset wipe',
+  about:'version update licence license help', 'cu-settings-text':'version upgrade',
+};
+// The sections and rows of Settings as they stand in the page, so that a new one is found without
+// being listed anywhere. What is hidden here (a switch only Windows has) is left out.
+function paletteSettings(){
+  const list=[], shown=(el,pane)=>{ for(let n=el;n&&n!==pane;n=n.parentElement) if(getComputedStyle(n).display==='none') return false; return true; };
+  stFill();
+  for(const pane of document.querySelectorAll('.st-pane')){
+    const key=pane.dataset.pane, section=ST_PANES[key], tab=$('#stTab-'+key), icon=tab.querySelector('use').getAttribute('href').slice(1);
+    if(tab.hidden) continue;
+    list.push({icon,label:section,words:SEARCH_WORDS[key],run:()=>openSettings(key)});
+    for(const el of pane.querySelectorAll('h4, .st-block-label, .st-mini-label, .st-row > .st-label > :first-child')){
+      const own=[...el.childNodes].filter(n=>n.nodeType===3).map(n=>n.data).join('').trim(), provider=el.closest('.st-provider');
+      const row=el.closest('.st-row,.st-provider,.st-block')||el, id=el.htmlFor||el.id||(row.querySelector('button[id]')||{}).id||'';
+      const label=id==='cu-settings-text'?'Updates':provider?provider.querySelector('strong').textContent+' '+own.replace(/^[A-Z](?=[a-z])/,c=>c.toLowerCase()):own;
+      if(!label||label===section||key==='shortcuts'||!shown(row,pane)) continue;
+      // What a tool is for says it in the words people look for: "Chrome", "repositories", "Slack".
+      const hint=key==='tools'&&el.parentElement.querySelector('small');
+      list.push({icon,label,hint:section,words:[SEARCH_WORDS[id],hint&&hint.textContent].filter(Boolean).join(' '),run:()=>openSettingsAt(key,()=>(id&&document.getElementById(id))||el)});
+    }
+  }
+  return list.map(it=>({group:'Settings',...it}));
+}
+// Settings, at one row of them, lit up for a moment like a place in a chat.
+function openSettingsAt(pane,find){
+  openSettings(pane);
+  const el=find(), row=el.closest('.st-row,.st-block,.st-provider')||el.closest('.st-section-head')||el, fold=row.closest('details');
+  if(fold) fold.open=true;
+  requestAnimationFrame(()=>{
+    row.scrollIntoView({block:'center'});
+    const field=el.matches('input,select,textarea')?el:row.querySelector('[aria-checked="true"]')||row.querySelector('input,select,textarea,button:not([hidden])');
+    if(field) field.focus({preventScroll:true});
+    lightUp(row);
+  });
+}
+function lightUp(el){ el.classList.add('found'); setTimeout(()=>el.classList.remove('found'),2500); }
+// `name` is what an action is about where its label begins with another word.
 function paletteActions(){
   const chosen=document.documentElement.dataset.theme||'auto';
   const theme=chosen==='auto'?(THEME_MEDIA.matches?'dark':'light'):chosen;
+  const here=state.chats.find(c=>c.id===state.currentId), filed=here&&state.projects.some(p=>p.id===here.project_id);
   const acts=[
-    {icon:'i-plus',label:'New chat',hint:MOD_KEY+' ⇧ O',run:()=>newChat()},
+    {icon:'i-plus',label:'New chat',keys:'Mod Shift O',words:'start conversation',run:()=>newChat()},
     // Once the palette has closed: closing hands focus back, and the menu's search box wants it.
-    {icon:'i-cube',label:'Switch model',hint:MOD_KEY+' ⇧ M',run:()=>toggleModelMenuSoon(60)},
-    {icon:'i-settings',label:'Open settings',hint:MOD_KEY+' ,',run:()=>openSettings()},
-    {icon:'i-download',label:'Get models',run:()=>openModels()},
-    {icon:'i-theme',label:'Switch to '+(theme==='dark'?'light':'dark')+' theme',run:()=>applyTheme(theme==='dark'?'light':'dark')},
-    {icon:'i-sidebar',label:'Show or hide the sidebar',hint:MOD_KEY+' B',run:()=>toggleSessions()},
-    {icon:'i-folder',label:'New project',run:()=>showNewProjectModal()},
-    {icon:'i-volume',label:(state.voiceOut?'Stop reading':'Read')+' replies aloud',run:()=>toggleVoiceOut()},
-    {icon:'i-keyboard',label:'Keyboard shortcuts',run:()=>openSettings('shortcuts')},
-    {icon:'i-gauge',label:'Tune local models: context, sampling, memory',run:()=>openSettings('tuning')},
-    {icon:'i-theme',label:'Appearance settings',run:()=>openSettings('appearance')},
-    {icon:'i-user',label:'Custom instructions',run:()=>openSettings('personalization')},
-    {icon:'i-user',label:'What Cagentic remembers',run:()=>openSettings('personalization',{focus:'#stMemTitle'})},
+    {icon:'i-cube',label:'Switch model',name:'model',keys:'Mod Shift M',words:'change ai llm',run:()=>toggleModelMenuSoon(60)},
+    {icon:'i-settings',label:'Open settings',name:'settings',keys:'Mod ,',words:'preferences options',run:()=>openSettings()},
+    {icon:'i-download',label:'Get models',words:'download install ai llm',run:()=>openModels('recommended')},
+    {icon:'i-theme',label:'Switch to '+(theme==='dark'?'light':'dark')+' theme',name:'theme',words:'dark light night mode colours colors',run:()=>applyTheme(theme==='dark'?'light':'dark')},
+    {icon:'i-sidebar',label:'Show or hide the sidebar',name:'sidebar',keys:'Mod B',words:'list panel',run:()=>toggleSessions()},
+    {icon:'i-folder',label:'New project',words:'create folder',run:()=>showNewProjectModal()},
+    {icon:'i-volume',label:(state.voiceOut?'Stop reading':'Read')+' replies aloud',words:'voice speak speech sound',run:()=>toggleVoiceOut()},
   ];
-  mmModels().map(m=>m.spec).forEach(m=>{
+  if(here) acts.push(
+    {icon:'i-search',label:'Find in this chat',keys:'Mod F',words:'search',run:()=>findOpen()},
+    {icon:'i-edit',label:'Rename this chat',keys:'F2',words:'title name',run:()=>startNaming('chat',here.id,true)},
+    {icon:'i-folder',label:filed?'Move this chat to another project':'Add this chat to a project',words:'folder',run:()=>showProjectPicker(here.id)},
+    ...(filed?[{icon:'i-close',label:'Remove this chat from its project',words:'folder',run:()=>removeFromProject(here.id)}]:[]),
+    {icon:'i-copy',label:'Copy this chat',words:'export text',run:()=>$('#hmCopy').click()},
+    {icon:'i-trash',label:'Delete this chat',words:'remove',run:()=>confirmDeleteChat(here.id)});
+  mmModels().filter(m=>canAnswer(m)||m.spec===state.settings.model).map(m=>m.spec).forEach(m=>{
     const chosen=m===state.settings.model;
-    acts.push({icon:'i-cube',label:(chosen?'':'Use ')+modelTitle(m),hint:chosen?'Selected':'',group:'Models',run:()=>{ if(!chosen) switchModel(m); }});
+    acts.push({icon:'i-cube',label:(chosen?'':'Use ')+modelTitle(m),name:modelTitle(m),hint:chosen?'Selected':'',group:'Models',run:()=>{ if(!chosen) switchModel(m); }});
   });
   return acts.map(a=>({group:'Actions',...a}));
 }
+// How well something answers what was typed: 0 it starts with it, 1 its words do, 2 it has it
+// somewhere, 3 it is about it in other words. -1 is not at all. `close` forgives a slip.
+function paletteRank(it,words,close){
+  const flat=foldText(it.label).replace(/[^\p{L}\p{N}]+/gu,' '), also=foldText(it.words).split(' ');
+  if(!close&&[it.label,it.name].some(n=>n&&foldText(n).startsWith(words.join(' ')))) return 0;
+  let rank=1;
+  for(const w of words){
+    if((' '+flat).includes(' '+w)) continue;
+    if(foldText(it.label).includes(w)) rank=Math.max(rank,2);
+    else if(also.some(a=>a.startsWith(w))||(close&&w.length>3&&[...flat.split(' '),...also].some(a=>oneSlip(w,a)))) rank=3;
+    else return -1;
+  }
+  return rank;
+}
+// Whether what was typed is this word with one letter wrong, missing, too many, or swapped with the
+// next (sessions.one_slip does the same with what was said).
+function oneSlip(typed,word){
+  if(/[^\p{L}]/u.test(typed)) return false;
+  const same=(rest,of)=>rest===of||(typed.length>5&&rest.length>2&&of.startsWith(rest));
+  let i=0; while(i<typed.length&&i<word.length&&typed[i]===word[i]) i++;
+  const a=typed.slice(i), b=word.slice(i);
+  return same(a.slice(1),b.slice(1))||same(a,b.slice(1))||same(a.slice(1),b)||(a.length>1&&a[0]===b[1]&&a[1]===b[0]&&same(a.slice(2),b.slice(2)));
+}
 function paletteCompute(q,found){
   const needle=q.trim(), words=foldText(needle).split(/\s+/).filter(Boolean);
-  const hit=text=>{ const flat=foldText(text); return words.every(w=>flat.includes(w)); };
   const row=c=>{
     const project=state.projects.find(p=>p.id===c.project_id);
-    return {icon:'i-chat',label:plainTitle(c.title),hint:(project?project.name+' \u00b7 ':'')+chatWhen(c.updated_at),run:()=>loadChat(c.id)};
+    return {group:'Chats',icon:'i-chat',id:c.id,label:plainTitle(c.title),words:project?project.name:'',hint:chatWhen(c.updated_at),run:()=>loadChat(c.id)};
   };
-  const chats=[...state.chats].sort((a,b)=>(b.updated_at||0)-(a.updated_at||0));
-  const actions=paletteActions().filter(a=>hit(a.label));
+  const chats=[...state.chats].sort((a,b)=>(b.updated_at||0)-(a.updated_at||0)), actions=paletteActions();
   if(!needle){
-    const [first,...rest]=actions.filter(a=>a.group==='Actions');
-    return [{...first,group:''},...chats.slice(0,6).map(c=>({group:'Recent chats',...row(c)})),...rest.slice(0,3)];
+    const [first,...rest]=actions;
+    return [{...first,group:''},...chats.slice(0,6).map(c=>({...row(c),group:'Recent chats'})),...rest.slice(0,3)];
   }
-  const titled=chats.filter(c=>hit(plainTitle(c.title))), known=new Set(titled.map(c=>c.id));
-  const said=(found||[]).filter(r=>!known.has(r.id))
-    .map(r=>({group:'In messages',...row({...r,...chats.find(c=>c.id===r.id)}),sub:r.snippet?plainTitle(r.snippet):'',run:()=>openFound(r.id,needle)}));
-  return [...titled.slice(0,40).map(c=>({group:'Chats',...row(c)})),...actions,...said];
+  const all=[
+    ...projectsInOrder().map(p=>{
+      const n=chats.filter(c=>c.project_id===p.id).length;
+      return {group:'Projects',icon:'i-folder',label:p.name,hint:n===1?'1 chat':(n||'No')+' chats',run:()=>showProject(p.id)};
+    }),
+    ...chats.map(row),...actions,
+    // Where an action does the same, it is enough.
+    ...(pal.settings||(pal.settings=paletteSettings())).filter(it=>!actions.some(a=>a.label===it.label)),
+  ];
+  const search=close=>all.map(it=>({...it,rank:paletteRank(it,words,close)})).filter(it=>it.rank>=0).sort((a,b)=>a.rank-b.rank);
+  // What was meant, to be marked in it.
+  const meant=it=>words.map(w=>foldText(it.label+' '+it.words).split(/[^\p{L}\p{N}]+/u).find(a=>a.startsWith(w)||oneSlip(w,a))||w).join(' ');
+  let hits=search(false);
+  const close=!hits.length&&found&&(found.close||!found.results.length);
+  if(close) hits=search(true).map(it=>({...it,mark:meant(it)}));
+  // What starts with what was typed comes first, an action before a chat: "new" and Enter used to
+  // open an old one with "new" in its name.
+  const groups=['Projects','Chats','Actions','Settings','Models'], best={}, many={Chats:40,Settings:8};
+  hits.forEach(it=>{ best[it.group]=Math.min(best[it.group]??9,it.rank); });
+  const at=g=>best[g]*10+(best[g]===0&&g==='Actions'?-1:groups.indexOf(g));
+  const named=groups.filter(g=>g in best).sort((a,b)=>at(a)-at(b)).flatMap(g=>hits.filter(it=>it.group===g).slice(0,many[g]));
+  const known=new Set(named.map(it=>it.id));
+  const said=!found||(found.close&&!close)?[]:found.results.filter(r=>!known.has(r.id))
+    .map(r=>({...row({...r,...chats.find(c=>c.id===r.id)}),group:'In messages',sub:plainTitle(r.snippet),mark:r.words,run:()=>openFound(r.id,r.words)}));
+  // Nothing has the word as it was typed. That is said, and not only shown.
+  return [...named,...said].map(it=>close?{...it,group:'Close matches'}:it);
 }
-// A chat opens at its end, and what was found is somewhere above it. It opens there instead, with the
-// paragraph lit up for a moment. The words are looked for the way sessions.snippets does it.
+// A project is a place in the sidebar: there, open, with its chats in view.
+function showProject(id){
+  state._openProjectsRoot=true; state._openProjects.add(id);
+  openSessions(); renderSessions();
+  const head=[...document.querySelectorAll('#sessionList .sess-project')].find(n=>n.dataset.project===id); if(!head) return;
+  head.nextElementSibling.scrollIntoView({block:'nearest'}); head.scrollIntoView({block:'nearest'});
+  head.querySelector('.sg-disclosure').focus({preventScroll:true});
+}
+// The words that stand together in a text, the most of them that do.
+function foundRun(text,words){
+  for(let n=words.length;n>1;n--) for(let i=0;i+n<=words.length;i++) if(text.includes(words.slice(i,i+n).join(' '))) return words.slice(i,i+n);
+  return words.filter(w=>text.includes(w)).sort((a,b)=>b.length-a.length).slice(0,1);
+}
+// How well a text answers a search: how many of the words it has, those nobody knows from the title
+// first, then how many of them stand together. sessions._fit chooses the excerpt the same way.
+function foundFit(text,words,known){
+  const here=words.filter(w=>text.includes(w));
+  return here.filter(w=>!known.includes(w)).length*1e4+here.length*100+foundRun(text,words).length;
+}
+// A chat opens at its end, and what was found is somewhere above it. It opens there instead: at the
+// first message that has all the words, or else the one with most of them, with the paragraph lit
+// up for a moment. The longest word used to decide: "garden week 12" went to week 1.
 async function openFound(id,q){
   await loadChat(id);
   if(state.currentId!==id) return;
-  const words=foldText(q).split(/\s+/).filter(Boolean), flat=el=>foldText(el.textContent).replace(/\s+/g,' ');
+  const words=foldText(q).split(/\s+/).filter(Boolean), chat=state.chats.find(c=>c.id===id)||{};
+  const known=foldText(chat.title+' '+(state.projects.find(p=>p.id===chat.project_id)||{}).name);
   const places=[...getThread().querySelectorAll('.user-message-text, .msg-row.assistant :is(p,li,pre,td,th,h1,h2,h3,h4,h5,h6,blockquote)')]
-    .filter(el=>!el.closest('details,.msg-actions'));
-  let place=null;
-  for(const wanted of [words.join(' '),...[...words].sort((a,b)=>b.length-a.length)]){
-    // The last of several that hold one another is the innermost.
-    place=places.find((el,i)=>flat(el).includes(wanted)&&!(places[i+1]&&el.contains(places[i+1])&&flat(places[i+1]).includes(wanted)));
-    if(place) break;
-  }
+    .filter(el=>!el.closest('details,.msg-actions')).map(el=>({el,row:el.closest('.msg-row'),text:foldText(el.textContent).replace(/\s+/g,' ')}));
+  const rows=new Map(); places.forEach(p=>rows.set(p.row,(rows.get(p.row)||'')+' '+p.text));
+  let top=0, message=null, place=null;
+  rows.forEach((text,row)=>{ const fit=foundFit(text,words,known); if(fit>top){ top=fit; message=row; } });
+  top=0;
+  // Of several that hold one another it is the innermost.
+  for(const p of places) if(p.row===message){ const fit=foundFit(p.text,words,known); if(fit>top||(fit&&fit===top&&place.contains(p.el))){ top=fit; place=p.el; } }
   if(!place) return;
   if(place.classList.contains('folded')) place.parentElement.querySelector('.fold-btn')?.click();
   _stick=false; place.scrollIntoView({block:'center'}); _lastTop=log.scrollTop; syncJump();
-  const lit=place.closest('.bubble')||place;
-  lit.classList.add('found'); setTimeout(()=>lit.classList.remove('found'),2500);
+  lightUp(place.closest('.bubble')||place);
+  // Ctrl/Cmd+F goes on from here with what stands there.
+  $('#findInput').value=foundRun(places.find(p=>p.el===place).text,words).join(' '); find.from=place;
 }
 function paletteRender(){
   const list=$('#paletteList'), q=$('#paletteInput').value;
@@ -6147,9 +7684,10 @@ function paletteRender(){
     if(it.group!==group){ group=it.group; html+='<div class="pal-group">'+esc(group)+'</div>'; }
     html+='<button class="pal-item'+(i===pal.at?' active':'')+'" type="button" role="option" id="pal-'+i+'" aria-selected="'+(i===pal.at)+'" data-i="'+i+'">'+
       '<svg class="ico sm" aria-hidden="true"><use href="#'+it.icon+'"/></svg>'+
-      '<span class="pal-text"><span class="pal-label">'+_highlightSnippet(it.label,q.trim())+'</span>'+
-      (it.sub?'<span class="pal-sub">'+_highlightSnippet(it.sub,q.trim())+'</span>':'')+'</span>'+
-      (it.hint?'<span class="pal-hint">'+esc(it.hint)+'</span>':'')+'</button>';
+      '<span class="pal-text"><span class="pal-label">'+_highlightSnippet(it.label,it.mark||q.trim())+'</span>'+
+      (it.sub?'<span class="pal-sub">'+_highlightSnippet(it.sub,it.mark||q.trim())+'</span>':'')+'</span>'+
+      // The project a chat is in, which may be what was looked for.
+      (it.keys?keyCaps(it.keys):it.hint?'<span class="pal-hint">'+(it.id&&it.words?_highlightSnippet(it.words,it.mark||q.trim())+' \u00b7 ':'')+esc(it.hint)+'</span>':'')+'</button>';
   });
   list.innerHTML=html;
   $('#paletteInput').setAttribute('aria-activedescendant','pal-'+pal.at);
@@ -6162,8 +7700,8 @@ function paletteUpdate(){
   pal.items=paletteCompute(q); pal.at=0; paletteRender();
   if(!pal.looking) return;
   pal.timer=setTimeout(async()=>{
-    let found=[];
-    try{ found=(await api('/api/chats/search',{query:q.trim()})).results||[]; }catch(e){}
+    let found={results:[]};
+    try{ found=await api('/api/chats/search',{query:q.trim()}); }catch(e){}
     if(seq!==pal.seq) return;   // a newer keystroke already replaced this query
     const top=$('#paletteList').scrollTop;
     pal.looking=false; pal.items=paletteCompute(q,found); paletteRender(); $('#paletteList').scrollTop=top;
@@ -6172,7 +7710,7 @@ function paletteUpdate(){
 }
 function openPalette(){
   if(!state.bootReady||!$('#paletteModal').classList.contains('hidden')) return;
-  $('#paletteInput').value='';
+  $('#paletteInput').value=''; pal.settings=null;
   openDialog('#paletteModal','#paletteInput');
   paletteUpdate();
 }
@@ -6202,16 +7740,210 @@ $('#paletteList').addEventListener('mousemove',e=>{
 $('#paletteModal').addEventListener('click',e=>{ if(e.target.id==='paletteModal') closePalette(); });
 $('#sidebarSearchBtn').onclick=()=>openPalette();
 
+// ---- FIND IN THIS CHAT --------------------------------------------------------
+// Ctrl/Cmd+F with a chat open. Matches are marked with the CSS Custom Highlight API, which paints
+// over the text and leaves the page as it is: nothing is wrapped in a tag, so a reply that is still
+// being written, the colours of code and what a copy picks up are not touched. WebView2 has it, and
+// WKWebView from Safari 17.2 on; an older web view gets a frame around the match one is at.
+const FIND_SKIP='.msg-actions,.cb-head,summary,button,svg,input,textarea,.hidden,[hidden],[aria-hidden="true"]';
+const FIND_BLOCKS='p,li,pre,td,th,h1,h2,h3,h4,h5,h6,blockquote,div,details';
+const find={list:[],at:-1,text:null,opened:[],back:null,chat:null,timer:null,took:0,from:null};
+const _findMarks=typeof Highlight==='function'&&window.CSS&&CSS.highlights;
+function findIsOpen(){ return !$('#findBar').classList.contains('hidden'); }
+// The chat as one folded string and where each piece of it stands, so that a match may run over a
+// bold word or the coloured parts of a line of code. A new block starts a new line in it, which
+// nothing typed into the field can match.
+function findText(){
+  const pieces=[]; let flat='', last=null;
+  const walk=document.createTreeWalker(getThread(),NodeFilter.SHOW_ELEMENT|NodeFilter.SHOW_TEXT,{acceptNode:n=>
+    n.nodeType===3||n.tagName==='BR'?NodeFilter.FILTER_ACCEPT:n.matches(FIND_SKIP)?NodeFilter.FILTER_REJECT:NodeFilter.FILTER_SKIP});
+  for(let n;(n=walk.nextNode());){
+    if(n.nodeType!==3){ flat+=' '; continue; }
+    const block=n.parentElement.closest(FIND_BLOCKS);
+    if(block!==last){ flat+='\n'; last=block; }
+    const piece={node:n,at:flat.length,places:null};
+    if(/^[\x00-\x7f]*$/.test(n.data)) flat+=n.data.toLowerCase().replace(/\s/g,' ');
+    else{
+      // Folding makes some letters longer and drops accents, so each one remembers where it was.
+      let i=0; piece.places=[];
+      for(const c of n.data){ const f=_foldChar(c); flat+=f; for(let k=0;k<f.length;k++) piece.places.push(i); i+=c.length; }
+    }
+    pieces.push(piece);
+  }
+  return {flat,pieces};
+}
+const _foldedChars=new Map();
+function _foldChar(c){
+  let f=_foldedChars.get(c);
+  if(f===undefined) _foldedChars.set(c,f=foldText(c).replace(/\s/g,' '));
+  return f;
+}
+function findMatches(query){
+  const wanted=foldText(query).replace(/\s/g,' '), list=[];
+  if(!wanted.trim()) return list;
+  const {flat,pieces}=find.text||(find.text=findText());
+  // The piece a place in the string belongs to; places only go up, so the search goes on from the last.
+  let p=0;
+  const piece=i=>{ while(p+1<pieces.length&&pieces[p+1].at<=i) p++; return pieces[p]; };
+  for(let i=flat.indexOf(wanted);i>=0;i=flat.indexOf(wanted,i+wanted.length)){
+    const a=piece(i), from=a.places?a.places[i-a.at]:i-a.at;
+    const end=i+wanted.length, b=piece(end-1), k=end-b.at;
+    const to=b.places&&k<b.places.length?b.places[k]:b.places?b.node.length:k;
+    if(from!==undefined) list.push([a.node,Math.min(from,a.node.length),b.node,Math.min(to,b.node.length)]);
+  }
+  return list;
+}
+function findRange(m){ const r=document.createRange(); r.setStart(m[0],m[1]); r.setEnd(m[2],m[3]); return r; }
+function findAfter(m,node,offset){
+  if(m[0]===node) return m[1]>=offset;
+  return !!(node.compareDocumentPosition(m[0])&Node.DOCUMENT_POSITION_FOLLOWING);
+}
+// Where to begin: at the first match on the screen or below it, as a browser does, else at the top.
+function findStart(){
+  const {top,bottom}=log.getBoundingClientRect(), from=find.from&&find.from.getBoundingClientRect();
+  // Goes on from what the search over everything has just opened, while that is still in view.
+  const there=from&&from.height&&from.bottom>top&&from.top<bottom?find.list.findIndex(m=>find.from.contains(m[0])):-1;
+  find.from=null; if(there>=0) return there;
+  const row=[...getThread().children].find(r=>r.getBoundingClientRect().bottom>top);
+  if(!row) return 0;
+  const at=find.list.findIndex(m=>{
+    if(!row.contains(m[0])) return findAfter(m,row,0);
+    const r=findRange(m).getBoundingClientRect(); return r.height>0&&r.bottom>top;
+  });
+  return Math.max(0,at);
+}
+// Looks again: what was typed changed, or the chat did (`keep`), and then the view stays where it is.
+function findUpdate(keep=false){
+  const now=find.list[find.at], was=find.at, began=performance.now();
+  find.list=findMatches($('#findInput').value);
+  if(!find.list.length) find.at=-1;
+  else if(now&&now[0].isConnected){
+    const at=find.list.findIndex(m=>findAfter(m,now[0],now[1]));
+    find.at=at<0?(keep?find.list.length-1:0):at;
+  }
+  else find.at=keep&&was>=0?Math.min(was,find.list.length-1):findStart();
+  if(_findMarks){
+    const all=new Highlight(); find.list.forEach(m=>all.add(new StaticRange({startContainer:m[0],startOffset:m[1],endContainer:m[2],endOffset:m[3]})));
+    CSS.highlights.set('find',all);
+  }
+  find.took=performance.now()-began;
+  findShow(!keep);
+}
+function findGo(step){
+  const n=find.list.length; if(!n) return;
+  find.at=(find.at+step+n)%n; findShow(true);
+}
+function findShow(go){
+  const n=find.list.length, m=find.list[find.at];
+  $('#findCount').textContent=n?(find.at+1).toLocaleString()+' of '+n.toLocaleString():$('#findInput').value.trim()?'No matches':'';
+  $('#findPrev').disabled=$('#findNext').disabled=!n;
+  if(go) findUnfold(m&&m[0]);
+  if(m&&go) findScroll(m);
+  if(_findMarks){ const now=new Highlight(...(m?[findRange(m)]:[])); now.priority=1; CSS.highlights.set('find-now',now); }
+  else findFrame(m);
+}
+// A match in the thoughts or in a long message opens them. Going on closes them again, or a walk
+// through a chat would leave everything open behind it.
+function findUnfold(node){
+  find.opened=find.opened.filter(o=>(node&&o.box.contains(node))||(o.box.isConnected&&o.shut(),false));
+  if(!node) return;
+  for(let box=node.parentElement.closest('details:not([open])');box;box=box.parentElement.closest('details:not([open])')){
+    const it=box; it.open=true; find.opened.push({box:it,shut:()=>{ it.open=false; }});
+  }
+  const long=node.parentElement.closest('.folded'), more=long&&long.parentElement.querySelector('.fold-btn');
+  if(more){ more.click(); find.opened.push({box:long,shut:()=>{ if(!long.classList.contains('folded')) more.click(); }}); }
+}
+function findScroll(m){
+  const range=findRange(m), view=log.getBoundingClientRect();
+  // Sideways first: a long line of code and a wide table scroll in a box of their own.
+  for(let n=m[0].parentElement;n&&n!==log;n=n.parentElement){
+    if(n.scrollWidth<=n.clientWidth+1) continue;
+    const r=range.getBoundingClientRect(), box=n.getBoundingClientRect();
+    if(r.left<box.left||r.right>box.right) n.scrollLeft+=r.left-box.left-box.width/3;
+  }
+  const r=range.getBoundingClientRect();
+  // Not under the bar at the top or the "Latest" button at the bottom.
+  if(r.top<view.top+64||r.bottom>view.bottom-56) log.scrollTop+=r.top-view.top-view.height*.4;
+  _stick=false; _lastTop=log.scrollTop; syncJump();
+}
+function findFrame(m){
+  log.querySelector('.find-frames')?.remove();
+  if(!m) return;
+  // Inside the message, so that it moves along when the chat scrolls.
+  const range=findRange(m), from=range.startContainer, row=(from.nodeType===1?from:from.parentElement)?.closest('.msg-row');
+  if(!row) return;
+  const box=document.createElement('div'); box.className='find-frames'; row.prepend(box);
+  const at=box.getBoundingClientRect();
+  for(const r of range.getClientRects()){
+    const f=document.createElement('i'); f.style.cssText='left:'+(r.left-at.left-2)+'px;top:'+(r.top-at.top-1)+'px;width:'+(r.width+4)+'px;height:'+(r.height+2)+'px';
+    box.append(f);
+  }
+}
+// The chat changes while the bar is open: a reply is being written, or a message is sent.
+const _findWatch=new MutationObserver(list=>{
+  if(list.every(c=>c.target.closest?.('.find-frames')||[...c.addedNodes,...c.removedNodes].some(n=>n.className==='find-frames'))) return;
+  if((find.chat&&find.chat!==state.currentId)||!getThread().querySelector('.msg-row')){ findClose(false); return; }
+  find.text=null;
+  // At once, or the marks in the line being written would blink. In a chat so long that looking
+  // through it takes a while, only now and then.
+  if(find.took<12) findUpdate(true);
+  else if(!find.timer) find.timer=setTimeout(()=>{ find.timer=null; findUpdate(true); },300);
+});
+function findOpen(){
+  const field=$('#findInput');
+  if(!findIsOpen()){
+    const was=document.activeElement;
+    showEarlier();   // all of the chat is looked through
+    find.back=was&&was!==document.body?was:null; find.chat=state.currentId; find.text=null; find.at=-1; find.list=[];
+    // Room for the bar above the first message. Further down the text stays where it is.
+    const before=log.scrollHeight;
+    $('#findBar').classList.remove('hidden'); $('#centerStack').classList.add('finding');
+    if(log.scrollTop>0) log.scrollTop+=log.scrollHeight-before;
+    _findWatch.observe(log,{childList:true,subtree:true,characterData:true});
+  }
+  const picked=getSelection();
+  if(!picked.isCollapsed&&log.contains(picked.anchorNode)&&picked.toString().trim().length<=80&&!picked.toString().trim().includes('\n')) field.value=picked.toString().trim();
+  field.focus({preventScroll:true}); field.select(); findUpdate();
+}
+function findClose(focus=true){
+  if(!findIsOpen()) return;
+  _findWatch.disconnect(); clearTimeout(find.timer); find.timer=null;
+  const before=log.scrollHeight, back=find.back;
+  $('#findBar').classList.add('hidden'); $('#centerStack').classList.remove('finding');
+  if(log.scrollTop>0) log.scrollTop+=log.scrollHeight-before;
+  if(_findMarks){ CSS.highlights.delete('find'); CSS.highlights.delete('find-now'); } else findFrame(null);
+  find.list=[]; find.at=-1; find.text=null; find.opened=[];
+  if(gapBelow()<=END_SLACK) _stick=true;
+  _lastTop=log.scrollTop; syncJump();
+  if(focus) (back&&back.isConnected&&back.offsetParent?back:input).focus({preventScroll:true});
+}
+$('#findInput').addEventListener('input',()=>findUpdate());
+$('#findBar').addEventListener('keydown',e=>{
+  if(e.isComposing) return;
+  if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); findClose(); }
+  else if(e.key==='Enter'&&e.target===$('#findInput')){ e.preventDefault(); findGo(e.shiftKey?-1:1); }
+});
+// The field keeps the cursor, so one can go on typing after a click.
+$('#findBar').addEventListener('mousedown',e=>{ if(e.target!==$('#findInput')) e.preventDefault(); });
+$('#findPrev').onclick=()=>findGo(-1);
+$('#findNext').onclick=()=>findGo(1);
+$('#findClose').onclick=()=>findClose();
+
 // ---- SLASH COMMANDS -----------------------------------------------------------
 // Typing "/" lists what the gateway accepts, so the commands are discoverable
 // instead of something you had to read /help to learn. The list comes from the
 // gateway's own catalogue (GATEWAY_COMMANDS), so it cannot drift from it.
-const slash={items:[],at:0};
+const slash={items:[],at:0,on:false};
 function slashClose(){ slash.items=[]; $('#slashMenu').classList.add('hidden'); input.removeAttribute('aria-activedescendant'); }
+// The folder a chat works in has commands of its own, and they change with the chat.
+async function slashRefresh(){
+  try{ const d=await api('/api/commands'); state.commands=d.commands; }catch(e){ return; }
+  if(document.activeElement===input) slashUpdate();
+}
 function slashUpdate(){
-  const m=/^\/([a-z]*)$/i.exec(input.value);
+  const m=/^\/([\p{L}\p{N}_-]*)$/u.exec(input.value);
   if(!m||!(state.commands||[]).length){ slashClose(); return; }
-  const typed=m[1].toLowerCase();
+  const typed=foldText(m[1]).replace(/_/g,'-');
   slash.items=state.commands.filter(c=>c.name.startsWith(typed));
   if(!slash.items.length){ slashClose(); return; }
   slash.at=Math.min(slash.at,slash.items.length-1);
@@ -6230,8 +7962,11 @@ function slashPick(i){
   input.value='/'+c.name+(c.args?' ':'');
   slashClose(); autoGrow(); syncComposerState(); input.focus();
 }
-input.addEventListener('input',()=>{ slash.at=0; slashUpdate(); });
-input.addEventListener('blur',()=>setTimeout(slashClose,120));
+input.addEventListener('input',()=>{
+  slash.at=0; slashUpdate();
+  const on=input.value.startsWith('/'); if(on&&!slash.on) slashRefresh(); slash.on=on;
+});
+input.addEventListener('blur',()=>setTimeout(()=>{ if(document.activeElement!==input) slashClose(); },120));
 // Capture phase, so the menu takes Enter and the arrows before the composer's
 // own handler treats Enter as "send".
 input.addEventListener('keydown',e=>{
@@ -6258,7 +7993,8 @@ const mb={
   // How each search tab was left (see mbKeep), the search its results answer, and what is folded out.
   kept:{}, shownFor:'', more:new Set(), lead:false,
   files:{}, installed:[], known:false, listError:'', ollamaUp:true, ollamaReason:'', askedAt:0, asleep:[], pulls:[], pollTimer:null,
-  searchTimer:null, seq:0, listSeq:0, pullSeq:0, fileSeq:0, goTo:'', want:'', shape:null, loading:false, error:'', settling:new Set(),
+  searchTimer:null, seq:0, listSeq:0, pullSeq:0, fileSeq:0, goTo:'', want:'', shape:null, loading:false, error:'', settling:new Set(), deleting:new Set(),
+  said:[], pressed:new Map(), stoppedAt:0, // the gateway's list of downloads, and what was pressed since (see mbPress)
 };
 function mbCount(n){
   n=+n||0;
@@ -6276,7 +8012,12 @@ function mbAgo(iso){
   return days<365?of(Math.floor(days/30.5),'month'):of(Math.floor(days/365),'year');
 }
 // One key per model. Ollama itself takes these spellings for the same one.
-function mbKey(name){ return (name||'').toLowerCase().replace(/^ollama:/,'').replace(/^huggingface\.co\//,'hf.co/').replace(/:latest$/,''); }
+// Every row asks for it once per model there is, so each name is only taken apart once.
+function mbKey(name){
+  const seen=mbKey.seen||(mbKey.seen=new Map()); let key=seen.get(name);
+  if(key===undefined) seen.set(name,key=(name||'').toLowerCase().replace(/^ollama:/,'').replace(/^huggingface\.co\//,'hf.co/').replace(/:latest$/,''));
+  return key;
+}
 // Until the list of installed models has been answered once, the menu's names stand in for it:
 // guessing "nothing" offered an installed model for download.
 // Ollama being off uninstalls nothing either, so the names it last gave still count then.
@@ -6288,11 +8029,12 @@ function mbPull(name){ return mb.pulls.find(p=>mbKey(p.model)===mbKey(name)); }
 // What a model can do, as words in the line under its name. ("Vision", "Tools" and "Reasoning" stood
 // there as chips, three to a row, and said the same on nearly every one.)
 function mbCaps(caps){
-  const say={vision:'Reads images',tools:'Uses tools',thinking:'Reasons first',embedding:'For searching, not for chat',gated:'Has a licence to accept'};
+  const say={vision:'Sees pictures',tools:'Uses tools',thinking:'Reasons first',embedding:'For searching, not for chat',gated:'Has a licence to accept'};
   return (caps||[]).map(c=>say[c]||c);
 }
 function mbLine(parts){ return parts.filter(Boolean).map(esc).join(' \u00b7 '); }
 
+// "Get models" begins with what runs here; the sidebar's Models goes back to where one was.
 function openModels(tab,go){
   closeHeaderMenu(); closeModelMenu();
   if(!mbIsOpen()) mb.query.installed=''; // a filter from last time looked like missing models
@@ -6308,21 +8050,24 @@ function findModel(text,exact){
   const big=/^magnitude:hf:([^/]+\/[^/]+)\/(.+)$/.exec(text);
   const name=big?'https://huggingface.co/'+big[1]+'/blob/main/'+big[2]:text.replace(/^ollama:/,'');
   const tab=/^(?:https:\/\/)?(?:hf\.co|huggingface\.co)\//.test(name)?'hf':'library';
-  mb.query[tab]=name; openModels(tab,exact?'paste':'');
+  mb.query[tab]=name;
+  if(mbIsOpen()) mbSelectTab(tab,{go:exact?'paste':''}); else openModels(tab,exact?'paste':'');
 }
-function closeModels(){ closeDialog('#modelsModal'); }
+function closeModels(){ mbStopSearch(); closeDialog('#modelsModal'); }
+// Nobody waits for it any more: another tab was opened, or the window closed.
+function mbStopSearch(){ clearTimeout(mb.searchTimer); ++mb.seq; ++mb.fileSeq; apiStop('search'); apiStop('files'); }
 // Each search tab comes back as it was left: what was found, what was open, how far down. A look at
 // another tab, or closing the window, used to empty it.
 function mbKeep(){
   if(mb.tab!=='hf'&&mb.tab!=='library') return;
   mb.kept[mb.tab]=mb.loading||mb.error||!mb.results.length?null:{results:mb.results,selected:mb.selected,group:mb.group,
-    query:mb.shownFor,sort:mb.sort,list:$('#mbList').scrollTop,detail:$('#mbDetail').scrollTop};
+    query:mb.shownFor,sort:mb.sort,later:mb.later,list:$('#mbList').scrollTop,detail:$('#mbDetail').scrollTop};
 }
 function mbSelectTab(tab,{focus=true,go=''}={}){
   // A search still in its pause belongs to the tab being left, which keeps the words in mb.query.
   // It ran on whatever tab was open by then: Installed listed the Ollama library as its own. So did
   // one that was already asked, when its answer came.
-  clearTimeout(mb.searchTimer); mbKeep(); ++mb.seq;
+  mbKeep(); mbStopSearch();
   const kept=go?null:mb.kept[tab];
   mb.tab=tab; mb.selected=null; mb.group=null; mb.error=''; mb.loading=false;
   mb.results=[]; mb.goTo=go; // what was found belongs to the tab it was found in
@@ -6345,7 +8090,7 @@ function mbSelectTab(tab,{focus=true,go=''}={}){
 }
 function mbBringBack(kept){
   ++mb.seq; mb.results=kept.results; mb.shownFor=kept.query;
-  if(mb.tab==='hf') mbRenderHfList(); else mbShowLibrary();
+  if(mb.tab==='hf'){ mbRenderHfList(); mbLabelLater(kept.later); } else mbShowLibrary();
   $('#mbDetail').innerHTML=mb.tab==='hf'?mbHfIntro():mbLibraryIntro();
   if(kept.selected&&mb.tab==='hf') mbOpenRepo(mbGroupRepos(kept.group).find(r=>r.id===kept.selected),kept.group);
   else if(kept.selected) mbOpenFamily(kept.results.find(m=>m.name===kept.selected));
@@ -6353,6 +8098,11 @@ function mbBringBack(kept){
 }
 function mbSkeleton(n){
   return Array.from({length:n},()=>'<div class="mb-row mb-skel" aria-hidden="true"><span class="mb-skel-lines"><i></i><i></i></span></div>').join('');
+}
+// Grey boxes say that something is coming. After a few seconds of them people want to know from where.
+function mbIfSlow(box){
+  const first=box.querySelector('.mb-skel');
+  setTimeout(()=>{ if(first&&first.isConnected) first.insertAdjacentHTML('beforebegin','<div class="mb-callout" role="status"><svg class="ico sm" aria-hidden="true"><use href="#i-info"/></svg><span>Hugging Face is slow to answer. Still waiting…</span></div>'); },3000);
 }
 // Lists here are drawn again while somebody is in them: a download moves on, a model is deleted. The
 // buttons are thrown away with that, and the keyboard focus went with them, back to the top of the
@@ -6363,8 +8113,14 @@ function mbDraw(box,html){
   box.innerHTML=html;
   if(!row) return;
   const again=[...box.querySelectorAll('[data-row]')].find(r=>r.dataset.row===row.dataset.row);
-  const buttons=again?[...again.querySelectorAll('button')]:[];
-  (buttons[at]||buttons[0]||(box.id==='mbList'?$('#mbSearch'):null))?.focus({preventScroll:true});
+  // A memory button is hidden until memPaint has given it its word, and what is hidden takes no focus.
+  if(had.dataset.mem!==undefined) memPaint();
+  const buttons=again?[...again.querySelectorAll('button')]:[], next=[buttons[at],...buttons].find(b=>b&&!b.classList.contains('hidden'));
+  // A bar takes the place of the Download that was pressed. The row keeps the focus then, and Tab
+  // goes on from there; without the row it is the search box, or the message box on the first screen.
+  if(!next&&again&&again.tabIndex<0) again.tabIndex=-1; // a row that is a button can have it already
+  const first=box.id==='firstModel', write=first&&had.matches('[data-pull]'); // see getFirst
+  (!write&&(next||again)||$(first?'#input':mb.tab==='recommended'?'#mbTabRec':'#mbSearch')).focus({preventScroll:true});
 }
 function mbEmpty(title,body,action){
   return '<div class="mb-empty"><strong>'+esc(title)+'</strong><p>'+esc(body)+'</p>'+(action||'')+'</div>';
@@ -6382,6 +8138,11 @@ function mbFail(box,title,why,again){
 function mbFit(fit,note){
   const is=FIT[fit];
   return is?'<span class="mb-fit mb-fit-'+fit+'" title="'+esc(note||is[1])+'"><i aria-hidden="true"></i>'+is[0]+'</span>':'';
+}
+// What speaks against a search result before it is opened.
+function mbAgainst(m){
+  const no=m.cannot_chat?['Not for chat',m.cannot_chat]:m.unsupported&&m.fit!=='no'?['Can’t run yet',m.unsupported]:null;
+  return no?'<span class="mb-fit mb-fit-no" title="'+esc(no[1])+'"><i aria-hidden="true"></i>'+no[0]+'</span>':mbFit(m.fit,m.fit_note);
 }
 async function mbFetchRecommended(){
   try{ mb.rec=await api('/api/models/recommended'); mb.recError=false; }
@@ -6404,37 +8165,52 @@ async function mbLoadRecommended(){
 function mbRenderRecommended(){
   const box=$('#mbDetail'), r=mb.rec; if(!r||mb.tab!=='recommended') return;
   const hw=r.hardware||{}, picks=r.picks||[], facts=hw.facts||[];
-  const lead=!hw.known?'This computer’s memory couldn’t be read, so these are models that run almost anywhere.'
-    :hw.comfortable>=1e9?'Models up to about '+Math.round(hw.comfortable/1e9)+' GB run well here'+(hw.dedicated?'':', on the processor')+'. Bigger ones may still load, slowly.'
-    :'This computer is short on memory for models. The smallest ones are your best bet.';
-  const role={best:'Best for this computer',alt:'From another maker',fast:'Faster',code:'For writing code',vision:'For images',big:'Bigger and more capable'}, had=new Set();
-  const cards=picks.map((p,i)=>{
+  // The server’s own sentence, by the rule the labels go by. Put together here from one number, it
+  // said "up to about 9 GB run well here" right above a mixture of experts of 36 GB that does.
+  const lead=(hw.summary||'').replace(/'/g,'’')+'.'+(hw.known?'':' These run on almost any computer.');
+  const role={best:hw.known?'Best for this computer':'A safe start',alt:'From another maker',fast:'Faster',code:'For writing code',vision:'For pictures',big:'Bigger and more capable'}, had=new Set();
+  // The best one may be here already. It is no suggestion then, and without a word about it the
+  // second best headed the page.
+  const best=mbInstalledSet().has(mbKey(r.best_installed))?r.best_installed:'', mine=best&&mbInstalledRow(best);
+  const cards=(best?'<div class="mb-pick lead" data-row="'+esc(best)+'"><div class="mb-pick-head"><span class="mb-eyebrow">'+role.best+'</span></div>'+
+      '<h4 title="'+esc(best)+'">'+esc(modelTitle(best))+'</h4><p>You already have the model that suits this computer best.</p>'+
+      '<div class="mb-pick-foot"><span class="mb-line">'+mbLine([mine&&mine.size?fmtSize(mine.size):''])+'</span>'+mbUseButton(best,'Use',true)+'</div></div>':'')+picks.map((p,i)=>{
     // Two cards under one heading left it open what tells them apart.
     const says=!had.has(p.role)?role[p.role]||'':p.role==='big'?'Another big one':'Another choice'; had.add(p.role);
-    return '<div class="mb-pick'+(i?'':' lead')+'" data-row="'+esc(p.model)+'">'+
+    // For the others the heading has said it: "For writing code. Trained for writing and fixing code."
+    const why=p.role==='best'||p.role==='big'||!p.desc?p.why:'';
+    return '<div class="mb-pick'+(i||best?'':' lead')+'" data-row="'+esc(p.model)+'">'+
       '<div class="mb-pick-head"><span class="mb-eyebrow">'+esc(says)+'</span>'+mbFit(p.fit,p.fit_note)+'</div>'+
       '<h4 title="'+esc(p.model)+'">'+esc(modelTitle(p.model))+'</h4>'+
-      '<p>'+esc([p.why,p.desc,p.speed?'Up to '+p.speed+' tokens a second, by estimate.':''].filter(Boolean).join(' '))+'</p>'+
+      '<p>'+esc([why,p.desc].filter(Boolean).join(' '))+'</p>'+
       '<div class="mb-pick-foot"><span class="mb-line">'+mbLine([p.size?'About '+fmtSize(p.size):'',...mbCaps((p.caps||[]).filter(c=>c==='vision'))])+'</span>'+
-      mbActionButton(p.model,{primary:!i,fit:p.fit})+'</div></div>';
+      mbActionButton(p.model,{primary:!i&&!best,fit:p.fit})+'</div></div>';
   }).join('');
-  mbDraw(box,'<div class="mb-rec-page"><div class="mb-hw"><h3>Recommended for this computer</h3><p>'+esc(lead)+'</p>'+
+  mbDraw(box,'<div class="mb-rec-page"><div class="mb-hw"><h3>'+(hw.known?'Recommended for this computer':'Models to start with')+'</h3><p>'+esc(lead)+'</p>'+
     (facts.length?'<p class="mb-line">'+mbLine(facts)+'</p>':'')+'</div>'+
-    (cards?'<div class="mb-picks">'+cards+'</div>':mbEmpty('No suggestions right now','Look in the Ollama library or on Hugging Face instead.'))+
+    (cards?'<div class="mb-picks">'+cards+'</div>':hw.known
+      ?mbEmpty('No model runs well here','ChatGPT and Claude run on their makers’ computers. You need a key of your own for them.','<button class="btn-primary" type="button" data-cloud>Use ChatGPT or Claude</button>')
+      :mbEmpty('No suggestions right now','Look in the Ollama library or on Hugging Face instead.'))+
     '<p class="mb-footnote">Looking for something else? <button type="button" class="mb-linkbtn" data-goto="library">Browse the Ollama library</button> or <button type="button" class="mb-linkbtn" data-goto="hf">search Hugging Face</button>.'+
     (picks.some(p=>isBig(p.model))?' The bigger models run with <a class="mb-linkbtn" href="https://magnitude.dev" target="_blank" rel="noopener noreferrer">Magnitude</a>, which is free and open source.':'')+'</p></div>');
   mbBindActions(box);
   box.querySelectorAll('[data-goto]').forEach(b=>b.onclick=()=>mbSelectTab(b.dataset.goto));
+  const cloud=box.querySelector('[data-cloud]');
+  if(cloud) cloud.onclick=()=>{ closeModels(); openSettings('models',{focus:'#setOpenaiKey'}); };
 }
 
 // -- Hugging Face --
 async function mbSearchHf(){
   // The words are noted now: by the time the answer comes, more may have been typed, and what was
   // found for "" was then kept as what "qwen" had found.
-  const seq=++mb.seq, words=mb.query.hf, at=mbRead(words); mb.loading=true; mb.error='';
-  $('#mbList').innerHTML=mbSkeleton(7);
+  const seq=++mb.seq, words=mb.query.hf, at=mbRead(words), sort=mb.sort; mb.loading=true; mb.error=''; mb.later=null;
+  $('#mbList').innerHTML=mbSkeleton(7); mbIfSlow($('#mbList'));
   if(!mb.selected) $('#mbDetail').innerHTML=mbHfIntro();
-  const ask=async q=>(await api('/api/models/hf/search?q='+encodeURIComponent(q)+'&sort='+encodeURIComponent(mb.sort))).results||[];
+  let later=null;
+  const ask=async q=>{
+    const again=()=>apiNewest('search','/api/models/hf/search?q='+encodeURIComponent(q)+'&sort='+encodeURIComponent(sort)), r=await again();
+    later=r.asking?again:null; return r.results||[];
+  };
   let exact=null, instead=false;
   try{
     let found=await ask(at.hub||at.words||(at.name||'').replace(/:/g,' '));
@@ -6455,9 +8231,25 @@ async function mbSearchHf(){
     if(seq!==mb.seq) return;
     mb.results=[]; mb.error=mbWhy(e);
   }
-  mb.loading=false; mbRenderHfList();
+  mb.loading=false; mbRenderHfList(); mbLabelLater(later);
   if(instead) $('#mbList').insertAdjacentHTML('afterbegin','<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-search"/></svg><span>No GGUF files in '+esc(at.hub)+'. These come closest by name.</span></div>');
   if(mb.goTo&&!mb.error){ mb.goTo=''; if(exact) mbOpenRepo(exact.repo,exact.group,at.file); }
+}
+// Whether this Ollama can run a new kind of model is asked while the list is already there. The rows
+// get their label when that is known, and nothing else in the list moves.
+function mbLabelLater(ask,wait=700){
+  const seq=mb.seq; mb.later=ask;
+  if(ask) setTimeout(async()=>{
+    if(seq!==mb.seq||!mbIsOpen()) return;
+    const r=await ask().catch(()=>null); if(!r||seq!==mb.seq) return;
+    const now=new Map((r.results||[]).flatMap(mbGroupRepos).map(m=>[m.id,m])); let news=false;
+    for(const m of mb.results.flatMap(mbGroupRepos)){
+      const is=now.get(m.id); if(!is||is.unsupported===m.unsupported&&is.fit===m.fit) continue;
+      Object.assign(m,{unsupported:is.unsupported,fit:is.fit,fit_note:is.fit_note}); news=true;
+    }
+    if(news) mbRenderHfList();
+    mbLabelLater(r.asking&&wait<15000?ask:null,wait*2);
+  },wait);
 }
 function mbShowFiles(repo){
   const info=mb.files[repo], box=$('#mbQuants'); if(!info||!box) return;
@@ -6523,7 +8315,7 @@ function mbRenderHfList(){
   if(!mb.results.length){ list.innerHTML=mbEmpty('Nothing found','Try a shorter name, such as qwen, gemma or llama.'); return; }
   mbDraw(list,mb.results.map((m,i)=>mbRow({i,raw:m.id,title:mbRepoTitle(m),on:mbGroupHas(m,mb.selected),have:mbHaveRepo(m),
     line:[m.author,...mbCaps([m.vision?'vision':'',m.gated?'gated':''].filter(Boolean)),m.updated?'updated '+mbAgo(m.updated):''],
-    side:mbFit(m.fit,m.fit_note)+'<span title="'+mbCount(m.downloads)+' downloads"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>'+mbCount(m.downloads)+'</span>'})).join(''));
+    side:mbAgainst(m)+'<span title="'+mbCount(m.downloads)+' downloads"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>'+mbCount(m.downloads)+'</span>'})).join(''));
   list.querySelectorAll('.mb-row').forEach(b=>b.onclick=e=>mbOpenRepo(mb.results[+b.dataset.i],null,'',!e.detail));
 }
 function mbGroupHas(group,id){ return !!id&&!!group&&(group.id===id||(group.variants||[]).some(v=>v.id===id)); }
@@ -6535,7 +8327,7 @@ function mbVariantsHtml(group,currentId){
   if(!all.length) return '';
   return '<h4 class="mb-section">The same model from others</h4><div class="mb-variants">'+all.map((v,i)=>
     '<button class="mb-variant'+(i<few?'':' hidden')+'" type="button" data-variant="'+esc(v.id)+'" title="'+esc(v.id)+'"><span class="mb-variant-main"><span class="mb-variant-author">'+esc(v.author)+'</span><span class="mb-variant-name">'+esc(v.name.replace(/[-_.]gguf$/i,''))+'</span></span>'+
-    '<span class="mb-row-side"><span title="'+mbCount(v.downloads)+' downloads"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>'+mbCount(v.downloads)+'</span></span></button>').join('')+
+    '<span class="mb-row-side">'+mbAgainst(v)+'<span title="'+mbCount(v.downloads)+' downloads"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>'+mbCount(v.downloads)+'</span></span></button>').join('')+
     (all.length>few?'<button class="mb-variant mb-all" type="button" data-all>Show all '+all.length+'</button>':'')+'</div>';
 }
 // The top of an opened model, the same for both sources.
@@ -6552,7 +8344,7 @@ async function mbOpenRepo(m,group,want,byKey){
   $('#modelsModal .mb-card').classList.add('mb-show-detail');
   document.querySelectorAll('#mbList .mb-row').forEach(b=>{ const on=mbGroupHas(mb.results[+b.dataset.i],m.id); b.classList.toggle('active',on); b.setAttribute('aria-selected',on); });
   const box=$('#mbDetail'), ctx=+m.context_length||0;
-  const line=[m.author,m.downloads?mbCount(m.downloads)+' downloads':'',m.vision?'Reads images':'',ctx?(ctx>=1e6?Math.round(ctx/1048576)+'M':Math.round(ctx/1024)+'K')+' context':'',m.updated?'updated '+mbAgo(m.updated):''];
+  const line=[m.author,m.downloads?mbCount(m.downloads)+' downloads':'',m.vision?'Sees pictures':'',ctx?(ctx>=1e6?Math.round(ctx/1048576)+'M':Math.round(ctx/1024)+'K')+' context':'',m.updated?'updated '+mbAgo(m.updated):''];
   box.innerHTML=mbHead(mbRepoTitle(m),m.id,mbLine(line),'https://huggingface.co/'+m.id,'Model page')+
     (m.gated?'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-lock"/></svg><span>Its makers ask you to accept their licence first. Do that on its page, and add this computer’s Ollama key to your Hugging Face account.</span></div>':'')+
     '<div id="mbQuants">'+mbSkeleton(2)+'</div>'+mbVariantsHtml(group,m.id);
@@ -6562,22 +8354,24 @@ async function mbOpenRepo(m,group,want,byKey){
   box.querySelectorAll('[data-all]').forEach(b=>b.onclick=()=>{
     mb.more.add('uploads'); b.remove(); const more=box.querySelectorAll('.mb-variant.hidden'); more.forEach(v=>v.classList.remove('hidden')); more[0]?.focus();
   });
-  mbLoadFiles(m.id);
+  mbIfSlow($('#mbQuants')); mbLoadFiles(m.id);
 }
 // The files known from last time are shown at once and asked for again. Which engine a file goes to
 // and whether this Ollama can run it change with Ollama's version, with what is installed and with
 // what Magnitude has refused; the gateway keeps Hugging Face's part, so asking costs little.
-async function mbLoadFiles(repo){
+async function mbLoadFiles(repo,wait=1500){
   const had=mb.files[repo], seq=++mb.fileSeq; let r=null;
   if(had) mbShowFiles(repo);
-  try{ r=await api('/api/models/hf/files?repo='+encodeURIComponent(repo)); }
+  try{ r=await apiNewest('files','/api/models/hf/files?repo='+encodeURIComponent(repo)); }
   catch(e){
-    if(mb.selected===repo&&seq===mb.fileSeq&&!had) mbFail($('#mbQuants'),'Files couldn’t be listed',mbWhy(e),()=>{ $('#mbQuants').innerHTML=mbSkeleton(4); mbLoadFiles(repo); });
+    if(mb.selected===repo&&seq===mb.fileSeq&&!had) mbFail($('#mbQuants'),'Files couldn’t be listed',mbWhy(e),()=>{ $('#mbQuants').innerHTML=mbSkeleton(4); mbIfSlow($('#mbQuants')); mbLoadFiles(repo); });
     return;
   }
   if(mb.selected===repo&&seq!==mb.fileSeq) return; // asked again meanwhile, and that answer is newer
   r.raw=JSON.stringify(r); mb.files[repo]=r;
   if(mb.selected===repo&&(!had||had.raw!==r.raw)) mbShowFiles(repo);
+  // Ollama was busy, and hasn't said yet whether it can run this kind of model.
+  if(r.asking&&wait<30000) setTimeout(()=>{ if(seq===mb.fileSeq&&mbIsOpen()&&mb.tab==='hf'&&mb.selected===repo) mbLoadFiles(repo,wait*2); },wait);
 }
 function mbIsWanted(q){
   const names=[q.label,(q.model||'').split(':').pop(),...(q.files||[]).flatMap(f=>[f,f.split('/').pop()])];
@@ -6595,16 +8389,17 @@ function mbBack(){
 function mbCantRun(why){ return '<span class="mb-state-pill" title="'+esc(why)+'">Can’t run</span>'; }
 function mbActionButton(model,opts={}){
   const pull=mbPull(model), name=modelTitle(model);
-  if(pull&&(pull.state==='running'||mb.settling.has(mbKey(model)))){
+  if(pull&&!pull.usable&&(pull.state==='running'||mb.settling.has(mbKey(model)))){
     const pct=mbPercent(pull);
-    return '<span class="mb-inline-progress" data-model="'+esc(model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+pct+'" aria-label="Downloading '+esc(name)+'"><i style="width:'+pct+'%"></i><b>'+(pull.total?pct+'%':'Starting')+'</b></span>';
+    return '<span class="mb-inline-progress" data-model="'+esc(model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+pct+'" aria-label="Downloading '+esc(name)+'"><i style="width:'+pct+'%"></i><b>'+mbShort(pull)+'</b></span>';
   }
-  if(mbInstalledSet().has(mbKey(model))) return mbUseButton(model);
+  if(mbInstalledSet().has(mbKey(model))||pull&&pull.usable) return mbUseButton(model);
   return '<button class="mb-btn'+(opts.primary&&opts.fit!=='no'&&!opts.blocked?' primary':'')+'" type="button" data-pull="'+esc(model)+'" data-label="'+esc(name)+'"'+(opts.fit?' data-fit="'+esc(opts.fit)+'"':'')+(opts.blocked?' data-blocked':'')+' aria-label="Download '+esc(name)+'"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Download</button>';
 }
 // For a model that is on this computer: Use, or why there is nothing to press.
 function mbUseButton(model,text='Use',primary=false){
   const row=mbInstalledRow(model);
+  if(mb.deleting.has(mbKey(model))) return '<span class="mb-state-pill">Deleting…</span>';
   if(mbKey(state.settings.model)===mbKey(model)) return '<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>Selected</span>';
   if(row&&row.unsupported) return mbCantRun(row.unsupported);
   if(row&&row.can_chat===false) return '<span class="mb-state-pill" title="It is made for searching texts and can’t chat.">Not for chat</span>';
@@ -6638,7 +8433,7 @@ async function mbSearchLibrary(){
   if(mb.error){ mb.error=''; $('#mbList').innerHTML=mbSkeleton(7); }
   if(!mb.selected) $('#mbDetail').innerHTML=mbLibraryIntro();
   try{
-    const r=await api('/api/models/library?q='+encodeURIComponent(q));
+    const r=await apiNewest('search','/api/models/library?q='+encodeURIComponent(q));
     if(seq!==mb.seq) return;
     mb.results=r.results||[]; mb.shownFor=words;
   }catch(e){
@@ -6650,6 +8445,7 @@ async function mbSearchLibrary(){
   const family=mb.results.find(m=>m.name.toLowerCase()===q.toLowerCase());
   if(family) mbOpenFamily(family,false,(at.name||'').split(':')[1]);
   else if(mb.goTo==='enter') $('#mbList .mb-direct button')?.focus();
+  else if(mbNoSuch(at.name)){ mb.query.hf=at.name.split('/').pop().replace(/:/g,' '); mbSelectTab('hf'); return; }
   mb.goTo='';
 }
 function mbShowLibrary(){
@@ -6662,32 +8458,50 @@ function mbLibraryIntro(){ return '<p class="mb-intro">Choose a model to see its
 // {name} for one of Ollama's, or {words} to search for, which is all a text naming neither can be.
 const MB_HUB_PAGES=/^(?:api|blog|chat|collections|datasets|docs|enterprise|join|learn|login|models|new|organizations|papers|posts|pricing|search|settings|spaces|tasks)$/i;
 const MB_OLLAMA_PAGES=/^(?:about|blog|cloud|connect|contact|docs|download|library|models|pricing|privacy|public|search|settings|signin|signup|terms|turbo)$/i;
+const MB_HUB_PAGE=/^(?:hf:(?:\/\/)?|(?:https?:\/\/)?(?:www\.)?(?:huggingface\.co|hf\.co)(?=[/?#]|$)\/?)([^?#]*)\??([^#]*)/i;
+const MB_OLLAMA_PAGE=/^(?:https?:\/\/)?(?:www\.)?(?:registry\.)?ollama\.(?:com|ai)(?=[/?#]|$)\/?([^?#]*)\??([^#]*)/i;
+// Line by line what `read_pasted` in model_hub.py does; a test compares the two.
 function mbRead(text){
-  const words=(text||'').trim().split(/\s+/).map(w=>w.replace(/^[`"'“”‘’(<[]+|[`"'“”‘’)>\],;]+$/g,'')).filter(Boolean);
-  const file=w=>/\.gguf$/i.test(w||'')?w:'';
+  const plain=(text||'').normalize('NFKC').replace(/[\u200b-\u200d\u2060\ufeff]/g,'').replace(/[\u2010-\u2015\u2212]/g,'-').replace(/\]\(/g,' ');
+  const words=plain.split(/\s+/).map(w=>w.replace(/^[`"'“”‘’(<[]+|[`"'“”‘’)>\],;.!?]+$/g,'')).filter(Boolean);
+  const file=names=>names.find(n=>/\.gguf$/i.test(n||'')&&!n.includes('*'))||'';
+  const address=(at,pages)=>{
+    let path=at[1]; try{ path=decodeURIComponent(path); }catch(e){} // a lone % is a % then
+    path=path.split('/').filter(Boolean);
+    return {path,owner:path.length&&!pages.test(path[0])?path[0]:'',asks:new URLSearchParams(at[2])};
+  };
   for(let i=0;i<words.length;i++){
     // `-hf` and `download` are how llama.cpp and Hugging Face's own tool name a repository.
-    const bare=words.length===1?/^([^/:]+\/[^/:]+-gguf)(?::([^/:]+))?$/i.exec(words[i])
-      :/^(?:-hfr?|--hf-repo|download)$/.test(words[i-1])&&/^([^/:]+\/[^/:]+)(?::([^/:]+))?$/.exec(words[i]);
-    if(bare) return {hub:bare[1],file:bare[2]||file(words[i+1])};
-    const at=/^(?:hf:\/\/|(?:https?:\/\/)?(?:www\.)?(?:huggingface\.co|hf\.co)\/)([^?#]*)\??([^#]*)/i.exec(words[i]); if(!at) continue;
-    const path=at[1].split('/').filter(Boolean), asked=new URLSearchParams(at[2]);
-    if(path.length<2||MB_HUB_PAGES.test(path[0])) return {words:asked.get('search')||(path.length===1&&!MB_HUB_PAGES.test(path[0])?path[0]:'')};
-    const [name,tag]=path[1].split(':'), inside=/^(?:blob|resolve|raw)$/i.test(path[2])?path.slice(4):path.slice(2);
-    return {hub:path[0]+'/'+name,file:tag||file(inside.join('/'))||file(asked.get('show_file_info'))};
+    const repo=/^([^/:]+\/[^/:]+?(-gguf)?)(?::([^/:]+))?$/i.exec(words[i]), told=i&&/^(?:-hfr?|--hf-repo|download)$/.test(words[i-1]);
+    if(repo&&(repo[2]||told)) return {hub:repo[1],file:repo[3]||file(words.slice(i+1))};
+    const at=MB_HUB_PAGE.exec(words[i]); if(!at) continue;
+    const {path,owner,asks}=address(at,MB_HUB_PAGES);
+    if(!owner||path.length<2) return {words:asks.get('search')||owner};
+    const [name,tag]=path[1].split(':'), inside=/^(?:blob|resolve|raw)$/.test(path[2])?path.slice(4):path.slice(2);
+    return {hub:owner+'/'+name,file:tag||file([inside.join('/'),asks.get('show_file_info')])};
   }
-  const run=words.findIndex((w,i)=>/^(?:run|pull|show)$/i.test(w)&&/^ollama(?:\.exe)?$/i.test(words[i-1]));
-  let name=words.length===1?words[0]:run<0?'':words.slice(run+1).find((w,i,all)=>!w.startsWith('-')&&!/^--(?:keepalive|format)$/.test(all[i-1]))||'';
-  const at=/^(?:https?:\/\/)?(?:www\.)?(?:registry\.)?ollama\.(?:com|ai)(?:\/([^?#]*))?\??([^#]*)/i.exec(name);
+  let name=words.length===1?words[0]:'';
+  for(let i=1;i<words.length;i++){
+    // "C:\Users\me>ollama run qwen3:8b", as it stands in a terminal.
+    if(!/^(?:run|pull|show|launch)$/i.test(words[i])||!/^(?:.*[\\/>])?ollama(?:\.exe)?$/i.test(words[i-1])) continue;
+    const launch=/^launch$/i.test(words[i]); // another program, with a model of Ollama's
+    const given=words.find((w,k)=>k>i&&(launch?words[k-1]==='--model':!w.startsWith('-')&&!/^--(?:keepalive|format|dimensions)$/.test(words[k-1])));
+    if(!given) return {words:''};
+    name=given; break;
+  }
+  const at=MB_OLLAMA_PAGE.exec(name);
   if(at){
-    const path=(at[1]||'').split('/').filter(Boolean);
+    const {path,owner,asks}=address(at,MB_OLLAMA_PAGES);
     if(path.length>1&&/^library$/i.test(path[0])) name=path[1];
-    else if(path.length>1&&!MB_OLLAMA_PAGES.test(path[0])) name=path[0]+'/'+path[1];
-    else return {words:new URLSearchParams(at[2]).get('q')||(path.length&&!MB_OLLAMA_PAGES.test(path[0])?path[0]:'')};
+    else if(path.length>1&&owner) name=owner+'/'+path[1];
+    else return {words:asks.get('q')||owner};
   }
+  if(/^https?:\//i.test(name)) return {words:''}; // a page of some other site
   name=name.replace(/^library\//i,'');
-  return name?{name}:{words:run<0?words.join(' '):''};
+  return name?{name}:{words:words.join(' ')};
 }
+// Ollama has said that there is no such model, so its name isn't offered for download again.
+function mbNoSuch(name){ const p=mbPull(name); return !!p&&p.state==='error'&&/file does not exist/.test(p.detail||''); }
 // A name Ollama can download, or "" when the text names no model.
 function mbCleanName(text){
   const at=mbRead(text), tag=(at.file||'').split('/').pop();
@@ -6696,7 +8510,7 @@ function mbCleanName(text){
 function mbRenderLibraryList(){
   const list=$('#mbList'), typed=(mb.query.library||'').trim(), name=mbCleanName(typed), here=[...mbInstalledSet()];
   // A tag or an owner in it means one exact model. A single word is a search, unless it finds nothing.
-  const exact=/^[A-Za-z0-9][\w.\-/:]{0,199}$/.test(name)&&(/[:/]/.test(name)||!mb.results.length);
+  const exact=/^[A-Za-z0-9][\w.\-/:]{0,199}$/.test(name)&&(/[:/]/.test(name)||!mb.results.length)&&!mbNoSuch(name);
   const direct=exact?'<div class="mb-direct" data-row="'+esc(name)+'"><span class="mb-direct-text"><span>Download by its exact name</span><code>'+esc(name)+'</code></span>'+mbActionButton(name,{primary:true})+'</div>':'';
   const rows=mb.results.map((m,i)=>{
     const sizes=m.sizes.map(s=>s.toUpperCase()), fits=Object.values(m.fits||{});
@@ -6735,7 +8549,7 @@ function mbRenderFamily(){
 async function mbRefreshInstalled(){
   mb.askedAt=Date.now(); const seq=++mb.listSeq;
   try{
-    const r=await api('/api/models/installed');
+    const r=await apiNewest('installed','/api/models/installed');
     if(seq===mb.listSeq) mbTakeInstalled(r);
   }catch(e){
     // No news about Ollama or the models: what was known stands.
@@ -6750,12 +8564,15 @@ function mbTakeInstalled(r){
   const had=mb.installed.filter(m=>!isBig(m.name)).map(m=>m.name);
   mb.asleep=r.available?[]:mb.known?had.concat(mb.asleep):(state.settings.models||[]).filter(n=>!isBig(n));
   mb.installed=r.models||[]; mb.ollamaUp=!!r.available; mb.ollamaReason=r.reason||'';
+  mb.after={active:r.active||'',next:r.after_delete||''};
   mb.known=true; mb.listError='';
   const c=$('#mbInstalledCount'); if(c) c.textContent=mb.installed.length?String(mb.installed.length):'';
   // Asked again and again while the dialog is open, so only a change may redraw it.
   if(JSON.stringify([mb.known,mb.ollamaUp,mb.installed])===before) return;
-  mb.pulls=mb.pulls.filter(mbPullStands);
+  mb.pulls=mbPressed(mb.said).filter(mbPullStands);
   mbRenderDownloads(); mbRerender(); mbRecheckFiles();
+  // The one that suits this computer best was deleted: it is a suggestion again.
+  if(mb.rec&&mb.rec.best_installed&&!mbInstalledSet().has(mbKey(mb.rec.best_installed))) mbFetchRecommended().then(mbRenderRecommended,()=>{});
   loadModelCatalog(); // or the header goes on saying "Not installed" of a model that just arrived
 }
 function mbIsOpen(){ return !$('#modelsModal').classList.contains('hidden'); }
@@ -6774,20 +8591,21 @@ function mbMatches(m,text){
   const at=mbRead(text), row=[m.name,modelTitle(m.name),m.family,m.params,m.quant,m.source==='huggingface'?'hugging face':''].join(' ').toLowerCase();
   return (at.hub||at.name||at.words).toLowerCase().split(/\s+/).every(w=>row.includes(w));
 }
-function mbShowInstalled(){
-  if(mb.known){ mbRenderInstalled(); return; }
+function mbShowInstalled(again){
+  if(mb.known){ mbRenderInstalled(again); return; }
   $('#mbDetail').innerHTML='';
   if(mb.listError) mbFail($('#mbList'),'Your models couldn’t be listed',mb.listError,()=>{ mb.listError=''; mbShowInstalled(); mbRefreshInstalled(); });
-  else $('#mbList').innerHTML=mbSkeleton(4);
+  else $('#mbList').innerHTML=ollamaSilent()?mbEmpty('Ollama isn’t answering','It lists the models on this computer, and they appear here as soon as it does. If it stays like this, quit Ollama and start it again.'):mbSkeleton(4);
 }
-function mbRenderInstalled(){
+function mbRenderInstalled(again){
   const list=$('#mbList'), q=mb.query.installed.trim(), none=!mb.installed.length, typing=document.activeElement===$('#mbSearch');
   $('#mbDetail').innerHTML='';
   // Nothing to filter or sort yet: the one thing to do gets the page, and the keyboard.
   $('#modelsModal .mb-card').classList.toggle('mb-none',none);
   if(none&&typing) requestAnimationFrame(()=>{ const next=list.querySelector('.btn-primary'); if(next) next.focus(); });
   if(!mb.ollamaUp&&none){
-    list.innerHTML=mbEmpty('Ollama isn’t running','It runs the models on this computer, so they are listed again as soon as it does.','<button class="btn-primary" type="button" data-ollama-start>Start Ollama</button>'); return;
+    const away=ollamaAway();
+    list.innerHTML=mbEmpty(away.title,mem.problem?away.text:'It runs the models on this computer, so they are listed again as soon as it does.',away.button('btn-primary')); return;
   }
   const rows=mb.installed.filter(m=>mbMatches(m,q));
   if(!rows.length){
@@ -6799,21 +8617,22 @@ function mbRenderInstalled(){
   // The gateway sends the newest first.
   if(mb.order==='size') rows.sort((a,b)=>(b.size||0)-(a.size||0));
   if(mb.order==='name') rows.sort((a,b)=>modelTitle(a.name).localeCompare(modelTitle(b.name)));
-  const here=mb.installed.filter(m=>!m.remote), total=here.reduce((a,m)=>a+(m.size||0),0); // Ollama's cloud models take no room
-  mbDraw(list,'<div class="mb-installed-summary"><span>'+here.length+' model'+(here.length===1?'':'s')+(total?' \u00b7 '+esc(fmtSize(total)):'')+' on this computer</span>'+
+  if(again===true) inPlace(list,rows,m=>m.name);
+  const here=mb.installed.filter(m=>!m.remote), away=mb.installed.length-here.length, total=here.reduce((a,m)=>a+(m.size||0),0); // Ollama's cloud models take no room
+  mbDraw(list,'<div class="mb-installed-summary"><span>'+here.length+' model'+(here.length===1?'':'s')+(total?' \u00b7 '+esc(fmtSize(total)):'')+' on this computer'+(away?', '+away+' in the cloud':'')+'</span>'+
     '<div class="mem-total hidden" data-mem-total><span></span><button class="mm-mem is-in" type="button" data-mem-all>Unload all</button></div></div>'+
-    (mb.ollamaUp?'':'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-warning"/></svg><span>Ollama isn’t running, so the models it runs aren’t listed.</span><button class="mb-btn" type="button" data-ollama-start>Start Ollama</button></div>')+
+    (mb.ollamaUp?'':'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-warning"/></svg><span>'+ollamaAway().title.replace(' yet','')+', so the models it runs aren’t listed.</span>'+ollamaAway().button('mb-btn')+'</div>')+
     rows.map(m=>{
-      const active=mbKey(state.settings.model)===mbKey(m.name), name=modelTitle(m.name), owner=modelParts(m.name).owner;
+      const active=mbKey(state.settings.model)===mbKey(m.name), name=modelTitle(m.name), owner=modelParts(m.name).owner, going=mb.deleting.has(mbKey(m.name));
       return '<div class="mb-row mb-installed'+(active?' active':'')+'" data-row="'+esc(m.name)+'">'+
         '<span class="mb-row-main"><span class="mb-row-title" title="'+esc(m.name)+'">'+esc(name)+'</span>'+
         (m.unsupported?'<span class="mb-row-sub is-bad">'+esc(m.unsupported)+'</span>'
           :(m.remote?'':'<span class="mb-row-sub mem-detail hidden" data-mem-detail="'+esc(m.name)+'"></span>')+
-           '<span class="mb-row-sub mm-facts">'+mbLine([owner,m.source==='found'?'from another app':'',m.modified?'added '+mbAgo(m.modified):''])+'</span>')+'</span>'+
-        (m.remote||m.unsupported?'':'<button class="mb-btn quiet hidden" type="button" data-mem="'+esc(m.name)+'"></button>')+
+           '<span class="mb-row-sub mm-facts">'+mbLine([m.remote||m.can_chat===false?'':fitWords(m.fit),m.modified?'Added '+mbAgo(m.modified):'',m.source==='found'?'From another app':'',owner])+'</span>')+'</span>'+
+        (m.remote||m.unsupported||going?'':'<button class="mb-btn quiet hidden" type="button" data-mem="'+esc(m.name)+'"></button>')+
         '<span class="mb-row-size">'+esc(m.remote?'Cloud':fmtSize(m.size))+'</span>'+
-        '<span class="mb-row-actions">'+mbUseButton(m.name)+
-        '<button class="icon-btn mb-dots" type="button" data-dots="'+esc(m.name)+'" aria-haspopup="menu" aria-expanded="false" aria-label="More for '+esc(name)+'" title="More"><svg class="ico" aria-hidden="true"><use href="#i-more"/></svg></button></span></div>';
+        '<span class="mb-row-actions">'+mbUseButton(m.name)+(going?'</span></div>':
+        '<button class="icon-btn mb-dots" type="button" data-dots="'+esc(m.name)+'" aria-haspopup="menu" aria-expanded="false" aria-label="More for '+esc(name)+'" title="More"><svg class="ico" aria-hidden="true"><use href="#i-more"/></svg></button></span></div>');
     }).join(''));
   mbBindActions(list); memPaint();
   list.querySelectorAll('[data-dots]').forEach(b=>b.onclick=e=>{ e.stopPropagation(); showModelCtx(e,b.dataset.dots); });
@@ -6828,7 +8647,7 @@ function showModelCtx(e,name){
   const item=(act,id,text,cls='')=>'<button class="ctx-item'+cls+'" type="button" role="menuitem" data-do="'+act+'">'+icon(id)+text+'</button>';
   _ctxMode='model'; _ctxOpen(e.currentTarget);
   const menu=$('#ctxMenu'); menu.inert=false;
-  menu.innerHTML=(m.remote||m.unsupported||!memCan(name)?'':item('mem','i-cube',inside?'Free its memory':'Load into memory'))+
+  menu.innerHTML=(m.remote||m.unsupported||!memCan(name)?'':item('mem','i-cube',inside?'Unload from memory':'Load into memory'))+
     (page?'<a class="ctx-item" role="menuitem" href="'+esc(page)+'" target="_blank" rel="noopener noreferrer">'+icon('i-external')+'Model page</a>':'')+
     item('copy','i-copy','Copy its exact name')+(m.external?'':'<div class="ctx-sep"></div>'+item('delete','i-trash','Delete',' ctx-danger'));
   menu.classList.remove('hidden'); positionCtxMenu(menu,e);
@@ -6836,14 +8655,14 @@ function showModelCtx(e,name){
     ev.stopPropagation(); hideCtx(true);
     const act=b.dataset.do;
     if(act==='mem') memAct(inside?'/api/models/unload':'/api/models/load',{model:name});
-    else if(act==='copy') copyText(m.name).then(()=>mbToast('Name copied'),()=>mbToast('The name could not be copied.',true));
+    else if(act==='copy') copyText(m.name).then(()=>mbToast('Name copied'),()=>mbToast('Couldn’t copy the name.',true));
     else if(act==='delete') mbDelete(name);
   });
   requestAnimationFrame(()=>menu.querySelector('.ctx-item')?.focus());
 }
 function mbRerender(){
   if(!mbIsOpen()) return;
-  if(mb.tab==='installed'){ mbShowInstalled(); return; }
+  if(mb.tab==='installed'){ mbShowInstalled(true); return; }
   if(mb.tab==='recommended'){ mbRenderRecommended(); return; }
   if(mb.loading) return;
   if(mb.tab==='hf'){ if(!mb.error&&mb.results.length) mbRenderHfList(); if(mb.selected) mbShowFiles(mb.selected); }
@@ -6852,15 +8671,11 @@ function mbRerender(){
 
 // -- actions --
 async function mbStartPull(model,label,anyway,setup){
-  try{
-    const r=await api('/api/models/pull',{model,label,anyway:!!anyway,setup:!!setup});
-    if(r.needs_setup){
-      showConfirm('This model is too big to run the usual way, so it needs one more free program: Magnitude, open source, from magnitude.dev. Cagentic installs it once, for your account only, then downloads the model.',
-        ()=>mbStartPull(model,label,anyway,true),{title:'Download '+(label||modelTitle(model))+'?',ok:'Install and download',danger:false});
-      return;
-    }
-    mbTakePulls(r.pulls);
-  }catch(e){ mbToast(e.message||'The download could not start.',true); }
+  const had=mbPull(model), kept=had&&had.waiting?{completed:had.completed,total:had.total,status:'Trying again…'}:{};
+  const row={model,label:label||'',state:'running',status:'Starting download…',completed:0,total:0,error:'',warning:'',...kept};
+  const r=await mbPress(model,{row},'/api/models/pull',{model,label,anyway:!!anyway,setup:!!setup});
+  if(r&&r.needs_setup) showConfirm('This model is too big to run the usual way, so it needs one more free program: Magnitude, open source, from magnitude.dev. Cagentic installs it once, for your account only, then downloads the model.',
+    ()=>mbStartPull(model,label,anyway,true),{title:'Download '+(label||modelTitle(model))+'?',ok:'Install and download',danger:false});
 }
 // After choosing a model comes a message, so the dialog makes way for the composer, as the model menu
 // does. Left open, it got the first words of that message in its search box.
@@ -6871,12 +8686,14 @@ async function mbUse(model,button){
   if(mbIsOpen()) closeModels();
   input.focus();
 }
-// Deleting the selected model is allowed: the gateway moves to another one on this computer, and
-// says which, or selects none when that was the last.
+// Deleting the selected model is allowed: the gateway goes on with another one on this computer, or
+// with none when that was the last. Which one is the gateway's to say, and is then kept to.
+function mbAfterDelete(spec){ return mb.after&&mbKey(mb.after.active)===mbKey(spec)?mb.after.next:null; }
 function mbDeleteNote(spec){
   if(mbKey(state.settings.model)!==mbKey(spec)) return '';
-  const others=mb.installed.some(m=>mbKey(m.name)!==mbKey(spec)&&m.can_chat!==false&&!m.unsupported);
-  return others?' It’s the selected model, so Cagentic switches to another one on this computer.':' It’s the selected model and the only one here, so you’ll need another to keep chatting.';
+  const next=mbAfterDelete(spec);
+  if(next===null) return ' It’s the selected model, so Cagentic goes on with another one on this computer.';
+  return next?' It’s the selected model, so Cagentic goes on with '+modelTitle(next)+'.':' It’s the selected model and the only one here that can chat, so you’ll need another to keep chatting.';
 }
 async function mbSwitched(done,model){
   adoptModel(model); refreshContextMeter();
@@ -6886,15 +8703,21 @@ async function mbSwitched(done,model){
 }
 function mbDelete(model){
   model=mbOwnName(model);
-  const label=modelTitle(model), row=mbInstalledRow(model);
+  const label=modelTitle(model), row=mbInstalledRow(model), then=mbAfterDelete(model)||'';
   showConfirm((row&&row.size?'This frees '+fmtSize(row.size)+'.':'It is removed from this computer.')+' You can download it again later.'+mbDeleteNote(model),async()=>{
-    const since=mm.changes;
+    const since=mm.changes, key=mbKey(model), redraw=()=>{ mbRerender(); mbRenderDownloads(); refreshModelMenu(); };
+    const forNew=mbKey(state.settings.default_model)===key;
+    // A model has to leave the memory first, and its files are large: seconds in which the row stood
+    // there with Load, Use and Delete, as if nothing had been pressed.
+    mb.deleting.add(key); redraw();
     try{
-      if(isBig(model)) mbToast('Deleting '+label+'…');
-      const r=await api('/api/models/delete',{model});
+      const r=await api('/api/models/delete',{model,then});
+      mb.deleting.delete(key);
       if(r.settings) adoptSettings(r.settings,since);
-      mbTakeInstalled(r); if(r.switched) mbSwitched('Deleted '+label+'.',r.model); else mbToast('Deleted '+label+'.');
-    }catch(e){ mbToast(e.message||'The model could not be deleted.',true); }
+      mbTakeInstalled(r); redraw();
+      const first=forNew&&r.settings&&r.settings.default_model;
+      if(r.switched) mbSwitched('Deleted '+label+'.',r.model); else mbToast('Deleted '+label+'.'+(first?' New chats begin with '+modelTitle(first)+' now.':''));
+    }catch(e){ mb.deleting.delete(key); redraw(); mbToast(e.message||'Couldn’t delete the model. Try again.',true); }
   },{title:'Delete '+label+'?',ok:'Delete'});
 }
 async function mbRefreshSettings(){
@@ -6906,8 +8729,9 @@ function mbToast(text,isErr){
   let t=$('#mbToast');
   // In the panel, not the window: at the window's bottom edge it lay over the downloads.
   if(!t){ t=document.createElement('div'); t.id='mbToast'; t.className='mb-toast'; t.setAttribute('role','status'); t.setAttribute('aria-live','polite'); $('#mbPanel').appendChild(t); }
-  t.textContent=text; t.classList.toggle('err',!!isErr); t.classList.remove('show'); void t.offsetWidth; t.classList.add('show');
-  clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('show'),3200);
+  t.textContent=text; const time=toastTime(t,isErr?8000:3200);
+  t.classList.toggle('err',!!isErr); t.classList.remove('show'); void t.offsetWidth; t.classList.add('show');
+  clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('show'),time);
 }
 
 // The field's own clear button, in place of the browser's (which was the one
@@ -6920,65 +8744,102 @@ $('#mbSearchClear').onclick=()=>{
 // -- downloads --
 async function mbPoll(){
   clearTimeout(mb.pollTimer); const seq=++mb.pullSeq; let pulls=null;
-  try{ pulls=(await api('/api/models/pulls')).pulls; }catch(e){} // nothing new, so ask again later
+  try{ pulls=(await apiNewest('pulls','/api/models/pulls',mem.patience)).pulls; }catch(e){} // nothing new, so ask again later
   if(seq===mb.pullSeq) mbTakePulls(pulls);
 }
-function mbTakePulls(pulls){
+// Download, Cancel and the cross show at once. With the app busy nothing changed for seconds, and
+// people pressed again. Until the gateway has answered, the press goes over whatever its list says.
+async function mbPress(model,press,path,body){
+  const key=mbKey(model); mb.pressed.set(key,press); mbTakePulls(null);
+  let r=null, error=null;
+  try{ r=await api(path,body); }catch(e){ error=e; }
+  if(mb.pressed.get(key)===press) mb.pressed.delete(key);
+  mbTakePulls(r&&r.pulls,r&&press.row?key:'');
+  if(error){ mbToast(mbWhy(error),true); mbPoll(); }
+  return r;
+}
+function mbPressed(pulls){
+  const press=p=>mb.pressed.get(mbKey(p.model))||{};
+  const asked=[...mb.pressed.values()].map(p=>p.row).filter(row=>row&&!pulls.some(p=>mbKey(p.model)===mbKey(row.model)&&p.state==='running'&&!p.waiting));
+  return [...asked,...pulls.filter(p=>!press(p).gone&&!asked.some(row=>mbKey(row.model)===mbKey(p.model))).map(p=>press(p).stop?{...p,stopping:true}:p)];
+}
+function mbTakePulls(pulls,asked=''){
   clearTimeout(mb.pollTimer); ++mb.pullSeq;
-  const before=mb.pulls; mb.pulls=pulls||mb.pulls;
+  const before=mb.said; mb.said=pulls||before; mb.pulls=mbPressed(mb.said);
   const running=mb.pulls.some(p=>p.state==='running');
   try{
-    for(const p of mb.pulls){
-      const was=before.find(b=>mbKey(b.model)===mbKey(p.model));
-      if(was&&was.state==='running'&&p.state!=='running') mbEnded(p);
+    for(const p of mb.said){
+      const key=mbKey(p.model), was=before.find(b=>mbKey(b.model)===key);
+      if(p.state!=='running'&&(key===asked||was&&was.state==='running')) mbEnded(p);
+      else if(p.state!=='running'&&was&&was.state==='cancelled'&&was.status!==p.status) mbAfterCancel(p);
+      else if(p.usable&&p.state==='running'&&!(was&&was.usable)){ mbRefreshInstalled(); mbRefreshSettings(); } // in every list from here on
     }
     mb.pulls=mb.pulls.filter(mbPullStands);
     // Re-render only when a download starts, ends or says something new after it ended; while one
     // runs its bar is moved in place, so a 700ms poll never steals focus or hover.
-    const shape=mb.pulls.map(p=>[p.model,p.state,p.state==='running'?'':p.status,p.error,p.warning].join('\u0000')).join('\u0001');
+    const shape=mb.pulls.map(p=>[p.model,p.state,p.state==='running'?[!!p.stopping,!!p.waiting,!!p.usable,p.ollama,p.problem].join():p.status,p.error,p.warning].join('\u0000')).join('\u0001');
     if(shape!==mb.shape){ mb.shape=shape; mbRenderDownloads(); mbRerender(); mbRecheckFiles(); }
     else { mbUpdateProgress(); mbPaintPulls(); }
-    mbLookAgain();
+    mbTellInterrupted(); mbLookAgain();
   }finally{
-    if(running||mbIsOpen()) mb.pollTimer=setTimeout(mbPoll,running?700:4000);
+    const clearing=mb.said.some(p=>p.state==='cancelled'&&(/…$/.test(p.status)||Date.now()-mb.stoppedAt<10000));
+    // In a window nobody sees, only a download is followed, and not every step of it (see lookAtModels).
+    const away=document.hidden;
+    if(running||clearing||mbIsOpen()&&!away) mb.pollTimer=setTimeout(mbPoll,away?5000:running?700:clearing?1500:4000);
   }
 }
 // "Ready to use" stops being true when the model is deleted, here or in a terminal; the server
 // lists the finished download for a few minutes more. One that was cancelled is just gone: a row
 // that says so had to be cleared away by the person who had pressed Cancel.
 function mbPullStands(p){
-  if(p.state==='cancelled') return false;
+  if(p.state==='cancelled') return mbNotGone(p);
   return p.state!=='done'||!mb.known||!mb.ollamaUp||mb.settling.has(mbKey(p.model))||mbInstalledSet().has(mbKey(p.model));
+}
+// Except when it isn't gone: a terminal goes on with the same download, or the last byte had arrived
+// a moment before. The gateway finds that out after it has answered Cancel.
+function mbNotGone(p){ return p.state==='cancelled'&&!/^Cancelled(?:\. (?:Nothing was kept\.|Removing .*…))?$/.test(p.status); }
+function mbAfterCancel(p){
+  if(!mbNotGone(p)&&p.state!=='done') return;
+  if(!mbIsOpen()) toast(modelTitle(p.model)+': '+p.status);
+  mbRefreshInstalled();
 }
 // The row in the window tells how a download ended. A message is for when nobody is looking at it.
 async function mbEnded(p){
   const name=modelTitle(p.model), look={label:'Show why',run:()=>openModels()};
-  if(p.state==='cancelled') mbToast('Stopped downloading '+name+'.');
-  if(p.state==='error'&&!mbIsOpen()) toast(name+' could not be downloaded.',true,look);
+  const waited=!state.settings.model&&_queue.length; // what was written goes out now, which says it all
+  if(p.state==='cancelled'&&!mbNotGone(p)) mbToast('Stopped downloading '+name+'.');
+  if(mbNotGone(p)) mbAfterCancel(p);
+  if(p.state==='error'&&!mbIsOpen()) toast('Couldn’t download '+name+'.',true,look);
   if(p.state!=='done') return;
   // It isn't in the list of installed models yet, and its button would say Download again.
   mb.settling.add(mbKey(p.model));
+  if(isBig(p.model)&&!mem.big) await memPoll();  // the first one brings the program that runs it
   await mbRefreshInstalled(); await mbRefreshSettings();
   mb.settling.delete(mbKey(p.model)); mbRenderDownloads(); mbRerender();
   if(p.warning){ if(!mbIsOpen()) toast(name+' is downloaded, but can’t run here.',true,look); return; }
   if(!state.settings.model) await takeModel(mbOwnName(p.model)); // nobody else to answer
-  if(mbKey(state.settings.model)===mbKey(p.model)) mbToast(name+' is ready.');
+  if(mbKey(state.settings.model)===mbKey(p.model)){ if(!waited||mbIsOpen()) mbToast(name+' is ready.'); }
   else if(!mbIsOpen()) toast(name+' is ready.',false,{label:'Use it',run:()=>takeModel(mbOwnName(p.model))});
 }
 function mbPercent(p){ return p.total?Math.min(100,Math.floor(p.completed/p.total*100)):0; }
 function mbLeft(seconds){
   if(!(seconds>0)) return '';
-  const min=Math.round(seconds/60), tens=Math.round(min/10)*10;
-  return min<1?'less than a minute left':'about '+(min<60?min+' min':Math.floor(tens/60)+' h'+(tens%60?' '+tens%60+' min':''))+' left';
+  // In steps of five minutes, then ten: to the minute, it said another number every few seconds.
+  const min=Math.round(seconds/60), step=min<10?1:min<58?5:10, about=Math.round(min/step)*step;
+  return min<1?'less than a minute left':'about '+(about<60?about+' min':Math.floor(about/60)+' h'+(about%60?' '+about%60+' min':''))+' left';
 }
 // What a download is doing: how far it is, how fast, how much longer. Before its size is known, and
-// once everything has arrived, it is the step it is at.
+// once everything has arrived, it is the step it is at; while it waits (for the internet, for its next
+// try, for Ollama), what for.
 function mbProgress(p){
-  if(!p.total||p.completed>=p.total||!/^Downloading/.test(p.status)) return p.status;
-  const done=fmtSize(p.completed)||'0 GB', all=fmtSize(p.total), unit=all.slice(all.indexOf(' '));
-  return [(done.endsWith(unit)?done.slice(0,-unit.length):done)+' of '+all,
-    p.stalled?'waiting for the connection':p.rate?fmtSize(p.rate)+'/s':'',p.stalled?'':mbLeft(p.eta)].filter(Boolean).join(' \u00b7 ');
+  if(p.stopping) return 'Stopping…';
+  const all=fmtSize(p.total), unit=all.slice(all.indexOf(' ')), done=fmtSize(p.completed)||'0 GB';
+  const far=p.total?(done.endsWith(unit)?done.slice(0,-unit.length):done)+' of '+all:'';
+  if(p.waiting) return (far&&p.completed<p.total?far+'. ':'')+p.status;
+  if(!far||p.completed>=p.total||!/^Downloading/.test(p.status)) return p.status;
+  return [far,p.stalled?'waiting for the connection':p.rate?fmtSize(p.rate)+'/s':'',p.stalled?'':mbLeft(p.eta)].filter(Boolean).join(' \u00b7 ');
 }
+function mbShort(p){ return p.waiting?'Waiting':p.total?mbPercent(p)+'%':'Starting'; }
 function mbUpdateProgress(){
   for(const p of mb.pulls){
     if(p.state!=='running') continue;
@@ -6987,8 +8848,8 @@ function mbUpdateProgress(){
       if(mbKey(el.dataset.model)!==mbKey(p.model)) return;
       const bar=el.querySelector('i'); if(bar) bar.style.width=pct+'%';
       el.setAttribute('aria-valuenow',pct);
-      el.classList.toggle('indeterminate',!p.total);
-      const label=el.querySelector('b'); if(label) label.textContent=p.total?pct+'%':'Starting';
+      el.classList.toggle('indeterminate',!p.total&&!p.waiting);
+      const label=el.querySelector('b'); if(label) label.textContent=mbShort(p);
       const meta=el.closest('.mb-dl')?.querySelector('.mb-dl-meta');
       if(meta&&meta.textContent!==text) meta.textContent=text;
     });
@@ -6997,14 +8858,28 @@ function mbUpdateProgress(){
 // Outside the window, downloads show on the sidebar's Models button and in the model menu. The badge
 // was a bare "1", which said that something was going on and not how far it was.
 function mbPaintPulls(){
-  const running=mb.pulls.filter(p=>p.state==='running'), ready=mb.pulls.find(p=>p.state==='done'&&!p.warning);
+  const running=mb.pulls.filter(p=>p.state==='running'), ready=mb.pulls.find(p=>p.state==='done'&&!p.warning), failed=mb.pulls.find(p=>p.state==='error'||p.warning);
   const total=running.reduce((a,p)=>a+p.total,0), pct=total?Math.floor(running.reduce((a,p)=>a+p.completed,0)/total*100)+'%':'';
-  const one=running.length===1?'Downloading '+modelTitle(running[0].model):running.length?'Downloading '+running.length+' models':ready?modelTitle(ready.model)+' is ready to use':'';
+  const is=p=>modelTitle(p.model);
+  const one=running.length===1?(running[0].waiting?is(running[0])+' waits to go on':'Downloading '+is(running[0])):running.length?'Downloading '+running.length+' models'
+    :failed?is(failed)+(failed.warning?' can’t run here':' wasn’t downloaded'):ready?is(ready)+' is ready to use':'';
   const text=one&&running.length&&pct?one+' \u00b7 '+pct:one, badge=$('#sidebarPullBadge'), strip=$('#mmPulls');
-  const short=running.length?pct||'\u2026':ready?'Ready':'';
+  const short=running.length?pct||'\u2026':failed?(failed.warning?'Can’t run':'Failed'):ready?'Ready':'';
   badge.classList.toggle('hidden',!short); if(badge.textContent!==short) badge.textContent=short;
+  if(state.settings&&!state.settings.model) paintModelState();
   $('#sidebarModelsBtn').title=text;
   strip.classList.toggle('hidden',!text); if(strip.textContent!==text) strip.textContent=text;
+}
+// Somebody lets a download run over night and finds that Windows restarted. The only word about it was
+// in the Models window. It is said once for each start of the app; the button in the sidebar keeps
+// saying "Failed" until it is dismissed there or tried again.
+function mbTellInterrupted(){
+  const rows=mb.pulls.filter(p=>p.interrupted&&p.state==='error');
+  if(!rows.length||!state.bootReady||mbIsOpen()||$('#firstModel')) return; // the first screen shows it
+  const start=String([..._gatewayToken].reduce((sum,c)=>(sum*31+c.charCodeAt(0))|0,7)); // a new key each start; not the key itself
+  try{ if(localStorage.getItem('cagentic_told_interrupted')===start) return; localStorage.setItem('cagentic_told_interrupted',start); }catch(e){}
+  if(rows.length>1) toast(rows.length+' downloads didn’t finish, because Cagentic was closed.',true,{label:'Show',run:()=>openModels()});
+  else toast(modelTitle(rows[0].model)+' didn’t finish downloading, because Cagentic was closed.',true,{label:'Try again',run:()=>mbStartPull(rows[0].model,rows[0].label)});
 }
 function mbRenderDownloads(){
   const box=$('#mbDownloads'); if(!box) return;
@@ -7013,38 +8888,47 @@ function mbRenderDownloads(){
   mbDraw(box,mb.pulls.map(mbDownloadRow).join(''));
   mbBindDownloads(box);
   // The first screen follows the same download, and so does what the message box says.
-  drawFirstModel(); if(!state.settings?.model){ syncModelNeed(); renderQueue(); }
+  if(state.settings?.model) drawFirstModel(); else { syncModelNeed(); renderQueue(); }
+}
+// The addresses in a reason are links, and "its page" is the model's: people were sent to a page
+// without being told which.
+function mbReason(text,model){
+  const link=(to,words)=>'<a class="mb-linkbtn" href="'+esc(to)+'" target="_blank" rel="noopener noreferrer">'+words+'</a>';
+  const hub=/^(?:hf\.co|huggingface\.co)\/([^/:]+\/[^/:]+)/i.exec(model), html=esc(text).replace(/\b(?:huggingface\.co|ollama\.com)\/[\w/-]+/g,at=>link('https://'+at,at));
+  return hub?html.replace(/\bits page\b/i,words=>link('https://huggingface.co/'+hub[1],words)):html;
 }
 function mbDownloadRow(p){
   const running=p.state==='running', name=modelTitle(p.model), of='="'+esc(p.model)+'" aria-label="';
-  const button=(act,text,cls='')=>'<button class="mb-btn'+cls+'" type="button" data-'+act+of+esc(text+' '+name)+'"'+(act==='pull'?' data-label="'+esc(name)+'"'+(p.blocked?' data-blocked':''):'')+'>'+text+'</button>';
+  const button=(act,text,cls='',says=text)=>'<button class="mb-btn'+cls+'" type="button" data-'+act+of+esc(says+' '+name)+'"'+(act==='pull'?' data-label="'+esc(name)+'"'+(p.blocked?' data-blocked':''):'')+'>'+text+'</button>';
   // Downloaded, but Ollama can't start it (a model newer than its llama.cpp): say why and offer
-  // Delete, rather than a button whose first reply would fail.
-  const action=running?button('cancel','Cancel',' quiet'):p.state==='done'?(p.warning?button('delete','Delete'):mbUseButton(p.model,'Start using it',true))
-    :p.blocked?button('pull','Download anyway'):p.can_retry===false?'':button('pull','Try again');
+  // Delete, rather than a button whose first reply would fail. While that is being found out, a minute
+  // with a big model, it is installed: too late to cancel, and good to use.
+  // One that waits for Ollama needs that, and goes on by itself then: "Try now" could do nothing.
+  const wait=p.ollama==='stopped'?ollamaAway(p.problem).button('mb-btn primary'):button('pull','Try now');
+  const action=running?(p.stopping?'':p.usable?mbUseButton(p.model,'Use now',true):(p.waiting?wait:'')+button('cancel','Cancel',' quiet')):p.state==='done'?(p.warning?button('delete','Delete'):mbUseButton(p.model,'Start using it',true))
+    :p.state==='cancelled'?(mbInstalledRow(p.model)?button('delete','Delete'):''):p.blocked?button('pull','Download anyway'):p.can_retry===false?button('find','Pick another','','Pick another instead of'):button('pull','Try again');
   return '<div class="mb-dl mb-dl-'+esc(p.state)+(p.warning?' mb-dl-warn':'')+'" data-row="'+esc(p.model)+'"><div class="mb-dl-top"><span class="mb-dl-name" title="'+esc(p.model)+'">'+esc(name)+'</span>'+
-    '<span class="mb-dl-meta">'+esc(running?mbProgress(p):p.state==='error'?(p.error||p.status):(p.warning||p.status))+'</span>'+
+    '<span class="mb-dl-meta">'+(running?esc(mbProgress(p)):mbReason(p.state==='error'?(p.error||p.status):(p.warning||p.status),p.model))+'</span>'+
     '<span class="mb-dl-actions">'+action+(running?'':'<button class="icon-btn mb-dl-x" type="button" data-dismiss'+of+'Dismiss '+esc(name)+'" title="Dismiss"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>')+'</span></div>'+
-    (running?'<div class="mb-bar'+(p.total?'':' indeterminate')+'" data-model="'+esc(p.model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+mbPercent(p)+'" aria-label="'+esc(name)+'"><i style="width:'+mbPercent(p)+'%"></i></div>':'')+
+    (running?'<div class="mb-bar'+(p.total||p.waiting?'':' indeterminate')+'" data-model="'+esc(p.model)+'" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+mbPercent(p)+'" aria-label="'+esc(name)+'"><i style="width:'+mbPercent(p)+'%"></i></div>':'')+
     // The exact words, for searching or a bug report; the sentence above is for reading.
     (p.state==='error'&&p.detail?'<details class="mb-dl-raw"><summary>Technical details</summary><code>'+esc(p.detail)+'</code></details>':'')+'</div>';
 }
 function mbBindDownloads(box){
   box.querySelectorAll('[data-cancel]').forEach(b=>b.onclick=()=>mbCancel(b.dataset.cancel));
   box.querySelectorAll('[data-dismiss]').forEach(b=>b.onclick=()=>mbDismiss(b.dataset.dismiss));
+  box.querySelectorAll('[data-find]').forEach(b=>b.onclick=()=>findModel(b.dataset.find,true));
   mbBindActions(box);
 }
 // Cancelling deletes what has arrived, so past a gigabyte it takes a second yes.
 function mbCancel(model){
   const p=mbPull(model), name=modelTitle(model);
-  const stop=async()=>{ try{ mbTakePulls((await api('/api/models/pull/cancel',{model})).pulls); }catch(e){ mbToast(mbWhy(e),true); } };
+  const stop=()=>{ mb.stoppedAt=Date.now(); mbPress(model,{stop:true},'/api/models/pull/cancel',{model}); };
   if(!p||p.completed<1e9){ stop(); return; }
   showConfirm(fmtSize(p.completed)+' has arrived so far. Stopping deletes it, and a new download starts from the beginning.',stop,
     {title:'Stop downloading '+name+'?',ok:'Stop download',cancel:'Keep downloading'});
 }
-async function mbDismiss(model){
-  try{ mbTakePulls((await api('/api/models/pull/dismiss',{model})).pulls); }catch(e){}
-}
+function mbDismiss(model){ mbPress(model,{gone:true},'/api/models/pull/dismiss',{model}); }
 
 // -- wiring --
 $('#modelsClose').onclick=closeModels;
@@ -7080,21 +8964,28 @@ $('#mbSearch').addEventListener('input',e=>{
   if(pasted) mbSearchNow('paste');
   else mb.searchTimer=setTimeout(mbSearchNow, mb.tab==='hf'?350:80);
 });
+// As in the menu: wherever one clicked last, what is typed looks for a model.
+$('#modelsModal').addEventListener('keydown',e=>{
+  if(mb.tab!=='recommended'&&!inUse(e.target,FIELDS)&&typesText(e)) $('#mbSearch').focus();
+});
 $('#mbSearch').addEventListener('keydown',e=>{
   if(e.key==='Escape') e.preventDefault(); // the browser would empty the box on the way out
   if(e.key==='Enter'&&!e.isComposing&&(mb.tab==='hf'||mb.tab==='library')){ e.preventDefault(); mbSearchNow('enter'); return; }
-  if(e.key==='ArrowDown'){ const first=$('#mbList .mb-row, #mbList button'); if(first){ e.preventDefault(); first.focus(); } }
+  // Installed has a hidden button above its rows, and rows that aren't buttons: neither takes the focus.
+  if(e.key==='ArrowDown'){ const row=$('#mbList [data-row]'), other=$('#mbList .mb-empty button'); if(row||other) e.preventDefault(); if(row) mbIntoRow(row); else if(other) other.focus(); }
 });
+function mbIntoRow(row,dots){
+  ((dots&&row.querySelector('.mb-dots'))||(row.tagName!=='BUTTON'&&row.querySelector('button:not(.hidden)'))||row).focus();
+}
+// How far a key goes in a list of models.
+const LIST_KEYS={ArrowDown:1,ArrowUp:-1,PageDown:7,PageUp:-7,End:1e6,Home:-1e6};
 // Up and down move from row to row. In a row of buttons they stay on the same one.
 $('#mbList').addEventListener('keydown',e=>{
-  if(e.key!=='ArrowDown'&&e.key!=='ArrowUp') return;
+  const by=LIST_KEYS[e.key]; if(!by) return;
   const rows=[...$('#mbList').querySelectorAll('[data-row]')], row=document.activeElement.closest('[data-row]'), at=rows.indexOf(row);
   if(at<0) return; e.preventDefault();
   if(e.key==='ArrowUp'&&at===0){ $('#mbSearch').focus(); return; }
-  const next=rows[Math.min(rows.length-1,at+(e.key==='ArrowDown'?1:-1))], buttons=r=>[...r.querySelectorAll('button:not(.hidden)')];
-  if(next.tagName==='BUTTON'){ next.focus(); return; }
-  const cls=document.activeElement.classList.contains('mb-dots')?next.querySelector('.mb-dots'):null;
-  (cls||buttons(next)[0]||next).focus();
+  mbIntoRow(rows[Math.max(0,Math.min(rows.length-1,at+by))],document.activeElement.classList.contains('mb-dots'));
 });
 $('#mbSort').addEventListener('change',e=>{ mb.sort=e.target.value; mb.selected=null; $('#modelsModal .mb-card').classList.remove('mb-show-detail'); mbSearchHf(); });
 $('#mbOrder').addEventListener('change',e=>{ mb.order=e.target.value; mbShowInstalled(); });

@@ -146,9 +146,11 @@ class _Client:
     def __init__(self, *replies) -> None:
         self.replies = list(replies)
         self.requests: list[list[dict]] = []
+        self.options: list[dict] = []
 
     def chat_stream_assembled(self, *, model, messages, tools=None, options=None):
         self.requests.append(json.loads(json.dumps(messages)))
+        self.options.append(dict(options or {}))
         reply = self.replies.pop(0)
         calls = [p for k, p in reply if k == "call"]
         for kind, piece in reply:
@@ -291,6 +293,99 @@ def test_a_model_that_never_answers_is_reported_and_not_asked_forever(home) -> N
     # Saved with the reply, so it is still there when the chat is opened again.
     assert events[-1].data["ending"]["text"] == engine_module.NO_ANSWER
     assert engine.messages[-1]["ending"] == events[-1].data["ending"]
+
+
+# What a real Qwen3.5 0.8B went on writing about three office laptops, thirty times, until somebody
+# pressed Stop.
+ROUND = (
+    "Without knowing the specific product, I can't determine which is the best offer.\n\n"
+    "Actually, I should just give a general answer.\n\nLet me provide a brief answer about office "
+    "equipment pricing.\n\nBased on typical office equipment pricing, a 2130 euro laptop would be "
+    "expensive, a 1890 euro laptop would be reasonable.\n\n"
+)
+
+
+def test_thoughts_that_go_round_in_circles_are_noticed() -> None:
+    start = "The user asks about three offers. Let me look at each of them.\n\n"
+    text = start + ROUND * 40
+    seen = next(n for n in range(len(text)) if reasoning.in_circles(text[:n]))
+    # Soon, and not before it is sure.
+    assert 3000 <= seen - len(start) <= 3000 + 2 * len(ROUND)
+    longer = "".join(f"Now offer {n}. {ROUND}" for n in "ABCD")
+    text = start + longer * 9
+    seen = next(n for n in range(len(text)) if reasoning.in_circles(text[:n]))
+    assert 3 * len(longer) <= seen - len(start) <= 4 * len(longer)
+    assert reasoning.in_circles(start + "Wait, " * 2000)
+    assert reasoning.in_circles(start + "\n" * 5000)
+
+
+@pytest.mark.parametrize(
+    "thoughts",
+    [
+        "",
+        "Let me see.",
+        ROUND * 3,
+        "".join(f"Now offer {n}. {ROUND}" for n in "ABCD") * 2,  # a draft, and the same again
+        "| 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |\n" * 30,  # an empty board
+        "-" * 400,
+        "".join(f"Line {n}: that is {n * n}.\n" for n in range(900)),
+        "".join(f"{ROUND}So offer {n} is out.\n" for n in range(20)),  # it does get further
+    ],
+)
+def test_thoughts_that_only_repeat_a_little_are_left_alone(thoughts) -> None:
+    assert not any(reasoning.in_circles(thoughts[:n]) for n in range(0, len(thoughts) + 1, 7))
+
+
+def test_a_model_that_thinks_in_circles_is_asked_for_its_answer(home) -> None:
+    """A small model did this until its context was full, for minutes, and nothing could be seen of
+    it but the word "Thinking"."""
+    first = [("thinking", "Three offers. "), *[("thinking", ROUND)] * 400, ("delta", "Never.")]
+    engine = _engine(home, first, [("delta", "The second one.")])
+    events = list(engine.submit_message("which of these is the best?"))
+    assert [e.data["text"] for e in events if e.kind == "assistant"] == ["The second one."]
+    assert events[-1].kind == "done" and "ending" not in events[-1].data
+    # Stopped after some rounds. They stay with the chat, the way they were on the screen.
+    thought, _answer = _screen(events)
+    assert 3000 < len(thought) < 6000
+    assert engine.messages[-2]["thinking"] == thought.strip()
+    # The second request says so, wants no more of them, and doesn't show them to the model.
+    _first, second = engine.client.requests
+    assert "over and over" in second[-1]["content"]
+    assert "2130 euro" not in json.dumps(second)
+    assert [o.get("think") for o in engine.client.options] == [None, False]
+    assert any("over and over" in e.data["text"] for e in events if e.kind == "warn")
+
+
+def test_the_speed_under_the_reply_leaves_the_circles_out(home, monkeypatch) -> None:
+    """Nobody told how many tokens they were, so a model that writes 45 a second showed 12."""
+    now = [100.0]
+    monkeypatch.setattr(engine_module.time, "monotonic", lambda: now[0])
+    engine = _engine(
+        home, [("thinking", ROUND)] * 400, [("delta", "The second "), ("delta", "one.")]
+    )
+    for event in engine.submit_message("which of these is the best?"):
+        now[0] += 5 if event.kind == "thinking" else 0
+    assert "write_ms" not in engine.messages[-1]["stats"]
+
+
+def test_the_rest_of_that_reply_goes_without_thoughts_and_the_next_one_with(home) -> None:
+    """The real one looked something up first, and would have gone round again after that."""
+    look = ("call", ("list_dir", {"path": "."}))
+    circles = [("thinking", ROUND)] * 400
+    engine = _engine(home, circles, [look], [("delta", "Two files.")], [("delta", "Yes.")])
+    list(engine.submit_message("what is here?"))
+    list(engine.submit_message("sure?"))
+    assert [o.get("think") for o in engine.client.options] == [None, False, False, None]
+
+
+def test_a_model_that_only_thinks_in_circles_is_reported(home) -> None:
+    circles = [("thinking", ROUND)] * 400
+    engine = _engine(home, circles, circles)
+    events = list(engine.submit_message("hello"))
+    assert len(engine.client.requests) == 2
+    ending = events[-1].data["ending"]
+    assert ending["how"] == "failed"
+    assert "over and over" in ending["text"] and "Turn thinking off" in ending["text"]
 
 
 # -- what is saved --------------------------------------------------------------------------------
