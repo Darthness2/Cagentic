@@ -668,10 +668,29 @@ def two_names(app: App) -> None:
     look(any(k == "delta" for _, k, _ in seen), f"the other name still answers: {ending(seen)}")
 
 
+def ollama_says(lines: int = 40) -> str:
+    """The end of Ollama's own log."""
+    log = WORK / "ollama.log"
+    if WINDOWS:
+        log = Path(os.environ.get("LOCALAPPDATA", "")) / "Ollama" / "server.log"
+    elif MAC:
+        log = Path.home() / ".ollama" / "logs" / "server.log"
+    try:
+        return "\n".join(log.read_text("utf-8", "replace").splitlines()[-lines:])
+    except OSError as exc:
+        return f"no log: {exc}"
+
+
 def the_terminal(app: App) -> None:
     for args in (["--doctor", "--json"], ["-p", "Say hello in one word.", "--json"]):
         began = time.monotonic()
-        done = run(sys.executable, "-m", "cagentic", *args, timeout=400)
+        try:
+            done = run(sys.executable, "-m", "cagentic", *args, timeout=150)
+        except subprocess.TimeoutExpired as exc:
+            # The tiny model writes "Hello, Hello, …" without end about once in 500 answers.
+            look(False, f"cagentic {' '.join(args)} goes on: {exc.stdout!r} {exc.stderr!r}")
+            say(ollama_says())
+            continue
         try:
             json.loads(done.stdout)
             fine = True
