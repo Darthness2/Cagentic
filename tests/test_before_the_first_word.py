@@ -16,6 +16,7 @@ import select
 import socket
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -79,6 +80,7 @@ class FakeOllama:
         self.later_calls: list[list[dict]] = []  # and what it does after that, step by step
         self.work_calls: list[list[dict]] = []  # the same for a routine or a helper, step by step
         self.one_at_a_time = False  # as the real one, which has several requests wait in line
+        self.gone_for: Callable[[dict], bool] = lambda _body: False  # who finds no model any more
         self.line: list[threading.Event] = []
         fake = self
 
@@ -184,7 +186,7 @@ class FakeOllama:
                         self.answer({"error": {"message": "no"}}, 400)
                     return None
                 known = fake.models.get(model)
-                if known is None:
+                if known is None or fake.gone_for(body):
                     return self.answer({"error": f"model '{model}' not found"}, 404)
                 if self.path == "/api/show":
                     info = {"general.architecture": "x", "x.context_length": known["context"]}

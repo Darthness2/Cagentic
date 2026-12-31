@@ -528,7 +528,11 @@ def cli(monkeypatch):
     monkeypatch.setattr(magnitude, "alive", lambda _url: True)
     monkeypatch.setattr(magnitude.subprocess, "run", run)
     monkeypatch.setattr(magnitude.subprocess, "Popen", start)
-    monkeypatch.setattr(magnitude.Engine, "FRESH", 0.0)  # tests change what it says at any time
+    # Tests change what it says at any time, so no answer is kept: not for a while, and not for as long
+    # as the last look took, which can be a tick of Windows' clock, 16 ms.
+    monkeypatch.setattr(magnitude.Engine, "FRESH", 0.0)
+    no_time = property(lambda _self: 0.0, lambda _self, _took: None)
+    monkeypatch.setattr(magnitude.Engine, "_took", no_time, raising=False)
     return fake
 
 

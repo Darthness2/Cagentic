@@ -377,8 +377,9 @@ class ModelMemory:
                 ).start()
             # Only to tell which came first. Python 3.12's monotonic clock moves in steps of 16 ms
             # on Windows, so two loads could have been asked for at the same time.
-            op["asked"] = time.perf_counter()
-            op["told"] = time.monotonic()  # and this to compare it with a look
+            with self._lock:  # not in the middle of `status`, which goes by it more than once
+                op["asked"] = time.perf_counter()
+                op["told"] = time.monotonic()  # and this to compare it with a look
             try:
                 self._client().load(op["model"], op["call"])
                 return

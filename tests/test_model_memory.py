@@ -921,6 +921,25 @@ def test_a_load_does_not_wait_for_the_list_of_models() -> None:
     memory.unload("big")
 
 
+def test_a_load_that_begins_while_the_list_is_made_is_no_error(monkeypatch) -> None:
+    # The answer to a click on Load is the list, and Ollama could be asked while that was being made.
+    # The page then said that something went wrong, over a model that was loading.
+    fake = FakeOllama()
+    fake.gate.clear()
+    memory, blank = ModelMemory(lambda: fake), model_memory.blank_row
+
+    def slowly(model: str) -> dict:
+        until = time.monotonic() + 0.3
+        while not fake.asked and time.monotonic() < until:
+            time.sleep(0.01)
+        return blank(model)
+
+    monkeypatch.setattr(model_memory, "blank_row", slowly)
+    memory.load("a")
+    assert [m["state"] for m in memory.status()["models"]] == ["loading"]
+    fake.gate.set()
+
+
 def test_a_load_says_how_big_the_model_is_and_what_it_waits_for() -> None:
     # "Loading qwen3.5:35b (24 GB), 40 s so far" instead of "Loading into memory" for minutes.
     fake, room = FakeOllama(), threading.Event()
