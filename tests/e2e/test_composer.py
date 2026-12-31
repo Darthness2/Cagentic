@@ -348,17 +348,28 @@ def test_a_message_stopped_while_it_waited_stays_in_the_chat(page, app):
     assert until(lambda: saved(gw)[2:4] == ["quiet", "slow after stop"])
 
 
-def test_stop_never_sends_the_waiting_message(page):
+@pytest.mark.parametrize("on_its_way", [False, True], ids=["reply-begun", "message-on-its-way"])
+def test_stop_never_sends_the_waiting_message(page, on_its_way):
     # The page told the gateway first and let go of the reply after that. A reply that ended by
-    # itself in between sent the waiting message, and Stop then cut off its answer.
+    # itself in between sent the waiting message, and Stop then cut off its answer. It still did
+    # when Stop was pressed before the gateway had said that it has the message.
     say(page, "hello")
+    page.evaluate(
+        "hold => { const f = window.fetch; window.fetch = async (u, o) => {"
+        " if (String(u).includes('/api/abort')) await new Promise(r => setTimeout(r, 2500));"
+        " const got = await f(u, o);"
+        " if (hold && u === '/api/chat') { hold = false;"
+        " await new Promise(r => { window.letItIn = r; }); }"
+        " return got; }; }",
+        on_its_way,
+    )
     start(page, "quiet")
     say(page, "waiting", wait=False)
-    page.evaluate(
-        "() => { const f = window.fetch; window.fetch = (u, o) => String(u).includes('/api/abort')"
-        " ? new Promise(r => setTimeout(() => r(f(u, o)), 2500)) : f(u, o); }"
-    )
+    if on_its_way:
+        assert until(lambda: page.evaluate("!!window.letItIn"))
     page.click("#stopBtn")
+    if on_its_way:
+        page.evaluate("letItIn()")
     assert until(lambda: not busy(page))
     time.sleep(0.5)
     assert page.input_value("#input") == "waiting"
@@ -931,7 +942,8 @@ def test_after_a_restart_the_page_says_to_reload(page, app):
     page.evaluate("setBootReady(true)")
     page.fill("#input", "still there?")
     page.press("#input", "Enter")
-    page.click(".note-row.err button:has-text('Reload')")
+    with page.expect_navigation():
+        page.click(".note-row.err button:has-text('Reload')")
     page.wait_for_selector("#input:enabled")
     # Kept with the chat it was written in.
     page.evaluate(f"loadChat('{gw.session['id']}')")
@@ -947,7 +959,8 @@ def test_a_refused_message_is_not_lost_with_the_page(page, app):
     page.evaluate("() => { Response.prototype.json = () => new Promise(() => {}); }")
     page.fill("#input", "Is it still raining?")
     page.press("#input", "Enter")
-    page.click(".note-row.err button:has-text('Reload')")
+    with page.expect_navigation():
+        page.click(".note-row.err button:has-text('Reload')")
     page.wait_for_selector("#input:enabled")
     assert until(lambda: page.input_value("#input") == "Is it still raining?")
 

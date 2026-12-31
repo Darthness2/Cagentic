@@ -546,6 +546,20 @@ def test_a_message_that_is_sent_and_left_at_once_is_answered(app, model, window)
     assert page.input_value("#input") == "" and page.locator(".j-empty").count() == 1
 
 
+@pytest.mark.parametrize("late", [0, 2], ids=["soon", "late"])
+def test_a_chat_that_was_left_at_once_is_in_the_list(app, model, window, late):
+    # The message got there after the new chat had been made, and its reply was done before the page
+    # looked: "No chats yet".
+    page, on_its_way = window(), []
+    page.route("**/api/chat", lambda route: on_its_way.append(route))
+    model.go("tale one")
+    send_and_leave(page, "tale one")
+    page.wait_for_timeout(late * 1000)
+    on_its_way[0].continue_()
+    until(lambda: page.locator("#sessionList .ci-title").all_inner_texts(), ["tale one"])
+    until(lambda: mark(page, "tale one"), "New reply")
+
+
 def test_a_deleted_chat_takes_only_its_own_reply_and_leaves_an_empty_one(app, model, window):
     page = window()
     for title in ("tale one", "tale two", "tale three"):

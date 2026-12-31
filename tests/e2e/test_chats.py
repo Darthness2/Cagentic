@@ -520,6 +520,7 @@ def test_a_name_keeps_its_signs(app, window):
     page.keyboard.type("C# and parse_args")
     page.keyboard.press("Enter")
     until(lambda: listed(page), ["C# and parse_args"])
+    until(lambda: app.session["title"], "C# and parse_args")
     assert page.inner_text("#conversationTitle") == "C# and parse_args"
     page.click("#conversationTitle")
     assert page.input_value(".name-field") == "C# and parse_args"

@@ -167,6 +167,14 @@ def send(pg, text: str) -> None:
     pg.press("#input", "Enter")
 
 
+def until(check, seconds: float = 10.0) -> None:
+    """Wait for `check()` (the page's policy blocks wait_for_function)."""
+    end = time.monotonic() + seconds
+    while not check() and time.monotonic() < end:
+        time.sleep(0.05)
+    assert check()
+
+
 def test_the_page_loads_and_a_reply_streams_back(page):
     pg, errors = page
     send(pg, "hi there")
@@ -444,8 +452,8 @@ def test_a_cloud_key_leads_to_a_model_or_says_what_is_wrong_with_it(page, app, m
     pg.keyboard.press("Enter")
     pg.wait_for_selector("#settingsModal", state="hidden")
     pg.click("#modelMenu:not(.hidden) [role=option]:has-text('GPT-5.5')")
-    pg.wait_for_selector("#msName:has-text('GPT-5.5')")
-    assert gw.get_settings()["model"] == "openai:gpt-5.5"
+    pg.wait_for_selector("#msName:has-text('GPT-5.5')")  # at the click, and then the gateway hears
+    until(lambda: gw.get_settings()["model"] == "openai:gpt-5.5")
     pg.wait_for_selector(".j-empty-title:has-text('What should we work on')")
     assert errors == []
 
@@ -792,6 +800,7 @@ def test_a_model_bigger_than_the_card_works_like_any_other(app, page, monkeypatc
 
     pg.click("#mbTabInstalled")
     listed = pg.locator(".mb-installed", has_text="Big <b>70B A3B")
+    until(lambda: pg.evaluate("mem.big"))  # the page has heard of the new program
     listed.locator("[data-dots]").click()
     pg.click("#ctxMenu >> text=Load into memory")
     sync_api.expect(listed.locator("[data-mem]")).to_have_text("Unload")

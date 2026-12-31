@@ -2102,7 +2102,7 @@ async function streamEdit(idx,text,edit){
     const taken=chosen&&response.ok&&response.body, no=taken||!chosen?{}:await response.json().catch(()=>({}));
     const why=taken||!chosen?'':String(no.error||'')||'This message can\u2019t be sent again.';
     if(live!==mine){   // stopped, or the chat was left, while it was on its way
-      if(taken) ctrl.abort(); else if(edit) await notSent(shown,text,{},why);
+      if(taken) goOnAlone(ctrl); else if(edit) await notSent(shown,text,{},why);
       return;
     }
     if(!taken){   // refused, so the chat is as it was, or as another window has left it (409)
@@ -3014,6 +3014,8 @@ function leaveReply(){
 }
 // Not while the message is on its way: hanging up could be faster than the message.
 function hangUp(){ if(_abortCtrl&&!live.sending) _abortCtrl.abort(); }
+// The message has got there after its chat was left. Only now can the list know of the chat.
+function goOnAlone(ctrl){ ctrl.abort(); _chatLeft=true; watchChats(); }
 function takeEvent(ev){
   // What was there before this page was is put together at once, as a saved chat is.
   const old=ev.n<=live.old;
@@ -3039,6 +3041,7 @@ function watchSilence(){
 // Draws the reply until it is over, and tells how it went. Without a *response* it asks for one.
 async function followReply(response, ctrl){
   const mine=live, out={ok:true,errorText:'',refused:false,undone:false};
+  if(mine.stopping) ctrl.abort();   // Stop was pressed while the message was on its way: it hears the end itself
   for(let tries=0;;){
     try{
       if(!response) response=await fetch('/api/chat/events?chat='+encodeURIComponent(mine.chat)+'&reply='+encodeURIComponent(mine.id)+'&after='+mine.seen,{signal:ctrl.signal});
@@ -4327,9 +4330,9 @@ function changeWaiting({chat,id},change){
 async function lookAtChats(){
   _chatLeft=false;
   let marks; try{ marks=(await api('/api/chats/marks',undefined,8000)).marks; }catch(e){ _chatsTimer=setTimeout(lookAtChats,10000); return; }
-  // One that was left with its first message has just joined the list; one that is done has another
-  // name and another place in it.
-  let changed=Object.keys(marks).some(id=>id!==state.currentId&&goesOn(marks[id])&&!state.chats.some(c=>c.id===id));
+  // One that was left with its first message has just joined the list, and may be done by now; one
+  // that is done has another name and another place in it.
+  let changed=Object.keys(marks).some(id=>id!==state.currentId&&marks[id]!=='helping'&&!state.chats.some(c=>c.id===id));
   state.chats.forEach(c=>{
     const was=c.mark; c.mark=marks[c.id]||'';
     if(c.id!==state.currentId&&was!==c.mark&&turns(was)&&!goesOn(c.mark)) changed=true;
@@ -6112,7 +6115,7 @@ async function send(text,presentation={}){
   mine.sending=false; _underway.delete(mine.id);
   const taken=!!(res&&res.ok&&res.body), why=chosen?no.error||'Cagentic isn\u2019t responding.':'';
   if(live!==mine){   // stopped, or the chat was left, while the message was on its way
-    if(taken) ctrl.abort(); else await notSent(shown,text,presentation,why);
+    if(taken) goOnAlone(ctrl); else await notSent(shown,text,presentation,why);
     return;
   }
   if(!taken){

@@ -241,7 +241,7 @@ def dialog(browser: tuple[Any, int]) -> Iterator[Dialog]:
     page.set_default_timeout(5000)
     models = Dialog(page)
     page.goto(f"http://127.0.0.1:{port}/")
-    page.wait_for_selector("#sidebarModelsBtn:not([disabled])")
+    page.wait_for_selector("#input:enabled")  # by then it has its settings, too
     yield models
     for held in models.held.values():  # none of these may reach the gateway the next test uses
         for route, _ in held:
