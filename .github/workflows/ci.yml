@@ -12,6 +12,13 @@ on:
   pull_request:
   workflow_dispatch:
 
+# A new push to a pull request ends the checks of the push before it. They all ran to their end, and the
+# few Mac machines there are tested commits that nobody was waiting for. Main, tags and runs started by
+# hand have a group of their own each, so nothing ever ends those.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # Lint and types are platform- and version-independent, so they run once
   # rather than once per matrix cell. mypy is pinned to python_version 3.10 in
