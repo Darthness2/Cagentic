@@ -654,6 +654,10 @@ def test_january_said_in_december_is_the_next_one():
         ("2026-09-01", "2026-09-01 09:00"),  # nearer than the next one
         ("2027-01-05", "2027-01-05 09:00"),
         ("2024-12-26", "2024-12-26 09:00"),
+        # Today, in the afternoon. A reminder for it was refused as long over, and on the last day
+        # of the year the test of the card failed from nine o'clock on.
+        ("25 dec 2025", "2026-12-25 18:27"),
+        ("2025-12-25 15:00", "2025-12-25 15:00"),
     ):
         moment = when.parse(said, NOW)
         assert moment is not None
