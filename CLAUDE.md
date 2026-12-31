@@ -471,7 +471,10 @@ Windows for `localhost`.
 (`/api/models/pull`, `/pulls`, `/load`, `/unload`, `/delete`), one download bar, one menu group.
 A name starting with `magnitude:` is what tells them apart; there are no `/api/magnitude` routes and
 no tab of its own, and none should come back. `engine_for()` picks the engine when a download is
-offered: Magnitude only for mixture-of-experts models Ollama would run badly. `Downloads` and
+offered: Magnitude only for mixture-of-experts models Ollama would run badly, and for everything its
+makers put out themselves (`magnitudedev` on Hugging Face, and any file in their EQ1 to EQ8 formats,
+which nothing else opens). `magnitude_builds.py` knows those versions and why one would take them
+(`reasons`); it may only say what is true on this computer or was measured, with the source. `Downloads` and
 `Memory` give Magnitude the same surface as `PullManager` and `ModelMemory`. Magnitude is installed
 as the first step of the first download that needs it, after a yes (`needs_setup`). A model it
 refuses goes to Ollama if that can run it. It also lists the files in Ollama's folder; those copies
@@ -485,6 +488,8 @@ Ollama stays the default for everything else. Chat uses its OpenAI-style HTTP AP
 `127.0.0.1:10100`; downloads, loads and the model list go through `magnitude models … --json`,
 because the HTTP API has no public route for them. Rules that matter:
 
+- Only a file in its own format asks for an update of an older Magnitude (`needs`, after a yes);
+  `Engine._update` waits until ours is idle and never ends somebody else's.
 - Nothing is installed without a click, and the version is pinned (`TESTED_VERSION`): it is 0.3.x
   with near-daily releases. Retest chat, a tool call and `simplify()` before raising it.
 - We stop only the `magnitude serve` this process started. Listing models never starts it;

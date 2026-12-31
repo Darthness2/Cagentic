@@ -2033,9 +2033,23 @@ kbd {
 .mb-quant-text { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .mb-quant-name code { font: var(--fs-sm) var(--code); color: var(--text); overflow-wrap: anywhere; }
 .mb-quant.lead .mb-quant-name code { font-weight: 500; font-size: 14px; }
+.mb-quant-hint { margin-left: var(--s-2); font: var(--fs-xs) var(--ui); color: var(--text-dim); }
 .mb-quant-size { font: var(--fs-sm) var(--ui); color: var(--text-2); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
 .mb-quant-action { display: flex; justify-content: flex-end; }
 .mb-eyebrow { font: 500 var(--fs-xs) var(--ui); color: var(--text-2); }
+/* Why one would take Magnitude's version, and the way to it from everybody else's. */
+.mb-why ul { margin: 0; padding: 0; list-style: none; display: grid; gap: var(--s-3); }
+.mb-why li { display: flex; gap: var(--s-3); align-items: flex-start; max-width: 68ch; }
+.mb-why .ico { flex: none; margin-top: 2px; color: var(--text-2); }
+.mb-why strong, .mb-magnitude strong { display: block; font: 500 var(--fs-sm)/1.5 var(--ui); color: var(--text); }
+.mb-why li span, .mb-magnitude-text span { font: var(--fs-xs)/1.55 var(--ui); color: var(--text-2); }
+.mb-magnitude {
+  width: 100%; display: flex; align-items: center; gap: var(--s-3); padding: var(--s-3) var(--s-3) var(--s-3) var(--s-4);
+  background: var(--surface); border: 1px solid var(--border-h); border-radius: var(--r-card); text-align: left;
+  font: inherit; color: var(--text-2); cursor: pointer;
+}
+.mb-magnitude:hover { border-color: var(--text-dim); }
+.mb-magnitude-text { flex: 1; min-width: 0; }
 .mb-fold {
   display: inline-flex; align-items: center; gap: 6px; min-height: 36px; margin: var(--s-3) 0 var(--s-1); padding: 0 var(--s-2) 0 0;
   background: none; border: 0; border-radius: var(--r-control); color: var(--text-2); font: 500 var(--fs-sm) var(--ui); cursor: pointer;
@@ -2075,7 +2089,7 @@ kbd {
 .mb-pick.lead h4 { font-size: var(--fs-lg); }
 .mb-pick p { margin: 0 0 var(--s-3); flex: 1; font: var(--fs-sm)/1.5 var(--ui); color: var(--text-2); max-width: 68ch; }
 .mb-linkbtn { background: none; border: 0; padding: 0; font: inherit; color: var(--text); text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
-.mb-linkbtn:focus-visible, .mb-variant:focus-visible, .mb-fold:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.mb-linkbtn:focus-visible, .mb-magnitude:focus-visible, .mb-variant:focus-visible, .mb-fold:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 .mb-btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 32px;
@@ -2097,6 +2111,7 @@ kbd {
 .mb-inline-progress b { position: relative; display: flex; height: 100%; align-items: center; justify-content: center; font: 500 var(--fs-sm) var(--ui); color: var(--text); font-variant-numeric: tabular-nums; }
 
 .mb-intro { margin: clamp(var(--s-5), 16vh, 140px) auto 0; max-width: 34ch; text-align: center; font: var(--fs-sm)/1.6 var(--ui); color: var(--text-dim); }
+.mb-intro + .mb-intro { margin-top: var(--s-5); }
 .mb-empty { display: flex; flex-direction: column; align-items: center; text-align: center; gap: var(--s-2); padding: var(--s-7) var(--s-4); }
 .mb-empty strong { color: var(--text); font: 600 var(--fs-sm) var(--ui); }
 .mb-empty p { margin: 0; max-width: 40ch; font: var(--fs-sm)/1.55 var(--ui); color: var(--text-2); overflow-wrap: anywhere; }

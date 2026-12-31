@@ -32,6 +32,9 @@ MEDIUM = "qwen3:0.6b"  # 523 MB, long enough to be cancelled half way
 HUB = "hf.co/bartowski/SmolLM2-135M-Instruct-GGUF:Q4_K_M"  # 105 MB
 BIG = "magnitude:hf:LiquidAI/LFM2.5-350M-GGUF/LFM2.5-350M-Q4_K_M.gguf"  # 229 MB
 BIG_TOO = "magnitude:hf:LiquidAI/LFM2.5-350M-GGUF/LFM2.5-350M-F16.gguf"  # 711 MB
+ITS_OWN = (
+    "magnitude:hf:magnitudedev/Muse-Glimmer-1.5-30B-Magnitude/EQ2/Muse-Glimmer-1.5-30B-EQ2.gguf"
+)
 WORK = Path(os.environ.get("DRIVE_WORK") or tempfile.mkdtemp(prefix="cagentic-real-"))
 SURPRISES: list[str] = []
 BEGAN = time.monotonic()
@@ -757,6 +760,34 @@ def the_second_engine(app: App) -> None:
     )
 
 
+def an_older_second_engine(app: App) -> None:
+    """Somebody has the Magnitude that Cagentic 0.7.1 installed. A file in its own format needs the
+    newer one, and Windows can't replace a program that is running."""
+    from cagentic import magnitude
+
+    wait(lambda: not processes("magnitude"), 60)
+    newest, magnitude.TESTED_VERSION = magnitude.TESTED_VERSION, "0.3.51"
+    try:
+        magnitude.engine._awaited.append(lambda: True)
+        magnitude.engine._install()
+    finally:
+        magnitude.TESTED_VERSION = newest
+        magnitude.engine._awaited.clear()
+    look(magnitude.outdated(), "an older Magnitude is installed")
+    app.ask("/api/models/load", {"model": BIG})  # with a model in memory, so its files are in use
+    wait(lambda: app.loaded().get(BIG, {}).get("state") in ("loaded", "error"), 300)
+    look(bool(processes("magnitude")), f"and runs: {processes('magnitude')}")
+    _, answer, _ = app.ask("/api/models/pull", {"model": ITS_OWN})
+    look(answer.get("update") is True, f"its own format asks for an update: {list(answer)}")
+    began = time.monotonic()
+    app.ask("/api/models/pull", {"model": ITS_OWN, "setup": True})
+    # 9 GB, so only until it comes. A computer that is too small for it is told so instead.
+    row = app.follow(ITS_OWN, lambda row: row.get("completed", 0) > 0, timeout=900)
+    look(not magnitude.outdated(), f"updated in {time.monotonic() - began:.0f} s: {row}")
+    app.ask("/api/models/pull/cancel", {"model": ITS_OWN})
+    look("doesn't support" not in str(row), "and the newer one knows the format")
+
+
 def the_end(app: App) -> None:
     app.ask("/api/model", {"model": SMALL})
     app.chat("Say hello in one word.")
@@ -797,7 +828,7 @@ def main(part: str = "") -> None:
         the_password_is_entered()
         have_ollama()
         steps = (first_model, in_and_out, stopping, ollama_dies, half_a_model, deleting, two_names)
-        for what in (*steps, the_terminal, the_second_engine, the_end):
+        for what in (*steps, the_terminal, the_second_engine, an_older_second_engine, the_end):
             step(what)
 
     def results() -> None:

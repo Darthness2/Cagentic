@@ -8883,10 +8883,10 @@ function mbShowFiles(repo){
   const info=mb.files[repo], box=$('#mbQuants'); if(!info||!box) return;
   const mine=mbMine((mb.group||{}).identity), isMine=q=>!!mine&&mbKey(q.model)===mbKey(mine.name);
   const rows=(info.quants||[]).map(q=>({model:q.model,name:q.label,size:q.size,fit:info.unsupported?'':q.fit,note:q.fit_note,
-    wanted:mbIsWanted(q),best:q.model===info.recommended&&!info.unsupported,mine:isMine(q),cant:q.downloadable===false&&!mbInstalledSet().has(mbKey(q.model))}));
+    hint:q.hint,wanted:mbIsWanted(q),best:q.model===info.recommended&&!info.unsupported,mine:isMine(q),cant:q.downloadable===false&&!mbInstalledSet().has(mbKey(q.model))}));
   if(mine&&!rows.some(r=>r.mine)) rows.push({model:mine.name,name:(modelParts(mine.name).owner&&modelParts(mine.name).build)||mine.name,size:mine.size,fit:mine.fit,note:mine.fit_note,mine:true,from:mbFrom(mine)});
   mbRenderChoices(box,rows,
-    {warn:info.unsupported,sizes:'Smaller files are quicker and less exact. Bigger ones answer more like the original.',
+    {warn:info.unsupported,why:info.unsupported?'':mbReasons(info.why),sizes:'Smaller files are quicker and less exact. Bigger ones answer more like the original.',
      none:'Nothing here can be downloaded: there is no complete GGUF file.'+(mbGroupRepos(mb.group).length>1?' Try the same model from others, below.':'')});
 }
 // What there is to download of one model. The choice made for this computer stands on top with the
@@ -8901,7 +8901,7 @@ function mbRenderChoices(box,rows,o){
   const size=r=>r.size?(r.about?'about ':'')+fmtSize(r.size):'';
   const row=(r,lead)=>'<div class="mb-quant'+(lead?' lead':'')+'" data-row="'+esc(r.model)+'"><div class="mb-quant-text">'+
       (lead?'<span class="mb-eyebrow">'+(r===wanted?'The one you asked for':r.from?'You have it from '+esc(r.from):r.mine?'On this computer':r.fit==='slow'?'The smallest that keeps its quality':'Recommended for this computer')+'</span>':'')+
-      '<span class="mb-quant-name"><code>'+esc(r.name)+'</code></span></div>'+
+      '<span class="mb-quant-name"><code>'+esc(r.name)+'</code>'+(r.hint?'<span class="mb-quant-hint">'+esc(r.hint)+'</span>':'')+'</span></div>'+
       '<span class="mb-quant-fit">'+mbFit(r.fit,r.note)+'</span><span class="mb-quant-size">'+esc(size(r))+'</span>'+
       '<span class="mb-quant-action">'+(r.cant?'<span class="mb-state-pill" title="These files don’t add up to one model.">Incomplete</span>'
         :mbActionButton(r.model,{primary:lead&&r===top[0]&&(r===wanted||r.fit!=='slow'),fit:r.fit,blocked:!!o.warn,size:size(r),note:r.note}))+'</span></div>';
@@ -8912,6 +8912,7 @@ function mbRenderChoices(box,rows,o){
   // Why the best there is isn't good was only in a tooltip.
   const slow=top.length&&top[0].fit==='slow'&&top[0].note;
   if(top.length) html+='<div class="mb-quants">'+top.map(r=>row(r,true)).join('')+'</div>'+(slow?'<p class="mb-footnote">'+esc(slow)+'.</p>':'');
+  html+=o.why||'';
   if(rest.length&&can.length) html+=(top.length?'<button class="mb-fold" type="button" data-fold aria-expanded="'+!!open+'"><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg>'+(rest.length===1?'One other size':rest.length+' other sizes')+'</button>':'')+
     '<div class="mb-others'+(open?'':' hidden')+'"><div class="mb-quants">'+rest.map(r=>row(r,false)).join('')+'</div>'+(o.sizes&&rows.length>1?'<p class="mb-footnote">'+esc(o.sizes)+'</p>':'')+'</div>';
   mbDraw(box,html);
@@ -8930,7 +8931,34 @@ function mbFindRepo(rows,id){
   return null;
 }
 function mbHfIntro(){
-  return '<p class="mb-intro">Choose a model to see what it needs. Cagentic picks the file that suits this computer.</p>';
+  return '<p class="mb-intro">Choose a model to see what it needs. Cagentic picks the file that suits this computer.</p>'+
+    '<p class="mb-intro">Magnitude makes its own versions of some models, built to be quicker on a computer like yours. <button class="mb-linkbtn" type="button" data-magnitude>Show Magnitude’s versions</button></p>';
+}
+// -- Magnitude's own versions --
+// They looked like any other upload in the list, and why one would take them stood nowhere. The
+// reasons come with the files (`magnitude_builds.reasons`), so they are about this computer.
+const MB_REASON_ICONS={fits:'cube',helper:'gauge',quality:'check'};
+function mbReasons(why){
+  if(!(why||[]).length) return '';
+  return '<section class="mb-why"><h4 class="mb-section">Why Magnitude’s version</h4><ul>'+why.map(r=>
+    '<li><svg class="ico" aria-hidden="true"><use href="#i-'+(MB_REASON_ICONS[r.kind]||'check')+'"/></svg><div><strong>'+esc(r.title)+'</strong><span>'+esc(r.text)+'</span></div></li>').join('')+'</ul></section>';
+}
+// The one of a group to show: in its own format if there is one, which is the newer kind.
+function mbMagnitudes(group){
+  const own=mbGroupRepos(group).filter(m=>m.for_magnitude&&!m.cannot_chat&&m.fit!=='no'&&m.fit!=='none');
+  return own.find(m=>/-magnitude$/i.test(m.name))||own[0]||null;
+}
+// On the page of anybody else's upload of the same model: that there is this one, and what it is
+// better at. Its files are asked for, because a promise that isn't true here is worse than none.
+async function mbOfferMagnitude(group,shown){
+  const own=mbMagnitudes(group); if(!own||shown.for_magnitude) return;
+  const info=mb.files[own.id]||await api('/api/models/hf/files?repo='+encodeURIComponent(own.id)).catch(()=>null);
+  const box=$('#mbMagnitude'), best=info&&(info.quants||[]).find(q=>q.model===info.recommended);
+  if(!box||mb.selected!==shown.id||!best||info.unsupported||!(info.why||[]).length) return;
+  if(!mb.files[own.id]) mb.files[own.id]={...info,raw:JSON.stringify(info)};
+  box.innerHTML='<h4 class="mb-section">Magnitude’s version</h4><button class="mb-magnitude" type="button"><span class="mb-magnitude-text"><strong>'+esc(info.why.map(r=>r.title).join(' · '))+'</strong>'+
+    '<span>'+esc(info.why[0].text)+'</span></span><span class="mb-row-side">'+mbFit(best.fit,best.fit_note)+'<span>'+esc(best.label)+', '+fmtSize(best.size)+'</span></span><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg></button>';
+  box.firstElementChild.nextElementSibling.onclick=e=>mbOpenRepo(own,group,'',!e.detail);
 }
 // One row of the two search lists.
 function mbRow(r){
@@ -8950,7 +8978,7 @@ function mbRenderHfList(){
   if(mb.error){ mbFail(list,'Hugging Face couldn’t be searched',mb.error,mbSearchHf); return; }
   if(!mb.results.length){ list.innerHTML=mbEmpty('Nothing found','Try a shorter name, such as qwen, gemma or llama.'); return; }
   mbDraw(list,mb.results.map((m,i)=>mbRow({i,raw:m.id,title:mbRepoTitle(m),on:mbGroupHas(m,mb.selected),have:mbHaveRepo(m)||!!mbMine(m.identity),
-    line:[m.author,...mbCaps([m.vision?'vision':'',m.gated?'gated':''].filter(Boolean)),m.updated?'updated '+mbAgo(m.updated):''],
+    line:[m.author,!m.for_magnitude&&mbMagnitudes(m)?'also from Magnitude':'',...mbCaps([m.vision?'vision':'',m.gated?'gated':''].filter(Boolean)),m.updated?'updated '+mbAgo(m.updated):''],
     side:mbAgainst(m)+'<span title="'+mbCount(m.downloads)+' downloads"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>'+mbCount(m.downloads)+'</span>'})).join(''));
   list.querySelectorAll('.mb-row').forEach(b=>b.onclick=e=>mbOpenRepo(mb.results[+b.dataset.i],null,'',!e.detail));
 }
@@ -8959,7 +8987,7 @@ function mbGroupRepos(group){ return group?[group,...(group.variants||[])]:[]; }
 // A search row stands for every upload of one model. The others are listed under the files of
 // whichever one is open, so a particular quantizer's build is still two clicks away.
 function mbVariantsHtml(group,currentId){
-  const all=group?[group,...(group.variants||[])].filter(v=>v.id!==currentId):[], few=mb.more.has('uploads')?all.length:4;
+  const all=group?[group,...(group.variants||[])].filter(v=>v.id!==currentId).sort((a,b)=>!!b.for_magnitude-!!a.for_magnitude):[], few=mb.more.has('uploads')?all.length:4;
   if(!all.length) return '';
   return '<h4 class="mb-section">The same model from others</h4><div class="mb-variants">'+all.map((v,i)=>
     '<button class="mb-variant'+(i<few?'':' hidden')+'" type="button" data-variant="'+esc(v.id)+'" title="'+esc(v.id)+'"><span class="mb-variant-main"><span class="mb-variant-author">'+esc(v.author)+'</span><span class="mb-variant-name">'+esc(v.name.replace(/[-_.]gguf$/i,''))+'</span></span>'+
@@ -8983,14 +9011,14 @@ async function mbOpenRepo(m,group,want,byKey){
   const line=[m.author,m.downloads?mbCount(m.downloads)+' downloads':'',m.vision?'Sees pictures':'',ctx?(ctx>=1e6?Math.round(ctx/1048576)+'M':Math.round(ctx/1024)+'K')+' context':'',m.updated?'updated '+mbAgo(m.updated):''];
   box.innerHTML=mbHead(mbRepoTitle(m),m.id,mbLine(line),'https://huggingface.co/'+m.id,'Model page')+
     (m.gated?'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-lock"/></svg><span>Its makers ask you to accept their licence first. Do that on its page, and add this computer’s Ollama key to your Hugging Face account.</span></div>':'')+
-    '<div id="mbQuants">'+mbSkeleton(2)+'</div>'+mbVariantsHtml(group,m.id);
+    '<div id="mbQuants">'+mbSkeleton(2)+'</div><div id="mbMagnitude"></div>'+mbVariantsHtml(group,m.id);
   box.scrollTop=0;
   box.querySelector('.mb-back').onclick=mbBack;
   box.querySelectorAll('[data-variant]').forEach(b=>b.onclick=e=>mbOpenRepo(mbGroupRepos(group).find(x=>x.id===b.dataset.variant),group,'',!e.detail));
   box.querySelectorAll('[data-all]').forEach(b=>b.onclick=()=>{
     mb.more.add('uploads'); b.remove(); const more=box.querySelectorAll('.mb-variant.hidden'); more.forEach(v=>v.classList.remove('hidden')); more[0]?.focus();
   });
-  mbIfSlow($('#mbQuants')); mbLoadFiles(m.id);
+  mbIfSlow($('#mbQuants')); mbLoadFiles(m.id); mbOfferMagnitude(group,m);
 }
 // The files known from last time are shown at once and asked for again. Which engine a file goes to
 // and whether this Ollama can run it change with Ollama's version, with what is installed and with
@@ -9334,7 +9362,11 @@ async function mbStartPull(model,label,anyway,setup){
   const had=mbPull(model), kept=had&&had.waiting?{completed:had.completed,total:had.total,status:'Trying again…'}:{};
   const row={model,label:label||'',state:'running',status:'Starting download…',completed:0,total:0,error:'',warning:'',...kept};
   const r=await mbPress(model,{row},'/api/models/pull',{model,label,anyway:!!anyway,setup:!!setup});
-  if(r&&r.needs_setup) showConfirm('This model is too big to run the usual way, so it needs one more free program: Magnitude, open source, from magnitude.dev. Cagentic installs it once, for your account only, then downloads the model.',
+  if(r&&r.needs_setup&&r.update) showConfirm('Only a newer Magnitude can open this file. Cagentic updates it first, which takes a few minutes. The models you have stay.',
+    ()=>mbStartPull(model,label,anyway,true),{title:'Download '+(label||modelTitle(model))+'?',ok:'Update and download',danger:false});
+  else if(r&&r.needs_setup&&/^magnitude:hf:magnitudedev\//i.test(model)) showConfirm('This version is made for Magnitude, a free, open source program from magnitude.dev. Cagentic installs it once, for your account only, then downloads the model.',
+    ()=>mbStartPull(model,label,anyway,true),{title:'Download '+(label||modelTitle(model))+'?',ok:'Install and download',danger:false});
+  else if(r&&r.needs_setup) showConfirm('This model is too big to run the usual way, so it needs one more free program: Magnitude, open source, from magnitude.dev. Cagentic installs it once, for your account only, then downloads the model.',
     ()=>mbStartPull(model,label,anyway,true),{title:'Download '+(label||modelTitle(model))+'?',ok:'Install and download',danger:false});
 }
 // After choosing a model comes a message, so the dialog makes way for the composer, as the model menu
@@ -9399,6 +9431,10 @@ function mbToast(text,isErr){
 
 // The field's own clear button, in place of the browser's (which was the one
 // native-looking control in the dialog). It fires the same input event typing does.
+$('#mbDetail').addEventListener('click',e=>{
+  if(!e.target.closest('[data-magnitude]')) return;
+  const field=$('#mbSearch'); field.value='magnitudedev'; field.dispatchEvent(new Event('input',{bubbles:true})); field.focus();
+});
 $('#mbSearch').addEventListener('input',e=>$('#mbSearchClear').classList.toggle('hidden',!e.target.value));
 $('#mbSearchClear').onclick=()=>{
   const field=$('#mbSearch'); field.value=''; field.dispatchEvent(new Event('input',{bubbles:true})); field.focus();

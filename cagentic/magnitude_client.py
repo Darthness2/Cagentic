@@ -468,7 +468,10 @@ class MagnitudeClient(OpenAIClient):
         finished = False
         calls: dict[int, dict] = {}
         usage: dict = {}
-        with self._post(body, stream=True) as r:
+        from . import magnitude
+
+        # At work until the last word, not only the first: an update of Magnitude waits for it.
+        with magnitude.engine.at_work(), self._post(body, stream=True) as r:
             try:
                 for raw in r.iter_lines():
                     line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw

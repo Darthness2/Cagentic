@@ -22,6 +22,9 @@ The trades made here:
     something that already worked.
   * **Installing it is part of the first download that needs it**, after a yes on the page
     (`Gateway.start_pull`), rather than a screen of its own.
+  * **Magnitude's own builds are its own.** What its makers put out (`magnitude_builds`) goes to it
+    whatever kind of model it is: Ollama can't open half of them, and leaves out the helper that
+    makes the others quick.
   * **Its refusal isn't the end.** Whether a model fits is Magnitude's call and it only makes it
     when asked to download. If it says no and Ollama could run the model slowly, Ollama gets it.
 """
@@ -35,7 +38,15 @@ import time
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from . import hardware, magnitude, model_hub, ollama_support, pull_progress, pull_records
+from . import (
+    hardware,
+    magnitude,
+    magnitude_builds,
+    model_hub,
+    ollama_support,
+    pull_progress,
+    pull_records,
+)
 from .magnitude_client import PREFIX, MagnitudeClient, explain
 from .model_memory import ERROR_TTL, blank_row, seconds_left, turns
 from .ollama_client import OllamaClient, OllamaError, OllamaUnreachableError, model_key
@@ -95,8 +106,9 @@ def its_context(context: int, own: int = 0) -> int:
 
 
 # Of the formats that some version of Ollama can't open, those that Magnitude can (0.3.51 names
-# them). The usual ones, which every engine reads, are "".
-_READS = frozenset({"", "TQ1_0", "TQ2_0", "NVFP4", "FP8"})
+# them, and 0.3.60 its own). The usual ones, which every engine reads, are "".
+_ELASTIC = frozenset(f"EQ{bits}" for bits in range(1, 9))
+_READS = frozenset({"", "TQ1_0", "TQ2_0", "NVFP4", "FP8"}) | _ELASTIC
 
 
 def route_quants(
@@ -114,30 +126,57 @@ def route_quants(
     """
     installed = magnitude.executable() is not None
     known = {name.lower() for name in have}
+    own = magnitude_builds.is_ours(info["repo"])
     quants, swapped = [], {}
     for q in info["quants"]:
+        packed = ollama_support.format_of(q["model"])
+        # Its own runs with it, whatever kind of model it is. Nothing else opens an "EQ3".
+        its = packed in _ELASTIC or own and not hw.elsewhere
+        if its and q.get("downloadable", True):
+            model = {"name": info["repo"], "architecture": architecture, **about}
+            hint = magnitude_builds.hint(str(q.get("label") or ""))
+            q = {**q, **magnitude_builds.judged(hw, int(q["size"] or 0), **model), "hint": hint}
         spec = f"{PREFIX}hf:{info['repo']}/{sorted(q['files'])[0]}" if q.get("files") else ""
         mine = q["model"].lower() in known
         if spec and (
             spec.lower() in known
             or not mine
-            and spec not in refused
+            and (spec not in refused or packed in _ELASTIC)
             and q.get("downloadable", True)
-            # Magnitude looks for the other parts by the first one's name.
-            and not q.get("shared")
-            and ollama_support.format_of(q["model"]) in _READS
-            and engine_for(architecture, info["repo"], q["size"], hw, installed=installed, **about)
-            == "magnitude"
+            # Magnitude looks for the other parts by the first one's name, except for its own.
+            and (its or not q.get("shared"))
+            and packed in _READS
+            and (
+                its
+                or engine_for(
+                    architecture, info["repo"], q["size"], hw, installed=installed, **about
+                )
+                == "magnitude"
+            )
         ):
             swapped[q["model"]] = spec
             q = {**q, "model": spec}
-            if not q.get("unsupported"):
+            if not its and not q.get("unsupported"):  # its own were judged above
                 model = {"name": info["repo"], "architecture": architecture, **about}
                 model["context"] = its_context(model.get("context", hardware.DEFAULT_CONTEXT))
                 q |= hardware.verdict(hw, q["size"], **model)
         quants.append(q)
+    if own:  # the fit of its files has just changed, and with it which one suits
+        return {**info, "quants": quants, "recommended": model_hub.recommended(quants)}
     recommended = info.get("recommended") or ""
     return {**info, "quants": quants, "recommended": swapped.get(recommended, recommended)}
+
+
+def why_magnitude(info: dict, architecture: str, hw: hardware.Hardware, **about: Any) -> list[dict]:
+    """What is better about one of Magnitude's own builds here (`magnitude_builds.reasons`), for
+    `route_quants` output; empty for everybody else's, and when none of its files suits."""
+    if not magnitude_builds.is_ours(info["repo"]):
+        return []
+    file = next((q for q in info["quants"] if q["model"] == info["recommended"]), None)
+    if file is None or not is_big(file["model"]):
+        return []
+    model = {"name": info["repo"], "architecture": architecture, **about}
+    return magnitude_builds.reasons(info["repo"], file, hw, bool(info.get("helper")), **model)
 
 
 # Shown until Magnitude has measured this computer and has something of its own to suggest. Its own
@@ -472,8 +511,11 @@ class Downloads(model_hub.PullManager):
         return "cancelled"
 
     def _set_up(self, run: model_hub._Run) -> None:
-        engine = magnitude.engine
-        if magnitude.missing():
+        engine, needs = magnitude.engine, magnitude.needs(bare(run.model))
+        if needs == "update":
+            self._busy(run, "Updating Magnitude. This takes a few minutes…")
+            engine.install(lambda: not run.cancel.is_set(), update=True)
+        elif needs:
             self._busy(run, "Setting up Magnitude, once. This takes a few minutes…")
             engine.install(lambda: not run.cancel.is_set())
         elif not magnitude.alive(magnitude.base_url()):

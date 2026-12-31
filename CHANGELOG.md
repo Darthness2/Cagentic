@@ -6,6 +6,11 @@ publishes a release.
 
 ## Unreleased
 
+- **Magnitude's own versions of models are easy to find, and say why you would take them.** A search
+  for a model now includes the version made by Magnitude's own team (`magnitudedev`), its page says
+  what is better about it on your computer, and the page of every other upload points to it.
+- **Magnitude's small files (EQ1 to EQ8) can be downloaded and used.** They were offered with Ollama,
+  which can't open them. They need Magnitude 0.3.60; Cagentic asks before it updates an older one.
 - **Cards from more models are drawn.** Muse Glimmer marks them as `json`, and they stood there as code.
 - **"Too big for this computer" is no longer said of Magnitude's models because of a long context
   length** in Settings. That setting is Ollama's. The label now says so when it is the context

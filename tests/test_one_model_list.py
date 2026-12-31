@@ -82,8 +82,9 @@ class Engine:
         self.alive = True
         return True
 
-    def install(self, _wanted=None):
+    def install(self, _wanted=None, update=False):
         self.installed += 1
+        self.updated = update
         self.broken, self.alive = False, True  # the real one comes back only once it has started
 
     def follow(self, model):
@@ -1633,6 +1634,83 @@ def test_magnitudes_refusals_do_not_quote_its_command_line():
     assert str(error) == (
         "This model needs 184.4 GB more memory than this computer has. Try a smaller one."
     )
+
+
+# ------------------------------------------------------- Magnitude's own versions ----
+
+OWN = "magnitudedev/Muse-Glimmer-1.5-30B-Magnitude"
+OWN_EQ3 = f"magnitude:hf:{OWN}/EQ3/Muse-Glimmer-1.5-30B-EQ3.gguf"
+
+
+def glimmer(gateway, monkeypatch, repo=OWN, labels=(("EQ2", 7), ("EQ3", 10.45), ("EQ4", 20))):
+    """Not a mixture of experts, which is what went to Magnitude until now."""
+    unreadable(monkeypatch, "EQ2", "EQ3", "EQ4")
+    gateway._kinds = Latest(lambda: {"museglimmer": ""})
+    name = "Muse-Glimmer-1.5-30B"
+    about = {"pipeline_tag": "text-generation", "gguf": {"architecture": "museglimmer"}}
+    about |= {"tags": ["gguf", "dflash"], "id": repo}
+    on_the_hub(monkeypatch, about, *((f"{q}/{name}-{q}.gguf", size) for q, size in labels))
+    return gateway.hub_files(repo)
+
+
+def test_magnitudes_own_files_go_to_magnitude_and_say_why(gateway, roomy, monkeypatch):
+    # They were offered with Ollama, which can't open them, and looked like anybody's upload.
+    info = glimmer(gateway, monkeypatch)
+    assert all(local_models.is_big(q["model"]) for q in info["quants"])
+    assert info["recommended"] == OWN_EQ3 and not info.get("unsupported")
+    files = {q["label"]: q for q in info["quants"]}
+    assert files["EQ3"]["fit"] == "good" and files["EQ4"]["fit"] != "good"
+    assert files["EQ3"]["hint"] == "3-bit"
+    assert not any(q.get("unsupported") for q in info["quants"])
+    assert [r["kind"] for r in info["why"]] == ["fits", "helper", "quality"]
+    told = " ".join(r["text"] for r in info["why"])
+    assert "92% of the time" in told and "managed 90%" in told
+    model_hub.clear_cache()
+
+
+def test_ollamas_context_length_does_not_make_magnitudes_file_slow(gateway, roomy, monkeypatch):
+    # At 1024K "it needs about 69 GB". Magnitude never hears of that setting.
+    monkeypatch.setattr(gateway, "_computer", lambda: (hardware.detect(), 1024 * 1024))
+    files = {q["label"]: q for q in glimmer(gateway, monkeypatch)["quants"]}
+    assert files["EQ3"]["fit"] == "good"
+    model_hub.clear_cache()
+
+
+def test_only_magnitudes_own_versions_are_praised(gateway, roomy, monkeypatch):
+    info = glimmer(gateway, monkeypatch, "unsloth/Muse-Glimmer-1.5-30B-GGUF", (("Q4_K_M", 9),))
+    assert info["why"] == [] and not local_models.is_big(info["quants"][0]["model"])
+    model_hub.clear_cache()
+
+
+def test_nothing_is_promised_where_none_of_its_files_fits(gateway, monkeypatch):
+    small = hardware.Hardware(ram=4 * GB)
+    monkeypatch.setattr(hardware, "detect", lambda refresh=False: small)
+    info = glimmer(gateway, monkeypatch)
+    assert info["recommended"] == "" and info["why"] == []
+    model_hub.clear_cache()
+
+
+def test_an_older_magnitude_is_updated_only_after_a_yes(gateway, engine, monkeypatch):
+    monkeypatch.setattr(magnitude, "outdated", lambda: True)
+    result, status = gateway.start_pull(OWN_EQ3)
+    assert status == 200 and result["needs_setup"] is result["update"] is True
+    assert engine.installed == 0 and result["pulls"] == []
+    engine.shown = [row(id=OWN_EQ3.removeprefix("magnitude:"))]
+    gateway.start_pull(OWN_EQ3, setup=True)
+    until(lambda: gateway.list_pulls()[0]["state"] == "done")
+    assert engine.installed == 1 and engine.updated
+
+
+def test_every_other_model_does_without_an_update(gateway, engine, monkeypatch):
+    monkeypatch.setattr(magnitude, "outdated", lambda: True)
+    engine.shown = [row()]
+    assert "needs_setup" not in gateway.start_pull(BIG)[0]
+    pull(gateway, "done")
+    assert engine.installed == 0
+
+
+def test_a_file_only_magnitude_opens_never_goes_to_ollama(gateway):
+    assert gateway._pull_with_ollama(OWN_EQ3, "") is False
 
 
 def test_a_model_that_magnitude_runs_partly_from_the_disk_is_not_too_big(
