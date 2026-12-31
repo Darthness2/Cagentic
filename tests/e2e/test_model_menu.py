@@ -369,6 +369,27 @@ def test_the_model_reads_the_chat_while_you_write(gw, pg, ollama) -> None:
     assert [m["role"] for m in read[2]] == ["system", "user"]
 
 
+def test_what_is_typed_before_a_reply_has_ended_is_read_ahead_of_as_well(
+    gw, pg, ollama, monkeypatch
+) -> None:
+    # Only a key began it, and not while the reply was still being put away. On a slow computer that
+    # takes a moment, and then the message was written and nobody pressed a key any more.
+    end = Gateway._end_reply
+    monkeypatch.setattr(Gateway, "_end_reply", lambda *a: time.sleep(0.5) or end(*a))
+    ollama.load(QWEN)
+    pg.evaluate("memPoll()")
+    pg.fill("#input", "Hello")
+    pg.keyboard.press("Enter")
+    expect(pg.locator(".msg-row.assistant .msg-actions")).to_have_count(1)
+    before = len(ollama.read)
+    pg.type("#input", "And now?")
+    assert pg.evaluate("state.busy")
+    until(pg, "!state.busy")
+    pg.wait_for_timeout(400)
+    assert len(ollama.read) == before + 1
+    assert [m["role"] for m in ollama.read[-1]] == ["system", "user", "assistant", "user"]
+
+
 def test_a_message_sent_right_after_a_choice_is_for_the_model_just_chosen(
     gw, pg, ollama, monkeypatch
 ) -> None:

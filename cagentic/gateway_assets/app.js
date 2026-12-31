@@ -6024,6 +6024,9 @@ function finishTurn(announce=true, refresh=true){
   // `announce` is true only for a reply that completed normally.
   if(!announce) unqueue(true);
   else if(_queue.length){ setTimeout(sendWaiting,0); return; }
+  // The next message may have been typed by now, and only a key had the model begin on it. Not after a
+  // Stop: that may have been for the model that was being loaded.
+  else warmModel();
   if(refresh) refreshChats();
 }
 let _abortCtrl=null;
