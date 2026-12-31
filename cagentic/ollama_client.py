@@ -101,6 +101,28 @@ def memory_key(host: str, model: str, digest: str = "") -> str:
     return model_key(names_of(host, model, digest)[0])
 
 
+def _note_under_new_names(host: str, before: dict[str, tuple[str, str]]) -> None:
+    """Have what is noted of a model go on when its names have changed. *before*: `_LISTED` so far.
+
+    It is noted under the first of them, and that one may be new, or gone. The model counted as
+    another program's from then on, and stayed in memory when Cagentic quit.
+    """
+
+    def now(used: tuple[str, str]) -> tuple[str, str]:
+        return host, memory_key(host, used[1], before.get(used[1], ("", ""))[1])
+
+    def carry_over(noted: dict[tuple[str, str], Any]) -> None:
+        for used in [used for used in noted if used[0] == host and now(used) != used]:
+            noted.setdefault(now(used), noted.pop(used))
+
+    with _uses:
+        carry_over(_USES)
+        carry_over(_LAST_ASKED)
+        for used in [used for used in _STAYING if used[0] == host]:
+            _STAYING.discard(used)
+            _STAYING.add(now(used))
+
+
 def models_asked_for() -> list[tuple[str, str]]:
     """(server, model) of every model this run had Ollama load and hasn't freed since.
 
@@ -1245,7 +1267,9 @@ class OllamaClient:
         listed = {
             model_key(str(m["name"])): (str(m["name"]), str(m.get("digest") or "")) for m in rows
         }
-        _LISTED[host] = listed
+        before, _LISTED[host] = _LISTED.get(host, {}), listed
+        if before != listed:
+            _note_under_new_names(host, before)
         parents = {
             model_key(str(m["name"])): model_key(str(details.get("parent_model") or ""))
             for m in rows
@@ -1267,6 +1291,7 @@ class OllamaClient:
                 own = [p for p in own if p and p[0] in MEMORY_OPTIONS and p[0] != "num_ctx"]
                 if file:
                     _FILES[host, digest] = f"{file} {own}"
+            _note_under_new_names(host, listed)
 
         if new:
             threading.Thread(target=ask, name="cagentic-model-files", daemon=True).start()
