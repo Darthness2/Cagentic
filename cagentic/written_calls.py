@@ -103,12 +103,12 @@ class _Decoder(json.JSONDecoder):
 
     def raw_decode(self, s: str, idx: int = 0) -> tuple[Any, int]:
         try:
-            return super().raw_decode(s, idx)
-        except ValueError:
             try:
+                return super().raw_decode(s, idx)
+            except ValueError:
                 return _LOOSE.raw_decode(s, idx)
-            except RecursionError as err:  # hundreds of open brackets
-                raise ValueError(str(err)) from err
+        except RecursionError as err:  # hundreds of open brackets
+            raise ValueError(str(err)) from err
 
 
 def _string(text: str, at: int, strict: bool) -> tuple[str, int]:

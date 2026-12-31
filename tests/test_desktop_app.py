@@ -1986,9 +1986,12 @@ def test_the_tray_icon_lets_windows_end_and_the_app_finish(tmp_path, pystrays_wi
     assert saved == [True]
 
 
-def test_a_click_on_a_message_of_the_tray_icon_does_something(tmp_path, pystrays_windows_side):
+def test_a_click_on_a_message_of_the_tray_icon_does_something(
+    tmp_path, monkeypatch, pystrays_windows_side
+):
     from cagentic import desktop_background, desktop_windows
 
+    monkeypatch.setattr(sys, "platform", "win32")
     did: list[str] = []
     both = threading.Event()
     tray = desktop_background.Tray(tmp_path / "icon.png", lambda: did.append("open"), lambda: None)

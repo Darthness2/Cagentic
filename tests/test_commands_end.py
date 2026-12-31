@@ -247,6 +247,7 @@ def test_the_store_link_is_not_python(tmp_path, monkeypatch, there, name) -> Non
     monkeypatch.setattr(processes, "program", lambda asked: programs.get(asked))
     windows = SimpleNamespace(name="nt", environ=os.environ, path=os.path, pathsep=os.pathsep)
     monkeypatch.setattr(tools, "os", windows)
+    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(tools, "windows_posix_shell", lambda: None)
     assert tools.python_here() == name
     said = "Python was not found; run without arguments to install from the Microsoft Store"

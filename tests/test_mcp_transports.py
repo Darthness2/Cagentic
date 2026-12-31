@@ -606,7 +606,7 @@ def test_a_server_written_into_the_file_is_there_without_a_restart(tmp_path, mon
 
     def write(text: str) -> None:
         settings.config_path().write_text(text, encoding="utf-8")
-        loaded.stamp = 0  # two edits within the same tick of the file system's clock
+        loaded.stamps.clear()  # two edits within the same tick of the file system's clock
 
     write('{"mcpServers": {"a": {"command": "a"}, "b": {"command": "b"}}}')
     assert manager.names() == ["a", "b"] and manager.servers["a"] is first

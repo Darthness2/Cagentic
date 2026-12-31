@@ -226,9 +226,10 @@ def test_a_new_mac_has_no_python(monkeypatch):
     """Its python3 opens a window that offers Apple's developer tools, for every script tried."""
     from cagentic import processes, tools
 
-    monkeypatch.setattr(sys, "platform", "darwin")
     apples, folders = "/usr/bin/python3", set()
-    monkeypatch.setattr(tools.os.path, "isdir", lambda path: path in folders)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    isdir = SimpleNamespace(isdir=lambda path: path in folders)
+    monkeypatch.setattr(tools, "os", SimpleNamespace(name="posix", path=isdir))
     monkeypatch.setattr(processes, "program", lambda name: apples)
     assert tools.python_here() == ""
     assert "no Python on this Mac" in tools.shell_description()

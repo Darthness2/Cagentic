@@ -1035,7 +1035,7 @@ class Engine:
         """
         last = self._models.last()
         age = time.monotonic() - self.looked
-        if last.number <= self._outdated or age > max(self.FRESH, 1.5 * self._took):
+        if last.number <= self._outdated or age >= max(self.FRESH, 1.5 * self._took):
             return self._models.look(patience, after=self._outdated)
         return last
 
