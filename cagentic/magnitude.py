@@ -32,7 +32,6 @@ from __future__ import annotations
 
 import atexit
 import contextlib
-import functools
 import json
 import logging
 import os
@@ -148,8 +147,10 @@ def _numbers(text: str) -> tuple[int, ...]:
     return tuple(int(part) for part in found.groups()) if found else ()
 
 
-@functools.lru_cache(maxsize=4)
-def _version(command: str, _changed: float) -> tuple[int, ...]:
+def _version(command: str) -> tuple[int, ...]:
+    """What the installed one says. Asked each time: nothing about its file tells of an update. All
+    versions carry the same date, and on Windows a launcher that never changes stands before them.
+    """
     try:
         said = subprocess.run(  # noqa: S603 - a located binary, fixed arguments
             [command, "--version"],
@@ -167,13 +168,7 @@ def outdated() -> bool:
     """Is the installed Magnitude older than the version Cagentic installs? No where it can't say:
     then the engine itself refuses what it can't run."""
     command = executable()
-    if not command:
-        return False
-    try:
-        changed = os.stat(command).st_mtime  # an update puts another file there
-    except OSError:
-        return False
-    version = _version(command, changed)
+    version = _version(command) if command else ()
     return bool(version) and version < _numbers(TESTED_VERSION)
 
 
