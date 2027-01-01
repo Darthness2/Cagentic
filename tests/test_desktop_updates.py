@@ -978,15 +978,16 @@ def test_a_repeated_run_never_brings_back_an_old_release():
     assert -1 < attach.find("releases/latest") < upload
 
 
-def test_the_labels_start_workflows_without_running_a_pull_requests_code():
+def test_the_comments_start_workflows_without_running_a_pull_requests_code():
     """from-anywhere.yml holds a token that may start workflows, also when the pull request comes
-    from a stranger's fork: only the owner's labels count, and nothing of it is checked out or
+    from a stranger's fork: only the owner's comments count, and nothing of it is checked out or
     pasted into a script."""
     folder = ROOT / ".github" / "workflows"
     workflow = (folder / "from-anywhere.yml").read_text(encoding="utf-8")
     steps = [line for line in workflow.splitlines() if not line.lstrip().startswith("#")]
     assert not [line for line in steps if "uses:" in line]
-    assert "github.event.sender.login == github.repository_owner" in workflow
+    assert "github.event.comment.user.login == github.repository_owner" in workflow
+    assert "pull_request_target:" not in workflow, "GitHub stops it in public repositories"
     scripts = workflow.split("run: |")[1:]
     assert len(scripts) == 2
     for script in scripts:

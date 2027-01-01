@@ -1,28 +1,30 @@
 name: From anywhere
 
 # What used to need a computer that is signed in to GitHub. An agent in the cloud may open, merge and
-# label a pull request, but GitHub refuses it a workflow start and a re-run, so until January 2027
-# each of those went through Mete's PC. Now a label on a pull request does it, set by an agent or by
-# Mete on a phone:
+# comment on a pull request, but GitHub refuses it a workflow start and a re-run, so until January
+# 2027 each of those went through Mete's PC. Now a comment on a pull request does it, written by an
+# agent or by Mete on a phone. Its first line is one of these, and nothing else:
 #
-#   publish        on a merged pull request that raised the version: publish that version
-#   rerun          run what failed or was cancelled again: the pull request's checks, or after the
-#                  merge the checks on main and the publishing run
-#   real-engines   run the "Real engines" workflow on the pull request's branch
+#   /publish        on a merged pull request that raised the version: publish that version
+#   /rerun          run what failed or was cancelled again: the pull request's checks, or after the
+#                   merge the checks on main and the publishing run
+#   /real-engines   run the "Real engines" workflow on the pull request's branch
 #
-# The label goes away once it was read, so it can be set again. "publish" can't be taken back: it is
-# set after Mete said yes to that version, and merging alone never publishes.
+# A thumbs-up on the comment says that it was done, a thumbs-down that it wasn't (the run here says
+# why). "/publish" can't be taken back: it is written after Mete said yes to that version, and
+# merging alone never publishes.
 #
 # The second job needs nobody: GitHub is short of Macs and cancels a job that got none for 15
 # minutes, and a required check that never ran blocks the merge.
 #
-# pull_request_target and workflow_run take this file from main and may start workflows, also for a
-# pull request from a fork. So nothing here ever checks out or runs code of a pull request, and its
-# texts reach the shell as variables only.
+# issue_comment and workflow_run take this file from main and may start workflows, also for a pull
+# request from a fork. So only the owner's comments count, nothing here ever checks out or runs code of
+# a pull request, and its texts reach the shell as variables only. (It was labels at first. Those need
+# pull_request_target, which GitHub stops in public repositories since December 2, 2026.)
 
 on:
-  pull_request_target:
-    types: [labeled]
+  issue_comment:
+    types: [created]
   workflow_run:
     workflows: [CI, Desktop, Real engines]
     types: [completed]
@@ -30,35 +32,43 @@ on:
 permissions: {}
 
 jobs:
-  label:
+  comment:
     if: >-
-      github.event_name == 'pull_request_target'
-      && github.event.sender.login == github.repository_owner
-      && contains(fromJSON('["publish", "rerun", "real-engines"]'), github.event.label.name)
+      github.event_name == 'issue_comment'
+      && github.event.issue.pull_request
+      && github.event.comment.user.login == github.repository_owner
+      && startsWith(github.event.comment.body, '/')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       actions: write
       contents: read
       pull-requests: write
-    # One after the other, so that two "publish" can't both find that nothing is running yet.
+    # One after the other, so that two "/publish" can't both find that nothing is running yet.
     concurrency:
       group: from-anywhere
       cancel-in-progress: false
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
-      LABEL: ${{ github.event.label.name }}
-      NUMBER: ${{ github.event.pull_request.number }}
-      MERGED: ${{ github.event.pull_request.merged }}
-      BASE: ${{ github.event.pull_request.base.ref }}
-      HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-      HEAD_REF: ${{ github.event.pull_request.head.ref }}
-      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-      MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+      NUMBER: ${{ github.event.issue.number }}
+      BODY: ${{ github.event.comment.body }}
+      COMMENT: ${{ github.event.comment.id }}
     steps:
-      - name: Do what the label says
+      - name: Do what the comment says
         run: |
+          order=$(printf '%s\n' "$BODY" | head -n 1 | tr -d '\r' | sed 's/ *$//')
+          case "$order" in
+          /publish|/rerun|/real-engines) ;;
+          *) echo "Not for this workflow."; exit 0 ;;
+          esac
+          pull() { gh api "repos/$REPO/pulls/$NUMBER" -q "$1"; }
+          MERGED=$(pull .merged)
+          BASE=$(pull .base.ref)
+          HEAD_REPO=$(pull '.head.repo.full_name // ""')
+          HEAD_REF=$(pull .head.ref)
+          HEAD_SHA=$(pull .head.sha)
+          MERGE_SHA=$(pull '.merge_commit_sha // ""')
           stop() { echo "::error::$1"; exit 1; }
           version_at() {
             gh api "repos/$REPO/contents/cagentic/__init__.py?ref=$1" -H "Accept: application/vnd.github.raw" \
@@ -70,9 +80,9 @@ jobs:
               -q '.[] | select(.filename == "cagentic/__init__.py") | .patch' | grep -q '^+__version__ = '
           }
 
-          case "$LABEL" in
-          publish)
-            raised_the_version || stop "publish goes on a merged pull request that raised the version"
+          case "$order" in
+          /publish)
+            raised_the_version || stop "/publish goes on a merged pull request that raised the version"
             version=$(version_at "$MERGE_SHA")
             now=$(version_at main)
             [ -n "$version" ] && [ "$version" = "$now" ] \
@@ -83,7 +93,7 @@ jobs:
             gh workflow run desktop.yml --repo "$REPO" --ref main -f publish=true
             echo "Publishing $version: see Actions > Desktop"
             ;;
-          rerun)
+          /rerun)
             sha=$HEAD_SHA
             [ "$MERGED" = true ] && sha=$MERGE_SHA
             # Only the newest run of each workflow: an older one has been replaced.
@@ -105,7 +115,7 @@ jobs:
               echo "Again: https://github.com/$REPO/actions/runs/$run"
             done
             ;;
-          real-engines)
+          /real-engines)
             ref=main
             if [ "$MERGED" != true ]; then
               [ "$HEAD_REPO" = "$REPO" ] || stop "only for a branch of this repository"
@@ -115,9 +125,13 @@ jobs:
             echo "Started on $ref: see Actions > Real engines"
             ;;
           esac
-      - name: Take the label off again
-        if: always()
-        run: gh api -X DELETE "repos/$REPO/issues/$NUMBER/labels/$LABEL" > /dev/null
+          echo "done=yes" >> "$GITHUB_OUTPUT"
+        id: order
+      - name: Say on the comment whether it was done
+        if: always() && (steps.order.outputs.done == 'yes' || steps.order.outcome == 'failure')
+        env:
+          SIGN: ${{ steps.order.outputs.done == 'yes' && '+1' || '-1' }}
+        run: gh api -X POST "repos/$REPO/issues/comments/$COMMENT/reactions" -f content="$SIGN" > /dev/null
 
   no-machine:
     if: >-

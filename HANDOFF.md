@@ -31,11 +31,11 @@ No model, key or network is needed for that, nor for any test.
 | Use it in the terminal | `python run.py` (needs Ollama or a cloud key to answer) |
 | Use the desktop app | `python run.py --desktop` |
 | See the page in a browser without a model | the tests in `tests/e2e/`: they start the real page with a pretend model. Needs `pip install playwright`; `CAGENTIC_E2E_CHROMIUM` names a Chromium you already have |
-| Try real Ollama and Magnitude | the label `real-engines` on your pull request: it runs `tests/real/drive.py` on GitHub's Windows and Mac machines and downloads a few GB |
-| Run failed or cancelled checks again | the label `rerun` on the pull request |
-| Publish a release, after Mete said yes | the label `publish` on its merged pull request; the steps are in [packaging/release/README.md](packaging/release/README.md) |
+| Try real Ollama and Magnitude | the comment `/real-engines` on your pull request: it runs `tests/real/drive.py` on GitHub's Windows and Mac machines and downloads a few GB |
+| Run failed or cancelled checks again | the comment `/rerun` on the pull request |
+| Publish a release, after Mete said yes | the comment `/publish` on its merged pull request; the steps are in [packaging/release/README.md](packaging/release/README.md) |
 
-**None of this needs a computer of Mete's. Don't ask for one.** The labels are read by
+**None of this needs a computer of Mete's. Don't ask for one.** The comments are read by
 [from-anywhere.yml](.github/workflows/from-anywhere.yml), because GitHub refuses an agent in the cloud
 a workflow start and a re-run. The signing key is a secret of the repository, and only the publishing run
 uses it. What no cloud machine can show is under [Never tried for real](#never-tried-for-real):
@@ -137,7 +137,7 @@ The tests can't show these, so don't call them working, and say so if you get to
 
 - `main` is protected: pull requests only, and lint plus every system has to be green. GitHub is
   short of Macs, so a Mac job that was *cancelled* after 15 minutes without a machine isn't a
-  failure of yours. It is run again by itself, up to seven times; after that, the label `rerun`.
+  failure of yours. It is run again by itself, up to seven times; after that, the comment `/rerun`.
 - A new push to a pull request ends the checks of the push before it.
 - Windows' clock moves in steps of about 16 ms. Order things by a counter, never by time.
 - Ollama doesn't end a reply that fills the context; it drops the start of the chat and goes on.

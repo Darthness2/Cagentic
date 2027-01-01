@@ -6,8 +6,8 @@ name: Desktop
 # introduces (a data file left behind, a lazily imported module not collected) only show up in
 # the built app, never in the test suite.
 #
-# Publishing (packaging/release/README.md): the label "publish" on the merged pull request that raised
-# the version (from-anywhere.yml), or Actions > Desktop > Run workflow on main with "Publish" ticked,
+# Publishing (packaging/release/README.md): the comment "/publish" on the merged pull request that
+# raised the version (from-anywhere.yml), or Actions > Desktop > Run workflow on main with "Publish" ticked,
 # or push a v* tag. Either way the version comes from cagentic/__init__.py and
 # the release is v<version>. Unticked, a manual run is a test build: installers land as workflow
 # artifacts and nothing is published. The dispatch route is AnyGear's: it needs nobody's PC to push
