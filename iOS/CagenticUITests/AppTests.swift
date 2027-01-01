@@ -1,0 +1,120 @@
+import XCTest
+
+/// The app the way a finger uses it. The demo needs nothing; the others talk to a real gateway that
+/// `iOS/tests/gateway.py` started, over the encrypted way a phone takes.
+final class AppTests: XCTestCase {
+    private var app: XCUIApplication!
+
+    override func setUp() {
+        continueAfterFailure = false
+        app = XCUIApplication()
+        app.launchArguments = ["-fresh"]
+    }
+
+    private func see(_ element: XCUIElement, _ seconds: TimeInterval = 15, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssert(element.waitForExistence(timeout: seconds), "\(element) never came", file: file, line: line)
+    }
+
+    private func text(containing words: String) -> XCUIElement {
+        app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", words)).firstMatch
+    }
+
+    /// Written to a folder on the Mac; the workflow passes it on.
+    private func shot(_ name: String) {
+        guard let folder = ProcessInfo.processInfo.environment["CAGENTIC_SHOTS"], folder.hasPrefix("/") else { return }
+        Thread.sleep(forTimeInterval: 0.8)
+        let picture = XCUIScreen.main.screenshot().pngRepresentation
+        try? picture.write(to: URL(fileURLWithPath: folder).appendingPathComponent(name + ".png"))
+    }
+
+    private func send(_ words: String) {
+        let field = app.textFields["message"].exists ? app.textFields["message"] : app.textViews["message"]
+        see(field)
+        field.tap()
+        field.typeText(words)
+        app.buttons["Send"].tap()
+    }
+
+    func testTheDemo() {
+        app.launch()
+        see(app.buttons["Try the demo"])
+        shot("1-welcome")
+        app.buttons["Try the demo"].tap()
+        let idea = app.buttons["Tidy up my Downloads folder"]
+        see(idea)
+        shot("2-new-chat")
+        idea.tap()
+        see(app.buttons["allow"])
+        shot("3-approval")
+        Thread.sleep(forTimeInterval: 1)
+        app.buttons["allow"].tap()
+        see(text(containing: "21 pictures"), 30)
+        see(app.buttons["Answer again"], 30)
+        shot("4-reply")
+        app.navigationBars.buttons.firstMatch.tap()
+        see(app.buttons["New chat"])
+        shot("5-chats")
+        app.buttons["New chat"].tap()
+        see(app.buttons["Compare my last four weeks of running"])
+        app.buttons["Compare my last four weeks of running"].tap()
+        see(text(containing: "5:40 per km"), 30)
+        see(app.buttons["Answer again"], 30)
+        shot("6-chart")
+        app.buttons["model"].tap()
+        see(app.staticTexts["Demo model"])
+        shot("7-models")
+        app.buttons["Close"].firstMatch.tap()
+        app.navigationBars.buttons.firstMatch.tap()
+        see(app.buttons["Settings"])
+        app.buttons["Settings"].tap()
+        see(app.buttons["Leave the demo"])
+        shot("8-settings")
+        app.buttons["Leave the demo"].tap()
+        see(app.buttons["Connect your computer"])
+    }
+
+    func testARealComputer() throws {
+        let link = ProcessInfo.processInfo.environment["CAGENTIC_LINK"] ?? ""
+        try XCTSkipUnless(link.hasPrefix("cagentic://"), "no gateway was started")
+        app.launchEnvironment["CAGENTIC_LINK"] = link
+        app.launch()
+        see(app.alerts.buttons["Connect"])
+        app.alerts.buttons["Connect"].tap()
+        // iOS may ask about the local network; the simulator mostly doesn't.
+        let system = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        if system.alerts.buttons["Allow"].waitForExistence(timeout: 3) { system.alerts.buttons["Allow"].tap() }
+        see(app.buttons["model"], 40)
+
+        send("hi there")
+        see(text(containing: "Hello from the fake model."), 30)
+        see(app.buttons["Answer again"], 30)
+        shot("11-real-reply")
+
+        send("please write the file")
+        see(app.buttons["allow"], 30)
+        shot("12-real-approval")
+        Thread.sleep(forTimeInterval: 1)
+        app.buttons["allow"].tap()
+        see(text(containing: "Wrote hello.txt."), 30)
+
+        app.buttons["Answer again"].firstMatch.tap()
+        see(app.buttons["allow"], 30)
+        Thread.sleep(forTimeInterval: 1)
+        app.buttons["Don’t allow"].tap()
+        see(text(containing: "2 of 2"), 30)
+        shot("13-versions")
+
+        // Put away and opened again, it is still paired and has the chat.
+        app.terminate()
+        app.launchArguments = []
+        app.launchEnvironment = [:]
+        app.launch()
+        see(app.buttons["model"], 30)
+        app.navigationBars.buttons.firstMatch.tap()
+        let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Greeting the fake model")).firstMatch
+        see(row, 30)
+        shot("14-real-chats")
+        row.tap()
+        see(text(containing: "Hello from the fake model."), 30)
+    }
+}

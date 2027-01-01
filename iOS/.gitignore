@@ -1,0 +1,3 @@
+*.xcodeproj/
+build/
+Cagentic/Resources/Info.plist

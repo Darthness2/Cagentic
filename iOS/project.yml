@@ -1,0 +1,88 @@
+# The Xcode project is made from this (`xcodegen` in this folder) and isn't committed.
+name: Cagentic
+
+options:
+  bundleIdPrefix: com.cagentic
+  deploymentTarget:
+    iOS: "26.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+    SWIFT_APPROACHABLE_CONCURRENCY: YES
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    # Its own number: the app and the computer's program are updated separately.
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+
+targets:
+  Cagentic:
+    type: application
+    platform: iOS
+    sources: [Cagentic]
+    info:
+      path: Cagentic/Resources/Info.plist
+      properties:
+        CFBundleDisplayName: Cagentic
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSRequiresIPhoneOS: true
+        LSApplicationCategoryType: public.app-category.productivity
+        # Only the system's own TLS, and a hash to recognise a certificate.
+        ITSAppUsesNonExemptEncryption: false
+        UILaunchScreen: {UIColorName: LaunchBackground}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        CFBundleURLTypes:
+          - CFBundleURLName: com.cagentic.mobile.pair
+            CFBundleURLSchemes: [cagentic]
+        NSBonjourServices: [_cagentic._tcp]
+        NSLocalNetworkUsageDescription: Cagentic connects to your computer over your network.
+        NSCameraUsageDescription: To scan the code your computer shows, and to take photos for a message.
+        # A computer at home has no certificate that an authority signed, so iOS would refuse it. The
+        # app checks the certificate itself, against the fingerprint from the QR code
+        # (SecureLine.swift), and every address here is one of a private network or Tailscale's.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+          NSExceptionDomains:
+            10.0.0.0/8: {NSExceptionAllowsInsecureHTTPLoads: true}
+            100.64.0.0/10: {NSExceptionAllowsInsecureHTTPLoads: true}
+            127.0.0.0/8: {NSExceptionAllowsInsecureHTTPLoads: true}
+            169.254.0.0/16: {NSExceptionAllowsInsecureHTTPLoads: true}
+            172.16.0.0/12: {NSExceptionAllowsInsecureHTTPLoads: true}
+            192.168.0.0/16: {NSExceptionAllowsInsecureHTTPLoads: true}
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.cagentic.mobile
+        TARGETED_DEVICE_FAMILY: "1"
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+
+  CagenticTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [CagenticTests]
+    dependencies: [{target: Cagentic}]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.cagentic.mobile.tests
+        GENERATE_INFOPLIST_FILE: YES
+
+  CagenticUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [CagenticUITests]
+    dependencies: [{target: Cagentic}]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.cagentic.mobile.uitests
+        GENERATE_INFOPLIST_FILE: YES
+
+schemes:
+  Cagentic:
+    build: {targets: {Cagentic: all}}
+    test:
+      targets: [CagenticTests, CagenticUITests]
+    archive: {config: Release}

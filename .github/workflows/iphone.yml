@@ -1,0 +1,84 @@
+name: iPhone app
+
+# Builds the app and tries it in the simulator, the last part of it against a real gateway with a
+# scripted model. Its pictures are printed at the end of the log, for whoever can't open artifacts.
+on:
+  push:
+    branches: [main]
+    paths: ["iOS/**", "cagentic/phone_app.py", "cagentic/self_signed.py", ".github/workflows/iphone.yml"]
+  pull_request:
+    paths: ["iOS/**", "cagentic/phone_app.py", "cagentic/self_signed.py", ".github/workflows/iphone.yml"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Make the project
+        run: |
+          brew install --quiet xcodegen
+          cd iOS && xcodegen
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild -version
+          PHONE=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          found = [d for r in json.load(sys.stdin)["devices"].values() for d in r if d["name"].endswith("Pro Max")]
+          print(found[-1]["udid"])')
+          echo "PHONE=$PHONE" >> "$GITHUB_ENV"
+          (xcrun simctl boot "$PHONE" && xcrun simctl status_bar "$PHONE" override --time 9:41 \
+            --batteryState charged --batteryLevel 100 --wifiBars 3 --cellularBars 4) > /dev/null 2>&1 &
+          xcodebuild build-for-testing -project iOS/Cagentic.xcodeproj -scheme Cagentic -quiet \
+            -destination "id=$PHONE" -derivedDataPath build 2>&1 \
+            | grep -E "error|warning: |BUILD|\*\*" | sort -u | head -150
+      - name: Start a Cagentic on this Mac
+        run: |
+          python -m pip install --quiet -e .
+          # An address from Tailscale's range, because iOS has rules of its own for each range.
+          sudo ifconfig lo0 alias 100.64.7.7
+          nohup python iOS/tests/gateway.py "$RUNNER_TEMP/link" 100.64.7.7 > "$RUNNER_TEMP/gateway.log" 2>&1 &
+          for _ in $(seq 60); do [ -s "$RUNNER_TEMP/link" ] && exit 0; sleep 1; done
+          cat "$RUNNER_TEMP/gateway.log"; exit 1
+      - name: Test
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/shots"
+          export TEST_RUNNER_CAGENTIC_LINK="$(cat "$RUNNER_TEMP/link")" TEST_RUNNER_CAGENTIC_SHOTS="$RUNNER_TEMP/shots"
+          xcodebuild test-without-building -project iOS/Cagentic.xcodeproj -scheme Cagentic \
+            -destination "id=$PHONE" -derivedDataPath build -parallel-testing-enabled NO \
+            -resultBundlePath "$RUNNER_TEMP/result" 2>&1 | tee "$RUNNER_TEMP/test.log" \
+            | grep -E "error:|✘|Test Case.*(passed|failed|skipped)|Test run with|Executed|\*\*"
+      - name: What went wrong
+        if: failure()
+        run: |
+          tail -50 "$RUNNER_TEMP/gateway.log" || true
+          tail -60 "$RUNNER_TEMP/test.log" || true
+      - name: Pictures
+        if: always()
+        run: |
+          cd "$RUNNER_TEMP/shots" 2> /dev/null || exit 0
+          for shot in *.png; do
+            [ -e "$shot" ] || continue
+            sips -Z 1100 -s format jpeg -s formatOptions 60 "$shot" --out small.jpg > /dev/null
+            echo "PICTURE ${shot%.png} $(base64 -i small.jpg | tr -d '\n')"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: iphone-pictures
+          path: ${{ runner.temp }}/shots
+          if-no-files-found: ignore
