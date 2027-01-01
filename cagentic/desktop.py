@@ -50,7 +50,15 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlencode, urlparse
 
-from . import __version__, config, desktop_background, desktop_windows, processes, updater
+from . import (
+    __version__,
+    config,
+    desktop_background,
+    desktop_windows,
+    ollama_env,
+    processes,
+    updater,
+)
 from .browser import extension_origin
 
 _log = logging.getLogger("cagentic.desktop")
@@ -227,6 +235,7 @@ def start_ollama(command: list[str], host: str = "") -> Any:
     at = urlparse(host)
     if at.port not in (None, 11434) and not env.get("OLLAMA_HOST"):
         env["OLLAMA_HOST"] = at.netloc
+    ollama_env.hand_on(env)  # ours can be from before somebody changed it
     if sys.platform == "win32":
         # Its app looks for `ollama.exe` on the PATH and says nothing when it isn't there. A
         # Cagentic that was open when Ollama was installed hands on the PATH from before, so the

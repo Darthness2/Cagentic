@@ -1785,3 +1785,43 @@ def test_tab_reaches_everything_in_the_settings_and_stays_in_them(gw, pg):
     links = pg.locator("#stPane-about a[href]:visible")
     assert links.count() == 2
     assert {one.get_attribute("href") for one in links.all()} <= set(walked["about"])
+
+
+def test_the_context_memory_is_changed_after_a_yes_and_says_what_it_frees(gw, pg):
+    # Two variables in PowerShell and a restart by hand, until now. And "half the memory" promised
+    # 2 GB for a model where it is a quarter of one, so the number is the chosen model's own.
+    local = Local(pg)
+    shares, sent = {"q8_0": 0.53125, "q4_0": 0.28125}, []
+    local.tuning["context_memory"] = {"kind": "", "shares": shares, "why_not": ""}
+    local.tuning["limits"]["context_cost"] = {"token": 114688, "fixed": 0}
+
+    def change(route):
+        sent.append(route.request.post_data_json["kind"])
+        memory = {**local.tuning["context_memory"], "kind": sent[-1]}
+        local.tuning = {**local.tuning, "context_memory": memory}
+        route.fulfill(json=local.tuning)
+
+    pg.route("**/api/ollama/context-memory", change)
+    pg.evaluate("openSettings('tuning',{focus:'#tnKeep'})")
+    box, hint = pg.locator("#tnKeep"), pg.locator("#tnKeepHint")
+    until(lambda: "half frees about 1.8 GB" in hint.inner_text())
+    assert "32K of context" in hint.inner_text()
+    box.select_option("q8_0")
+    assert box.input_value() == "" and not sent, "not before somebody has said yes"
+    pg.click("#confirmCancel")
+    assert box.input_value() == "" and not sent
+    box.select_option("q4_0")
+    pg.click("#confirmOk")
+    until(lambda: box.input_value() == "q4_0" and sent == ["q4_0"])
+    assert "it frees about 2.7 GB" in hint.inner_text()
+    assert pg.inner_text("#tnChanged") == "1 changed"
+    # "Reset this page" means this, too.
+    pg.click("#tnReset")
+    assert "Ollama restarts" in pg.inner_text("#confirmMsg")
+    pg.click("#confirmOk")
+    until(lambda: box.input_value() == "" and sent == ["q4_0", ""])
+    # Where it can't be changed, the reason is there and the box is not.
+    local.tuning["context_memory"] = {"kind": "", "shares": shares, "why_not": "It runs elsewhere."}
+    pg.evaluate("tnLoadStatus()")
+    until(lambda: hint.inner_text().endswith("It runs elsewhere."))
+    assert box.is_disabled()

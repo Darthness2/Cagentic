@@ -512,6 +512,10 @@ of the same file, `cagentic-without-pictures:<digest>`. Only `OllamaClient` know
 into a request, `list_models_detailed` and `loaded_models` take it out again. Say how big a model is in
 memory with `loads_size(row)`, not `size`, and tell the client with `expect_pictures` before a reply loads.
 
+How much memory Ollama keeps the context in (Settings > Tuning, `ollama_env.py`) is no dial: Ollama reads
+it from its environment when it starts. The system's own record (the registry, launchd) is the only one,
+our config has none, and a change restarts Ollama. An Ollama we start gets it through `hand_on`.
+
 ### Two local engines, one list
 
 `local_models.py` makes Ollama and Magnitude one thing to the person: one list, one set of routes

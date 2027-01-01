@@ -160,6 +160,8 @@ The tests can't show these, so don't call them working, and say so if you get to
   app on one, and what is known from there is what Mete reported.
 - A model that Magnitude reads partly from the disk, and how slow that is. Where "Runs slowly with
   Magnitude" ends and "Too big" begins is reckoned from what its makers published.
+- What a smaller context memory (Settings > Tuning) does for speed on a graphics card. What it frees
+  was measured on a processor.
 - Magnitude's own versions on a graphics card, and whether they are faster. An EQ2 file has
   answered on a processor only.
 - Voice chat with a real microphone and loudspeaker, above all whether it hears itself through the

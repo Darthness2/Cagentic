@@ -7263,7 +7263,8 @@ async function setFree(on){
 function stFoldNote(){
   const now=state.settings.tuning||{}, was=state.settings.tuning_defaults||{};
   const n=[...document.querySelectorAll('#tnMore [data-tune]')].filter(el=>(now[el.dataset.tune]??null)!==(was[el.dataset.tune]??null)).length;
-  $('#tnChanged').textContent=n?n+' changed':'';
+  const kept=_tuneStatus&&_tuneStatus.context_memory, all=n+(kept&&kept.kind&&!kept.why_not?1:0);
+  $('#tnChanged').textContent=all?all+' changed':'';
 }
 function stFillModels(){
   const s=state.settings||{}, sel=$('#setModel'); if(!sel||sel===document.activeElement) return;
@@ -8015,7 +8016,7 @@ async function tnLoadStatus(){
   let got=null;
   try{ got=await api('/api/tuning'); }catch(e){}
   if(ask!==_tuneAsk) return;  // a newer question is on its way
-  _tuneStatus=got; tnFill();
+  _tuneStatus=got; tnFill(); stFoldNote();
 }
 // What an empty box means for this model. It was read as 0: "0K tokens", the slider at the far left,
 // and a warning that so little leaves no room for the chat, on every new installation.
@@ -8081,6 +8082,36 @@ function tnPaintCtx(){
   $('#tnCtxOther').textContent=own?ctxTokens(own,own)+' tokens':'';
   if(!_tnMoving) tnCtxHint(length);
 }
+// How much memory Ollama keeps the context in. Ollama reads that when it starts, so a change restarts
+// it, after a yes. What it frees differs tenfold between models, so the number is the chosen one's.
+let _tnKeeping=false;
+function tnPaintKeep(){
+  const el=$('#tnKeep'), hint=$('#tnKeepHint'), told=_tuneStatus&&_tuneStatus.context_memory, kind=told?told.kind:'';
+  if(![...el.options].some(o=>o.value===kind)) el.add(new Option(kind,kind));
+  el.value=kind; el.disabled=_tnKeeping||!told||!!told.why_not;
+  if(_tnKeeping){ hint.textContent='Ollama is restarting\u2026'; return; }
+  let text='Keeps what a model has read of the chat in less memory, for every model that runs with Ollama. About half rarely changes the answers, a quarter can.';
+  const limits=(_tuneStatus&&_tuneStatus.limits)||{}, cost=limits.context_cost;
+  if(cost){
+    const tokens=Math.min(state.settings.tuning.num_ctx||tnAuto(),limits.context||Infinity), full=cost.token*tokens+cost.fixed;
+    const share=told.shares[kind], frees=full*(1-(share||told.shares.q8_0));
+    text+=' With this model and '+tnK(tokens)+' of context, '+(share?'it frees':'half frees')+' about '+(frees<1e8?'0.1':(frees/1e9).toFixed(1))+' GB.';
+  }
+  hint.textContent=text+' '+(told&&told.why_not||'Ollama restarts for a change.');
+}
+async function tnKeep(kind){
+  _tnKeeping=true; tnPaintKeep(); stStatus('Saving\u2026');
+  try{
+    const got=await api('/api/ollama/context-memory',{kind});
+    ++_tuneAsk; _tuneStatus=got; stStatus(got.problem||'Saved',!!got.problem); memPoll();
+  }catch(e){ stStatus(e.message||'Couldn\u2019t change the context memory. Try again.',true); }
+  _tnKeeping=false; tnFill(); stFoldNote();
+}
+$('#tnKeep').addEventListener('change',e=>{
+  const kind=e.target.value; tnPaintKeep();  // as it is, until somebody has said yes
+  showConfirm('Ollama restarts for this. Its models leave the memory, and another program that is using one is cut off.',
+    ()=>tnKeep(kind),{title:'Restart Ollama?',ok:'Restart Ollama',danger:false});
+});
 function tnFill(){
   const t=(state.settings&&state.settings.tuning)||null; if(!t) return;
   const active=document.activeElement, st=_tuneStatus, limits=(st&&st.limits)||{}, params=limits.parameters||{};
@@ -8102,7 +8133,7 @@ function tnFill(){
   $('#tnCompactVal').textContent=t.compact_at+'%';
   if($('#setTemp')!==active) stFillTemp();
   $('#tn-num_ctx').placeholder='Auto ('+tnK(tnAuto())+')';
-  tnPaintCtx();
+  tnPaintCtx(); tnPaintKeep();
   $('#tnThinkHint').textContent=limits.thinks==='never'?'For models that can reason. The one you have chosen answers right away, on or off.'
     :limits.thinks==='always'?'For models that can reason. The one you have chosen always thinks first, on or off.':TN_THINK;
   $('#tnLayersHint').textContent='0 runs the model on the processor only. Automatic fits as many as it can.'+(limits.layers?' This model has '+limits.layers+'.':'');
@@ -8187,11 +8218,14 @@ $('#tnBigRange').addEventListener('input',e=>{
   $('#tnBigVal').textContent=ctxTokens(n,n); e.target.setAttribute('aria-valuetext',ctxTokens(n,n)+' tokens'); tnCtxHint();
 });
 $('#tnBigRange').addEventListener('change',e=>{ if(!_tnBigSaving) tnSetBig(tnSizes()[+e.target.value]); });
-$('#tnReset').onclick=()=>showConfirm('Everything on this page goes back to its original value, temperature included.',
+function tnKept(){ const told=_tuneStatus&&_tuneStatus.context_memory; return !!(told&&told.kind&&!told.why_not); }
+$('#tnReset').onclick=()=>showConfirm('Everything on this page goes back to its original value, temperature included.'+(tnKept()?' Ollama restarts for the context memory.':''),
   async()=>{
     tnForget(); const kept=await saveSetting({tuning_reset:true}); memPoll();
     const usual=tnSizes().length>1&&_tuneStatus.usual;
-    if(kept&&usual&&usual!==_tuneStatus.context) tnSetBig(usual);
+    const full=kept&&tnKept();
+    if(kept&&usual&&usual!==_tuneStatus.context) await tnSetBig(usual);
+    if(full) tnKeep('');
   },{title:'Reset this page?',ok:'Reset'});
 $('#tokenStats').onclick=toggleContextPanel;
 $('#hmContext').onclick=e=>{ e.stopPropagation(); toggleContextPanel(); };
@@ -8493,7 +8527,7 @@ const SEARCH_WORDS={
   setMemory:'facts about me', stMemTitle:'memories facts about me forget delete', stSkillTitle:'delete',
   models:'ai provider cloud local chatgpt claude', setModel:'ai llm', lblEffort:'thinking reasoning', setStream:'typing live streaming', setOllamaHost:'server host url',
   setOpenaiKey:'password token secret chatgpt gpt login account', setOpenaiBase:'server host url endpoint', setAnthropicKey:'password token secret claude login account',
-  tuning:'advanced speed slow performance memory', 'tn-num_ctx':'memory tokens window', 'tn-think':'reasoning', setTemp:'creative random',
+  tuning:'advanced speed slow performance memory', 'tn-num_ctx':'memory tokens window', tnKeep:'kv cache quantization q8_0 flash attention compress shrink', 'tn-think':'reasoning', setTemp:'creative random',
   'tn-keep_alive':'ram vram unload', 'tn-num_gpu':'gpu vram', 'tn-num_thread':'cpu cores', 'tn-read_timeout':'timeout wait', 'tn-num_predict':'tokens length',
   tools:'permissions abilities plugins', 'tg-web':'internet online search engine tavily brave searxng ollama key deep research', 'tg-reminders':'alarm schedule', setYolo:'permission ask confirm approve approval allow yolo', setWinSandbox:'sandbox',
   'tg-shell':'terminal shell bash powershell', 'tg-browser':'extension websites', 'tg-github':'token', 'tg-mcp':'connect connectors', 'tg-life':'events appointments email mail mailbox google outlook',
