@@ -14,6 +14,7 @@ _BOOLEAN_SETTINGS = {
     "gateway.auto_port",
     "gateway.auto_start",
     "gateway.lan",
+    "gateway.tailscale",
     "insecure_ssl",
     "ollama.stream",
     "proactive.desktop_notifications",

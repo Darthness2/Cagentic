@@ -409,7 +409,7 @@ menu to have it there from login.
 
 It runs its own conversation (separate from the terminal session) but shares
 your notes, reminders, and connected services. The port is `gateway.port` in
-config (default `8700`), loopback only unless LAN mode is on. If that port is
+config (default `8700`), loopback only, plus the Tailscale address if you turn that on. If that port is
 busy it tries the next 20, then any free one; set `gateway.auto_port` to `false`
 to fail instead.
 
@@ -417,8 +417,18 @@ Type `/help` in its message box for its short list of commands. Chats are saved 
 themselves. **Edit and resend** under a message and **Regenerate** (or `/retry`) under a
 reply keep what was there before: two arrows lead back to it.
 
-**Pairing a phone** is paused: connections over Wi-Fi aren't encrypted yet, so anyone
-on the same network could read the key. It comes back, encrypted, with the phone app.
+**On your phone**: install [Tailscale](https://tailscale.com) on the computer and on the phone,
+signed in to the same account, then turn on **Settings > Devices > Open Cagentic on your phone**.
+Open the address it shows, such as `http://100.110.10.26:8700`, in the phone's browser and enter the
+code from **Show pairing code**. That is needed once; after it the phone stays signed in until you
+remove it in the same place. Tailscale encrypts the connection, and Cagentic listens on the
+Tailscale address only, never on your Wi-Fi or the internet. A paired phone can do nearly all
+that the app can, commands included, so pair only your own. The computer has to be awake. If
+Windows asks whether Cagentic may use the network, allow it. With this on for several of your computers,
+the sidebar on the phone switches between them; each is paired once.
+
+**Pairing over Wi-Fi** is paused: those connections aren't encrypted, so anyone
+on the same network could read the key.
 Whoever sets `gateway.lan` to `true` in `config.json` anyway gets it as it was: `/token`
 shows a six-digit code that works once, for two minutes.
 

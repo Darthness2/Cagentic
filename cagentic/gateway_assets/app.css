@@ -69,6 +69,7 @@
    sans stack. Real monospace lives in --code, used for code & payloads. */
 :root {
   --page-h: 100vh;
+  --dialog-h: calc(var(--page-h) - env(safe-area-inset-top) - env(safe-area-inset-bottom));
   --bg:       #000000;
   --accent:   #ededed;
   --accent-dim:rgba(255,255,255,.07);
@@ -1120,6 +1121,12 @@ input[type=search], ::-webkit-search-decoration { -webkit-appearance: none; appe
 /* A switch in a menu: the tick stands at the end of its row, and only while it is on. */
 .ctx-item .ctx-tick { margin-left: auto; color: var(--text); }
 .ctx-item:not([aria-checked="true"]) .ctx-tick { visibility: hidden; }
+.ctx-item small { margin-left: 6px; color: var(--text-2); font-size: inherit; }
+#computerBtn[hidden] { display: none; }
+/* On a phone the services are only shown: signing in opens a page on the computer and ends there. */
+.look-only :is(.sv-acts, #svOwnFold) { display: none; }
+#computerName { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#computerBtn .computer-more { width: 16px; height: 16px; margin-left: auto; }
 .ctx-sep { height: 1px; margin: var(--s-1) 0; background: var(--border); }
 
 /* ---- PROJECT PICKER MODAL ITEMS ---- */
@@ -1475,6 +1482,7 @@ kbd {
 /* Beside the action it belongs to, it is a word and no box. */
 .sidebar-new-chat kbd, .perm-btns kbd { min-width: 0; padding: 0; border: 0; line-height: 1; }
 .sidebar-new-chat kbd { margin-left: auto; color: var(--text-dim); }
+@media (hover: none) and (pointer: coarse) { .sidebar-new-chat kbd { display: none; } }
 .sidebar-section-head {
   display: flex; justify-content: space-between; padding: var(--s-2) var(--s-2) var(--s-1);
   color: var(--text-dim); font-size: var(--fs-xs);
@@ -1604,7 +1612,11 @@ kbd {
   .cmd-box textarea, .pal-search input, .modal-input,
   .field select, .field input[type=text], .field input[type=number] { font-size: var(--fs-base); }
   .cmd-footer { display: none; }
-  .modal { padding: var(--s-2); }
+  /* On a phone's home screen the page reaches under the clock and the bar at the bottom. */
+  .modal {
+    --page-h: var(--dialog-h);
+    padding: calc(var(--s-2) + env(safe-area-inset-top)) var(--s-2) calc(var(--s-2) + env(safe-area-inset-bottom));
+  }
   .modal-card { width: 100%; max-width: none; max-height: calc(var(--page-h) - var(--s-4)); }
   .modal-body { max-height: calc(var(--page-h) - 148px); }
 }
@@ -3545,6 +3557,21 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 /* A dialog as high as the window began under the buttons. */
 .mac-bar .modal { padding-top: 44px; --page-h: calc(100vh - 28px); }
 @media (min-width: 901px) { .mac-bar body:not(.sidebar-collapsed) .hdr-left { padding-left: 0; } }
+
+/* A phone with the page on its home screen: it reaches under the clock at the top and the bar at the
+   bottom. Rules further up had this once, and later ones that give a height or a padding undid it.
+   Everywhere else both are 0. */
+@media (max-width: 900px) {
+  .hud-header {
+    height: calc(56px + env(safe-area-inset-top)); min-height: calc(56px + env(safe-area-inset-top));
+    padding-top: env(safe-area-inset-top);
+  }
+  .sessions-panel {
+    padding-top: calc(var(--s-2) + env(safe-area-inset-top));
+    padding-bottom: calc(var(--s-2) + env(safe-area-inset-bottom));
+  }
+  .mb-toast.app-toast { top: calc(60px + var(--s-2) + env(safe-area-inset-top)); }
+}
 
 @media print {
   @page { margin: 16mm 14mm; }

@@ -478,7 +478,7 @@ def test_a_question_hands_the_keyboard_back_to_settings(gw, pg):
     paired_devices.pair("Phone")
     paired_devices.pair("Tablet")
     pg.evaluate("openSettings()")
-    pg.click("#stTab-devices")  # there only because something is paired
+    pg.click("#stTab-devices")
     pg.wait_for_selector("#stDevices button")
     inside = "$('#settingsModal').contains(document.activeElement)"
     pg.click("#stDevices button >> nth=0")
@@ -489,9 +489,6 @@ def test_a_question_hands_the_keyboard_back_to_settings(gw, pg):
         pg.click("#confirmOk")
         until(lambda n=left: pg.locator("#stDevices button").count() == n)
         until(lambda: pg.evaluate(inside))
-    pg.click("#stTab-data")
-    pg.evaluate("openSettings()")
-    until(lambda: not pg.is_visible("#stTab-devices"))
 
 
 def test_a_switch_shows_its_state_in_a_contrast_theme(gw, pg):

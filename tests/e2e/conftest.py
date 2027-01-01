@@ -11,7 +11,7 @@ from collections.abc import Iterator
 import pytest
 
 _RULES = "--host-resolver-rules="
-_HERE = "MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost"
+_HERE = "MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE 127.0.0.2, EXCLUDE localhost"
 
 
 @pytest.fixture(autouse=True, scope="session")  # some files start one browser for all their tests

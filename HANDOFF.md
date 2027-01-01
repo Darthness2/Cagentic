@@ -2,9 +2,9 @@
 
 For an agent (or a person) who has never seen this project and should start working now.
 
-**Current as of 0.8.0** (2027-01-01). Everything under [Where it stands](#where-it-stands) is
+**Current as of 0.8.1** (2027-01-01). Everything under [Where it stands](#where-it-stands) is
 rewritten with every release; a test fails when the version here isn't the one being released.
-What changed after that is in `git log v0.8.0..origin/main` and the open pull requests.
+What changed after that is in `git log v0.8.1..origin/main` and the open pull requests.
 
 ## Start here
 
@@ -77,24 +77,29 @@ Mete owns the project. These are settled; don't reopen or work around them witho
 
 ## Where it stands
 
-### What 0.8.0 changed
+### What 0.8.1 changed
 
-Mete asked for two things: chatting that is really good, and an assistant that is really agentic,
-"like where it can use mcps to connect to notion, github, etc". How they look and work was the
-agents' choice. What changes how you should work here:
+Mete asked to open Cagentic in a phone's browser over Tailscale, to switch between computers there,
+and that reasoning stays folded the way it was left. What changes how you should work here:
 
-- Services are connected on a page of their own (Settings > Connections), and their tools stand
-  beside Cagentic's. Read "Connected services (MCP)" in [CLAUDE.md](CLAUDE.md) before you touch that.
-  A service goes into `mcp_catalog.py` only when a program nobody registered can sign in there.
-- Lookups in a service from the catalog run without asking, changes ask every time. The agent chose
-  that, not Mete.
-- The instructions for models are new (`engine.py`). With an 8K context, instructions and tools
-  together have to stay under 4,096 tokens, and two tests are close to that. GitHub's Linux machines
-  count about 110 more than others do.
-- A small model follows a hint at the end of a tool's answer. The same words in the instructions
-  changed nothing for Qwen3 4B (`mcp_text.next_step`).
-- The temperature is automatic (0.6 where Ollama knows none), the effort reaches Muse Glimmer and
-  gpt-oss in Ollama, and chats are summarized at 75%.
+- The page also runs on a phone (`IS_REMOTE` in `app.js`), signed in with a key of its own. Anything that
+  opens a window or a file, starts a program or takes a password works on the computer only
+  (`_from_this_screen`), so the page has to say that on a phone and not offer a button that is refused.
+- There is a second listener, on the Tailscale address (`tailnet.py`). Who may come in there is
+  decided by the address that was called, never by the caller's word: read the paragraph on it in
+  [CLAUDE.md](CLAUDE.md) before you touch a check on Host or Origin.
+- `tests/e2e/test_phone.py` goes the whole way at the size of a phone. 127.0.0.2 stands in for the
+  Tailscale address; a Mac has it only after `sudo ifconfig lo0 alias 127.0.0.2`.
+
+From 0.8.0, and still good to know:
+
+- Services are connected on Settings > Connections. Read "Connected services (MCP)" in CLAUDE.md
+  first. One goes into `mcp_catalog.py` only when a program nobody registered can sign in there.
+  Lookups run without asking and changes ask every time; the agent chose that, not Mete.
+- With an 8K context, instructions and tools together have to stay under 4,096 tokens, and two tests are
+  close to that. GitHub's Linux machines count about 110 more than others do.
+- A small model follows a hint at the end of a tool's answer, not the same words in the
+  instructions (`mcp_text.next_step`).
 
 The whole list is in [CHANGELOG.md](CHANGELOG.md).
 
@@ -108,8 +113,7 @@ unasked.
 - The iOS rebuild is next on Mete's list. It moved from 0.6 to 0.7 and hasn't been started. The
   old app is in the history (`git checkout 2378967 -- iOS`).
 - With it comes TLS for phones on the same network; until then the app doesn't offer LAN access
-  (`gateway.LAN_PAUSED`).
-
+  (`gateway.LAN_PAUSED`). A phone's browser gets in over Tailscale (`tailnet.py`).
 - Google Drive, Gmail, Slack and Figma can't be connected with one click, and GitHub not through its
   own sign-in page: each wants Cagentic registered with them, which only Mete can do.
 
@@ -117,6 +121,8 @@ unasked.
 
 The tests can't show these, so don't call them working, and say so if you get to try one:
 
+- The phone page with a real Tailscale, a real phone, and Windows' question about the firewall.
+  A second computer in the switcher was a stand-in, too.
 - Signing in at a real service (Notion and the others). What each says about its sign-in was read,
   except for Jira's, and a stand-in does the rest. Taking GitHub's account from Git on Windows.
 - Speeds and "Runs well" on a real graphics card: checked against made-up hardware. Mete uses the

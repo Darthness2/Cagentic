@@ -9,8 +9,10 @@ From that one process it serves:
 
 - the app's own window (pywebview pointed at this server);
 - the Chrome extension's side panel, which frames the same page;
+- the person's own phone in a browser over Tailscale, opt-in (``gateway.tailscale``,
+  Settings > Devices, `tailnet.py`), paired with a short code;
 - phones and other devices on the LAN, opt-in (``gateway.lan``), found over
-  mDNS (`discovery.py`) and paired with a short code (``/token``).
+  mDNS (`discovery.py`) and paired the same way (``/token``). Paused, see LAN_PAUSED.
 
 It runs the full agent behind a polished chat UI: the same tools, notes,
 reminders, MCP servers and browser control as the terminal REPL, over the same
@@ -80,6 +82,7 @@ from . import (
     sessions,
     steps,
     storage,
+    tailnet,
     tuning,
     versions,
     web,
@@ -183,7 +186,8 @@ def _sandbox_windows_enabled(config: object) -> bool:
 # settings page, the web /token and the terminal's /token so they say one thing.
 LAN_PAUSED = (
     "Pairing over Wi-Fi is paused: those connections aren't encrypted yet, so anyone on "
-    "the same network could read the key. It comes back, encrypted, with the phone app."
+    "the same network could read the key. Your phone can open Cagentic over Tailscale, which "
+    "is encrypted: turn that on in Settings > Devices."
 )
 
 # What comes while the model is still answering. Everything else says that it is done with that.
@@ -449,6 +453,7 @@ class _GatewayHTTPServer(loopback.Server):
     # Connections that may wait to be answered. It was five: with two windows opening at once some
     # waited a whole second, and Windows turns away what doesn't fit.
     request_queue_size = 128
+    on_tailnet = False  # the second one, for the person's phone (see tailnet.Door)
 
 
 class _Chat:
@@ -1111,6 +1116,13 @@ class Gateway:
         # be a way to listen on every interface without the LAN opt-in.
         self.bind = "0.0.0.0" if self.lan else "127.0.0.1"
 
+        # The one other address it may listen on, while that is switched on.
+        self._computers_lock = threading.Lock()
+        self._computers: tuple[float, list[dict[str, str]]] = (-60.0, [])  # when asked, and found
+        self.tailnet = tailnet.Door(
+            self._listen_on_tailnet, lambda address: tailnet.leads_here(address, self.port)
+        )
+
         # Websites allowed to ask "is Cagentic running here?" (GET /api/presence)
         # from a visitor's browser — the cagentic.vercel.app page uses it to hand a
         # visitor who already has Cagentic straight to this local UI. They get
@@ -1356,7 +1368,16 @@ class Gateway:
         self.proactive_monitor.start()
         self._start_backups()
         self._start_advertising()
+        if gw_cfg.get("tailscale") is True:
+            self.tailnet.open()
         return True
+
+    def _listen_on_tailnet(self, address: str) -> _GatewayHTTPServer:
+        server = _GatewayHTTPServer((address, self.port), _Handler)
+        server.gateway = self  # type: ignore[attr-defined]
+        server.daemon_threads = True
+        server.on_tailnet = True
+        return server
 
     def _start_advertising(self) -> None:
         """Announce this gateway on the LAN so devices can find it by name.
@@ -1396,6 +1417,7 @@ class Gateway:
             backup_stop.set()
         for pulls in (self.pulls, self.big_pulls):
             pulls.stop(0)
+        self.tailnet.close()
         if self.advertiser is not None:
             try:
                 self.advertiser.stop()
@@ -3982,6 +4004,7 @@ class Gateway:
             "lan": command_utils.boolean_value(gw_cfg.get("lan", False), False),
             "lan_active": self.lan,
             "lan_url": self.lan_url() if self.lan else "",
+            "tailscale": self.tailnet.status(self.port),
             "workspace": str(self.engine.state.workspace),
             # Where chats work that have no folder of their own, and its name for a sentence.
             "workspace_folder": str(self._default_workspace),
@@ -5230,8 +5253,9 @@ class Gateway:
             "code": code,
             "expires_in": self.PAIR_WINDOW_SECONDS,
             "name": self.advertised_name(),
-            "address": self.lan_url(),
+            "address": self.tailnet.status(self.port)["url"] or self.lan_url(),
             "lan": self.lan,
+            "tailscale": bool(self.tailnet.address),
         }
 
     def cancel_pairing(self) -> None:
@@ -5275,19 +5299,20 @@ class Gateway:
             expired = self._pair_code is None or time.monotonic() > self._pair_expires_at
             if expired:
                 self._pair_code = None
-                return {"error": "no pairing is in progress; run /token on the computer"}, 409
+                return {"error": "That code has expired. Ask for a new one on your computer."}, 409
             if self._pair_attempts_by_client.get(client, 0) >= self.PAIR_MAX_ATTEMPTS:
-                return {"error": "too many attempts; run /token on the computer again"}, 429
+                return {"error": "Too many wrong codes. Ask for a new one on your computer."}, 429
             self._pair_attempts += 1
             tries = self._pair_attempts_by_client.get(client, 0) + 1
             self._pair_attempts_by_client[client] = tries
             if self._pair_attempts > self.PAIR_MAX_TOTAL_ATTEMPTS:
                 self._pair_code = None
-                return {"error": "too many attempts; run /token on the computer again"}, 429
+                return {"error": "Too many wrong codes. Ask for a new one on your computer."}, 429
             if not secrets.compare_digest(supplied, str(self._pair_code)):
                 remaining = self.PAIR_MAX_ATTEMPTS - tries
                 _log.warning("rejected an incorrect pairing code")
-                return {"error": f"that code is not right ({remaining} tries left)"}, 403
+                left = f"{remaining} {'try' if remaining == 1 else 'tries'} left"
+                return {"error": f"That code isn’t right ({left})."}, 403
             self._pair_code = None
             self._pair_expires_at = 0.0
         token, device = paired_devices.pair(device_name)
@@ -5540,6 +5565,16 @@ class Gateway:
             elif enabled is not None:
                 # Read once, when the gateway binds: the page says it applies after a restart.
                 _config.set_value(cfg, "gateway.lan", enabled)
+        if "tailscale" in data:
+            enabled = incoming_bool("tailscale")
+            if enabled is not None:
+                # At once, unlike the two above: it is a listener of its own. What keeps it from
+                # working is told beside the switch, which stays on, since Tailscale may come later.
+                _config.set_value(cfg, "gateway.tailscale", enabled)
+                if enabled:
+                    self.tailnet.open(wait=True)
+                else:
+                    self.tailnet.close()
         if "ollama_host" in data:
             error = self._update_ollama_host(data["ollama_host"])
             if error:
@@ -6268,6 +6303,21 @@ class Gateway:
             ):  # what another reply needs stays late
                 self._apply_shared_runtime_setting(dial.key, tuning.read(self.config, dial.name))
 
+    def computers(self) -> dict:
+        """This computer and the person's others that a phone can switch to.
+
+        Asked again at most twice a minute: every window and every reload of a phone comes by here,
+        and each look starts the Tailscale program and knocks on every computer.
+        """
+        with self._computers_lock:
+            asked, others = self._computers
+            if not self.tailnet.address:
+                others = []
+            elif time.monotonic() - asked > 30:
+                others = tailnet.other_computers(list(dict.fromkeys((self.port, 8700))))
+                self._computers = (time.monotonic(), others)
+        return {"name": self.advertised_name(), "others": others}
+
     def presence(self) -> dict:
         """The one answer an allowed website may read: that Cagentic is here.
 
@@ -6321,7 +6371,7 @@ class Gateway:
         rows: list[dict] = [
             {"name": name, "args": args, "hint": hint}
             for name, args, hint in GATEWAY_COMMANDS
-            if name != "token" or self.lan  # as Settings leaves out Devices while that is paused
+            if name != "token" or self.lan or self.tailnet.wanted  # no phone could get here
         ]
         for name, summary in command_summaries(self.engine.state.workspace).items():
             if name not in GATEWAY_COMMAND_NAMES:
@@ -7452,10 +7502,18 @@ class Gateway:
             if arg1.lower() in ("off", "cancel", "stop"):
                 self.cancel_pairing()
                 return {"ok": True, "text": "pairing cancelled."}
-            if not self.lan:
-                return {"ok": False, "text": LAN_PAUSED}
+            if not self.lan and not self.tailnet.address:
+                return {"ok": False, "text": self.tailnet.problem or LAN_PAUSED}
             pairing = self.begin_pairing()
             minutes = max(1, pairing["expires_in"] // 60)
+            if pairing["tailscale"]:
+                return {
+                    "ok": True,
+                    "text": (
+                        f"pairing code {pairing['code']} — good for {minutes} minute(s).\n"
+                        f"On the phone: open {pairing['address']} and enter the code."
+                    ),
+                }
             return {
                 "ok": True,
                 "text": (
@@ -7625,13 +7683,38 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _host_is_local(self) -> bool:
         """Reject requests whose Host header isn't loopback (anti DNS-rebind)."""
+        return self._host_name() in _LOCAL_HOSTS
+
+    def _host_name(self) -> str:
         host = (self.headers.get("Host") or "").strip()
         # Strip an optional :port (and handle bracketed IPv6 literals).
         if host.startswith("["):
             hostname = host[1:].split("]", 1)[0]
         else:
             hostname = host.rsplit(":", 1)[0] if ":" in host else host
-        return hostname.lower() in _LOCAL_HOSTS
+        return hostname.lower()
+
+    def _host_is_tailnet(self) -> bool:
+        """Whether this computer was called by its Tailscale address or name, while that is on.
+
+        By name and not by listener, so that `tailscale serve`, which adds https and calls us on
+        127.0.0.1, works too.
+        """
+        return self._host_name() in self._gw().tailnet.names
+
+    def _may_come_in(self) -> bool:
+        """Whether a request on the Tailscale listener is one of a browser there.
+
+        Whoever calls from there as "localhost" would be taken for the window of the app and be
+        handed its key. And a connection that was kept open ends when the switch goes off.
+        """
+        if not getattr(self.server, "on_tailnet", False):
+            return True
+        return tailnet.in_range(str(self.client_address[0])) and self._host_is_tailnet()
+
+    def _caller_is_here(self) -> bool:
+        """Whether the connection comes from this computer itself."""
+        return loopback.is_this_computer(str(self.client_address[0]).removeprefix("::ffff:"))
 
     def _origin_ok(self) -> bool:
         """If an Origin header is present, its host must be a localhost origin.
@@ -7648,6 +7731,8 @@ class _Handler(BaseHTTPRequestHandler):
             return False
         # "null", which has no host, is what a sandboxed frame on any website sends. It counted as
         # this computer: such a frame could read which models are here and try pairing codes.
+        if self._host_is_tailnet():  # the page a phone has open, and nothing else on this address
+            return urlparse(origin).netloc.lower() == (self.headers.get("Host") or "").lower()
         return bool(host) and host in _LOCAL_HOSTS
 
     def _authorized(self) -> bool:
@@ -7656,7 +7741,7 @@ class _Handler(BaseHTTPRequestHandler):
         # In LAN mode (explicit opt-in) the Host header is the PC's LAN
         # address, so the loopback-Host check can't apply — the secret token
         # below is the gate. Loopback mode keeps the anti-rebinding check.
-        if not self._gw().lan and not self._host_is_local():
+        if not (self._gw().lan or self._host_is_local() or self._host_is_tailnet()):
             _log.warning("rejected request with non-local Host header")
             return False
         if not self._origin_ok():
@@ -7728,6 +7813,14 @@ class _Handler(BaseHTTPRequestHandler):
         exactly, so the answer is never readable by a site that isn't listed.
         """
         gw = self._gw()
+        if self._host_is_tailnet() and not self.headers.get("Origin"):
+            # Another computer of the person's, which offers this one to their phone. Whoever is in
+            # the network can ask, so it hears no more than a name.
+            name = gw.advertised_name()
+            self._json(
+                {"app": "cagentic", "name": name}, extra_headers={"Cache-Control": "no-store"}
+            )
+            return
         if not gw.lan and not self._host_is_local():
             self._deny()
             return
@@ -7770,7 +7863,10 @@ class _Handler(BaseHTTPRequestHandler):
         self._begun, self._unread, self._emit = False, 0, None
         try:
             self._unread = self._body_length()
-            route()
+            if self._may_come_in():
+                route()
+            else:
+                self._deny()
         except (_ClientGone, ConnectionError):
             self.close_connection = True
         except _Refused as exc:
@@ -7856,16 +7952,52 @@ class _Handler(BaseHTTPRequestHandler):
             raise _Refused(400, UNREADABLE)
         return index
 
+    # Its own name beside any other cookie of this address, which all ports share.
+    _DEVICE_COOKIE = "cagentic_device"
+
+    def _device_cookie(self, token: str) -> str:
+        # As long as browsers keep one. Lax and not Strict, or opening the address from a message
+        # would ask for a code again; the cookie opens the page only, never /api/.
+        return f"{self._DEVICE_COOKIE}={token}; Path=/; Max-Age=34560000; HttpOnly; SameSite=Lax"
+
+    def _send_phone_page(self) -> None:
+        """The app for a phone that is paired, and where to enter the code for one that isn't.
+
+        The page gets the phone's own key, never the gateway's, so removing the phone in
+        Settings shuts out whatever it still has open.
+        """
+        found = re.search(
+            rf"(?:^|;\s*){self._DEVICE_COOKIE}=([\w-]+)", self.headers.get("Cookie") or ""
+        )
+        token = found.group(1) if found else ""
+        headers = {"Cache-Control": "no-store"}
+        if paired_devices.token_is_paired(token):
+            page = _HTML.replace("{{CAGENTIC_TOKEN}}", token)
+            headers["Set-Cookie"] = self._device_cookie(token)  # from today on again
+        else:
+            page = _PAIR_HTML
+        self._send(page.encode("utf-8"), "text/html; charset=utf-8", extra_headers=headers)
+
     def _get(self) -> None:
         path = self.path.split("?")[0]
         # Static page assets bootstrap the UI (and carry the token to the
         # browser), so they aren't token-gated — but they must still be a
         # same-host request to thwart DNS-rebinding.
-        if path in ("/", "/app.css", "/app.js") or path in _FAVICONS or path in _FONTS:
-            if not self._host_is_local() or not self._origin_ok():
+        if path in _PAGE or path in _FAVICONS or path in _FONTS:
+            phone = self._host_is_tailnet()
+            # Called "localhost" from elsewhere, which only network access lets through: that
+            # caller is after the key in the page.
+            here = self._host_is_local() and self._caller_is_here()
+            if not (phone or here) or not self._origin_ok():
                 self._deny()
                 return
-            if path == "/":
+            if path == "/" and phone:
+                self._send_phone_page()
+            elif path == "/pair.js":
+                self._send(_PAIR_JS.encode("utf-8"), "application/javascript; charset=utf-8")
+            elif path == "/app-icon.png":
+                self._send(_app_icon(), "image/png")
+            elif path == "/":
                 # Inject the per-session token so the page's fetch()/SSE can
                 # authenticate. Done at serve time since _HTML is a constant.
                 token = self._gw().token
@@ -7922,6 +8054,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json({"commands": self._gw().list_commands()})
         elif path == "/api/devices":
             self._json(self._gw().list_devices())
+        elif path == "/api/computers":
+            self._json(self._gw().computers())
         elif path == "/api/memory":
             self._json(self._gw().memory_overview())
         elif path == "/api/notices":
@@ -7994,7 +8128,8 @@ class _Handler(BaseHTTPRequestHandler):
         # check as everything else — a page in a browser must not be able to
         # walk codes on the user's behalf.
         if path == "/api/pair":
-            if not self._origin_ok() or not (self._gw().lan or self._host_is_local()):
+            phone = self._host_is_tailnet()
+            if not self._origin_ok() or not (self._gw().lan or self._host_is_local() or phone):
                 self._deny()
                 return
             body = self._body()
@@ -8003,6 +8138,12 @@ class _Handler(BaseHTTPRequestHandler):
                 client=str(self.client_address[0]) if self.client_address else "",
                 device_name=str(body.get("name") or body.get("device") or ""),
             )
+            # A browser keeps the key itself, out of reach of any script. Only a program can ask
+            # without naming an origin, and it gets the key in the answer, as elsewhere.
+            if phone and "token" in result and self.headers.get("Origin"):
+                cookie = self._device_cookie(str(result.pop("token")))
+                self._json(result, extra_headers={"Set-Cookie": cookie})
+                return
             self._json(result, status=status)
             return
         # Every other POST route lives under /api/* — require auth (token + Host
@@ -8249,7 +8390,10 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/files/show":
             if not self._from_this_screen():
-                self._deny()
+                self._json(
+                    {"error": "Files open on the computer Cagentic runs on, not from here."},
+                    status=403,
+                )
                 return
             b = self._body()
             chat = self._shown_chat(b, away=True)
@@ -8542,6 +8686,19 @@ def _asset_text(name: str) -> str:
 _HTML = _asset_text("index.html")
 _CSS = _asset_text("app.css")
 _JS = _asset_text("app.js")
+_PAIR_HTML = _asset_text("pair.html")
+_PAIR_JS = _asset_text("pair.js")
+_PAGE = ("/", "/app.css", "/app.js", "/pair.js", "/app-icon.png")
+
+
+@functools.lru_cache(maxsize=1)
+def _app_icon() -> bytes:
+    """What a phone shows when the page is put on its home screen."""
+    from importlib.resources import files
+
+    return files("cagentic.desktop_assets").joinpath("cagentic.png").read_bytes()
+
+
 # Three, because the page's theme is its own setting and not the operating system's: the
 # media-query one is what the markup links so the tab is right before any script runs, and the
 # explicit pair is what the theme switch points at once the reader has chosen.

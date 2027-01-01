@@ -8,6 +8,8 @@ if(!Object.hasOwn) Object.hasOwn=(thing,key)=>Object.prototype.hasOwnProperty.ca
 const $ = s => document.querySelector(s);
 const log = $('#log'), input = $('#input'), sendBtn = $('#send');
 const _nativeFetch = window.fetch.bind(window);
+// A phone that came in over Tailscale, and not the window or a browser on the computer itself.
+const IS_REMOTE = !['localhost','127.0.0.1','[::1]'].includes(location.hostname);
 const _gatewayToken = document.querySelector('meta[name="cagentic-token"]')?.content || '';
 window.fetch = (resource, options={}) => {
   const target = typeof resource === 'string' ? resource : (resource&&resource.url)||'';
@@ -15,18 +17,28 @@ window.fetch = (resource, options={}) => {
     const headers = new Headers(options.headers || (resource&&resource.headers) || {});
     headers.set('X-Cagentic-Token', _gatewayToken);
     options={...options,headers};
-    return _nativeFetch(resource,options).then(r=>{ if(r.status===403) sayRestarted(); return r; });
+    return _nativeFetch(resource,options).then(r=>{ if(r.status===403) refused(); return r; });
   }
   return _nativeFetch(resource,options);
 };
 // The page's token is made anew each time the app starts. A page left open over a restart was
 // refused everything it asked, as "failed (403)", with no word on what to do.
 let _saidRestarted=null, _saidGone=null;
+// Some things may only be done on the computer itself, and a phone that tries one is refused as well. So
+// one refusal doesn't mean there that the phone was removed: what every key may ask is asked first.
+async function refused(){
+  if(IS_REMOTE){
+    const again=await _nativeFetch('/api/devices',{headers:{'X-Cagentic-Token':_gatewayToken}}).catch(()=>null);
+    if(!again||again.status!==403) return;
+  }
+  sayRestarted();
+}
 function sayRestarted(){
   if(_saidRestarted?.isConnected) return;   // a chat that is cleared or left takes the note along
   _saidGone?.remove();   // it answers again
   setConnectionState('restarted');
-  _saidRestarted=addNote('Cagentic was restarted. Reload this page to go on. What you typed is kept.',{bad:true,actions:[{label:'Reload',run:()=>location.reload()}]});
+  // A phone keeps its key over a restart, so there it is another reason: it was removed in Settings.
+  _saidRestarted=addNote(IS_REMOTE?'This device isn\u2019t paired with your computer any more. Reload to pair it again.':'Cagentic was restarted. Reload this page to go on. What you typed is kept.',{bad:true,actions:[{label:'Reload',run:()=>location.reload()}]});
 }
 let state = {
   chats: [], currentId: null, settings: {}, busy: false, bootReady: false, creatingChat: false,
@@ -966,15 +978,33 @@ function looseJson(text){
    the way the other assistants show it. Later steps of the same reply (think,
    use a tool, think again) add to that block and to its time. */
 function thinkBoxOf(row){ return row.querySelector(':scope > .assistant-content > .think-box'); }
+/* Thoughts somebody opened are open when they come back to the chat, also after a reload in the middle
+   of the reply. Only a press counts: what the search opens, it closes again. Kept on this device, by
+   the message that was answered; a helper's late report is a row of its own under the same one. */
+const OPEN_THOUGHTS_KEY='cagentic_open_thoughts';
+function _openThoughts(){
+  try{ const kept=JSON.parse(localStorage.getItem(OPEN_THOUGHTS_KEY)||'[]'); return Array.isArray(kept)?kept:[]; }catch(e){ return []; }
+}
+function thoughtsOf(row){
+  let at=0, el=row.previousElementSibling;
+  for(;el&&!el.matches('.msg-row.user');el=el.previousElementSibling) if(el.matches('.msg-row.assistant')) at++;
+  return el&&el._id?el._id+(at?'+'+at:''):'';
+}
+function keepThoughts(row,open){
+  const key=thoughtsOf(row); if(!key) return;
+  const kept=_openThoughts().filter(k=>k!==key); if(open) kept.push(key);
+  try{ localStorage.setItem(OPEN_THOUGHTS_KEY,JSON.stringify(kept.slice(-300))); }catch(e){}
+}
 function rowThinkBox(row){
   const content=row&&row.querySelector('.assistant-content'); if(!content) return null;
   let box=thinkBoxOf(row);
   if(!box){
     box=document.createElement('details'); box.className='think-box';
     box.innerHTML='<summary><svg class="ico sm think-disclosure" aria-hidden="true"><use href="#i-chevron-right"/></svg><span class="think-label">Thought process</span></summary><div class="think-body md-small"></div>';
-    box._said=''; box._ms=0; box._from=0; box._ended=0;
+    box._said=''; box._ms=0; box._from=0; box._ended=0; box.open=_openThoughts().includes(thoughtsOf(row));
     // Opened while it thinks, it shows what it is at. Later it is read from the start.
     box.firstElementChild.addEventListener('click',()=>{
+      keepThoughts(row,!box.open);
       if(box.open) return;
       paintThoughts(box);
       requestAnimationFrame(()=>{ const body=box.lastElementChild; body.scrollTop=box._from?body.scrollHeight:0; });
@@ -2048,7 +2078,8 @@ async function reconcileCurrent(message){
     setConnectionState(_saidRestarted?'restarted':'offline'); setBootReady(false);
     // "Cagentic was restarted" and, below it, "Cagentic isn't responding".
     if(_saidRestarted) return false;
-    if(!_saidGone?.isConnected) _saidGone=addNote('Cagentic isn\u2019t responding. Open the app again, then reload this page.',{bad:true,actions:[{label:'Reload',run:()=>location.reload()}]});
+    if(!_saidGone?.isConnected) _saidGone=addNote(IS_REMOTE?'Your computer isn\u2019t answering. Check that it is awake with Cagentic open, and that Tailscale is on here.':'Cagentic isn\u2019t responding. Open the app again, then reload this page.',{bad:true,
+      actions:[{label:'Reload',run:()=>location.reload()},...otherComputers().map(c=>({label:'Open '+c.name,keep:true,run:()=>{ location.href=c.url; }}))]});
     if(!mem.failed) mem.failed=1;   // from now on it is asked every few seconds
     clearTimeout(mem.timer); mem.timer=setTimeout(memPoll,memEvery());
     return false;
@@ -2772,7 +2803,15 @@ function paintEnding(n){
   box.replaceChildren(...ways.map(([label,run,during])=>{
     const b=document.createElement('button'); b.type='button'; b.className='note-act'; b.textContent=label;
     b.onclick=async()=>{
-      if(state.busy||n.busy) return;
+      if(n.busy) return;
+      // The line stands there a moment before the reply it ends is over. A press in that moment did nothing.
+      if(state.busy){
+        n.busy=true;
+        for(let i=0;i<60&&state.busy;i++) await new Promise(r=>setTimeout(r,50));
+        n.busy=false;
+        if(state.busy||!n.isConnected) return;
+        paintEnding(n); if(!b.isConnected) return; // something else is offered by now
+      }
       if(during){ n.busy=b.disabled=true; b.textContent=during; }
       await run();
       if(during){ n.busy=false; n.shown=''; paintEnding(n); }
@@ -3765,6 +3804,7 @@ function announceVoiceError(message){
 }
 // What to do about it. "Microphone access was denied." left everybody to find out where.
 function micNotAllowed(){
+  if(!window.isSecureContext) return 'Your phone\u2019s browser doesn\u2019t allow the microphone at this address. Use the microphone key on its keyboard instead.';
   const where=!IS_DESKTOP?'in your browser, beside this page’s address'
     :IS_MAC?'in System Settings, under Privacy & Security, Microphone'
     :/Win/.test(navigator.platform)?'in Windows Settings, under Privacy & security, Microphone':'in your computer’s settings';
@@ -3851,6 +3891,7 @@ function _ctxToggles(e){
 function _ctxOpen(opener){
   if(_ctxOpener&&_ctxOpener!==opener) _ctxOpener.setAttribute('aria-expanded','false');
   _ctxOpener=opener||null;
+  $('#ctxMenu').setAttribute('aria-label',opener===$('#computerBtn')?'Your computers':'Chat actions');
   if(_ctxOpener&&_ctxOpener.hasAttribute('aria-expanded')) _ctxOpener.setAttribute('aria-expanded','true');
 }
 function chatMenuItemsHTML(chatId){
@@ -3874,6 +3915,46 @@ function showCtx(e,chatId){
   positionCtxMenu(m,e);
   requestAnimationFrame(()=>m.querySelector('.ctx-item')?.focus());
 }
+/* ---- THE PERSON'S OTHER COMPUTERS (on a phone) ----
+   Each computer has its own Cagentic at its own address, paired on its own. Switching is opening that
+   address, so nothing of one (a chat, a draft, a reply on its way) can end up in the other. The list
+   is the computer's; the last one is kept here for when this computer doesn't answer. */
+const COMPUTERS_KEY='cagentic_computers';
+let _computers=null;
+function otherComputers(){
+  if(!IS_REMOTE) return [];
+  if(!_computers) try{ _computers=JSON.parse(localStorage.getItem(COMPUTERS_KEY)||'null'); }catch(e){}
+  return ((_computers&&_computers.others)||[]).filter(c=>c&&/^http:\/\/[\d.]+:\d+$/.test(c.url));
+}
+function drawComputers(){
+  const others=otherComputers();
+  $('#computerBtn').hidden=!others.length;
+  if(others.length) $('#computerName').textContent=_computers.name;
+}
+async function loadComputers(){
+  if(!IS_REMOTE) return;
+  try{
+    const found=await api('/api/computers'), before=otherComputers();
+    // One that is asleep stays in the list: waking it is easier than finding its address again.
+    const there=new Set(found.others.map(c=>c.url));
+    _computers={name:found.name,others:[...found.others,...before.filter(c=>!there.has(c.url)).map(c=>({...c,away:true}))].slice(0,12)};
+    localStorage.setItem(COMPUTERS_KEY,JSON.stringify(_computers));
+  }catch(e){}
+  drawComputers();
+}
+function showComputers(e){
+  if(_ctxToggles(e)) return;
+  _ctxMode='computer'; _ctxOpen(e.currentTarget);
+  const m=$('#ctxMenu'), tick='<svg class="ico sm ctx-tick" aria-hidden="true"><use href="#i-check"/></svg>';
+  m.innerHTML='<button class="ctx-item" type="button" role="menuitemradio" aria-checked="true" data-action="here"><span>'+esc(_computers.name)+'</span>'+tick+'</button>'+
+    otherComputers().map(c=>'<button class="ctx-item" type="button" role="menuitemradio" aria-checked="false" data-action="computer" data-url="'+esc(c.url)+'"><span>'+esc(c.name)+
+      (c.away?' <small>not answering</small>':'')+'</span>'+tick+'</button>').join('');
+  m.classList.remove('hidden');
+  positionCtxMenu(m,e);
+  requestAnimationFrame(()=>m.querySelector('.ctx-item')?.focus());
+}
+$('#computerBtn').onclick=e=>{ e.stopPropagation(); showComputers(e); };
+drawComputers();
 // Set when "New project" is picked from the Add to project dialog: the chat that
 // dialog was opened for goes into the project once it exists. Without it the
 // project was made empty and the chat stayed where it was.
@@ -3917,6 +3998,7 @@ document.addEventListener('click',e=>{
     const action=item&&item.dataset.action; if(!action) return;
     const chatId=_ctxChatId, projId=_projCtxId;
     hideCtx(true);
+    if(action==='computer'){ location.href=item.dataset.url; }
     if(action==='delete'){ confirmDeleteChat(chatId); }
     else if(action==='rename'){ startNaming('chat',chatId); }
     else if(action==='project'){ showProjectPicker(chatId); }
@@ -4612,7 +4694,7 @@ function setConnectionState(kind){
   const states={
     loading:{label:'Starting\u2026',title:'Cagentic is starting'},
     online:{label:'',title:''},
-    offline:{label:'Cagentic isn’t responding',title:'The window lost touch with the app behind it. If this stays, quit Cagentic and open it again.'},
+    offline:IS_REMOTE?{label:'Computer isn’t answering',title:'It may be asleep, or Cagentic or Tailscale is off.'}:{label:'Cagentic isn’t responding',title:'The window lost touch with the app behind it. If this stays, quit Cagentic and open it again.'},
     restarted:{label:'Reload this page',title:'Cagentic was started again, so this page isn’t connected to it any more. Reload the page to go on.'},
   };
   if(!states[kind]) kind='offline';
@@ -4889,7 +4971,7 @@ async function boot(){
     state.chats=b.chats||[]; state.settings=b.settings; state.projects=b.projects||[];
     state.userName=b.user_name||''; state.commands=b.commands||[]; paintFree();
     const vs=$('#versionSpan'); if(vs) vs.textContent=b.version||'--';
-    setBootReady(true);
+    setBootReady(true); loadComputers();
     setCurrent(b.current); takeBackUnsent(b.current); noteStandIn(b.current); renderSessions(); setConnectionState('online');
     stNoteFileProblem([b.settings.data_problem,b.settings.file_problem].filter(Boolean).join(' '));
     // What the model is doing, and which of the known ones are really installed: the header shows
@@ -5977,6 +6059,7 @@ function syncSidebarUI(){
   if(!desktop) backdrop.classList.toggle('hidden',!open);
 }
 function openSessions(){
+  loadComputers();
   if(SIDEBAR_MEDIA.matches){ _sidebarCollapsed=false; _saveSidebarState(); }
   else {
     _sidebarReturnFocus=document.activeElement;
@@ -6996,10 +7079,14 @@ function stFill(){
     : 'Not encrypted: anyone on the same Wi-Fi could read the key. Turn this off unless you need it.';
   $('#stLanAddressRow').hidden=!s.lan_active;
   $('#stLanAddress').textContent=s.lan_url||'';
-  $('#stPairBtn').disabled=!s.lan_active;
-  if(!_stPairTimer) $('#stPairHint').textContent=s.lan_active
-    ? 'Shows a one-time code to enter on the device.'
-    : 'Turn on network access above and restart Cagentic first.';
+  const tail=s.tailscale||{};
+  check('setTailscale',tail.on); $('#setTailscale').disabled=IS_REMOTE;   // off would shut out the phone that did it
+  if(IS_REMOTE) $('#stTailHint').textContent='This is how you are connected now. It can be turned off on the computer.';
+  $('#stTailProblemRow').hidden=!tail.problem;
+  $('#stTailProblem').textContent=tail.problem?tail.problem+' Cagentic looks again about once a minute.':'';
+  $('#stTailAddressRow').hidden=!tail.url; $('#stTailAddress').textContent=tail.url||'';
+  $('#stPairGroup').hidden=IS_REMOTE||!(tail.url||s.lan_active);
+  if(!_stPairTimer) $('#stPairHint').textContent='Shows a one-time code to enter on the device.';
   stLoadDevices(); stRenderPlanned();
   stRenderProviders(); stRenderToolGroups(); stRenderMemory(); tnFill(); stFoldNote();
 }
@@ -7255,6 +7342,10 @@ function svCard(s){
       s.state==='off'?act('service-connect','Switch on')+act('service-disconnect','Disconnect','quiet'):
       on?act('service-disconnect','Disconnect','quiet'):act('service-connect',s.problem?'Try again':'Connect'))+'</div></div>';
 }
+if(IS_REMOTE){
+  $('#stPane-connections').classList.add('look-only');
+  $('#svNote').textContent='Connect services on the computer itself: signing in opens a page there. What is connected works from here too.';
+}
 function svFill(has){
   const all=has.services||[], on=s=>!!s.state;
   stKeepFill($('#svGrid'),JSON.stringify([all,[..._svBusy]]),()=>[...all.filter(on),...all.filter(s=>!on(s))].map(svCard).join(''));
@@ -7285,6 +7376,8 @@ const ST_JOIN={
 };
 let _stJoin={kind:'',error:'',busy:false}, _stAccountAt='';
 function stNeedsAccounts(has){
+  if(IS_REMOTE) return '<p class="st-needs-line"><span class="st-dot'+((has.all||[]).length?' on':'')+'" aria-hidden="true"></span>'+
+    esc((has.all||[]).map(a=>a.name).join(', ')||'Your own calendar and mail aren\u2019t connected yet.')+'</p><small class="st-provider-note">They are connected on the computer itself.</small>';
   const all=has.all||[], of=a=>' data-name="'+esc(a.id)+'" data-kind="'+a.kind+'"', join=ST_JOIN[_stJoin.kind];
   const secret=id=>'<input id="'+id+'" data-keep class="st-input" type="password" autocomplete="off" spellcheck="false"';
   const row=a=>'<div class="st-mem-row"><div class="st-mem-text"><span>'+esc(a.name)+'</span><small'+(a.failed&&_stAccountAt!==a.id?' class="pending"':'')+' role="status">'+(_stAccountAt===a.id?'Reading\u2026':esc(a.said))+'</small>'+
@@ -7670,8 +7763,13 @@ $('#stPairBtn').onclick=async()=>{
     let left=+r.expires_in||120;
     $('#stPairCode').textContent=String(r.code||'').replace(/(\d{3})(\d{3})/,'$1 $2');
     $('#stPair').classList.remove('hidden'); $('#stPairBtn').classList.add('hidden');
-    $('#stPairHint').textContent='On the device, choose "'+(r.name||'this computer')+'" and enter the code.';
+    $('#stPairHint').textContent=r.tailscale?'Open '+r.address+' on the device and enter the code.':'On the device, choose "'+(r.name||'this computer')+'" and enter the code.';
+    const before=new Set((_devices||[]).map(d=>d.id));
     const tick=()=>{
+      if(left%2) stLoadDevices().then(()=>{   // it worked: say so here, too, and put the used code away
+        const added=(_devices||[]).find(d=>!before.has(d.id));
+        if(added&&_stPairTimer){ stPairStop(); stFill(); toast(added.name+' is paired'); }
+      });
       if(left<=0){ stPairStop(); stFill(); return; }
       $('#stPairLeft').textContent='Expires in '+Math.floor(left/60)+':'+String(left%60).padStart(2,'0'); left--;
     };
@@ -7943,11 +8041,8 @@ async function stLoadDevices(){
 }
 function stRenderDevices(){
   const list=$('#stDevices'); if(!list) return;
-  const all=_devices||[], s=state.settings||{};
+  const all=_devices||[];
   $('#stDevicesRemoveAll').hidden=all.length<2;
-  // A whole section said that nothing is paired, with no way to pair anything from it. The one
-  // that is open stays until it is left.
-  $('#stTab-devices').hidden=!(all.length||s.lan||s.lan_active||_stPane==='devices');
   list.innerHTML=all.length?all.map(d=>
     '<div class="st-mem-row" data-id="'+esc(d.id)+'"><div class="st-mem-text"><span>'+esc(d.name)+'</span>'+
     '<small>Paired '+esc(d.paired_at?new Date(d.paired_at*1000).toLocaleDateString(UI_LANG,{year:'numeric',month:'short',day:'numeric'}):'')+'</small></div>'+
@@ -8235,7 +8330,7 @@ const SEARCH_WORDS={
   'tg-shell':'terminal shell bash powershell', 'tg-browser':'extension websites', 'tg-github':'token', 'tg-mcp':'connect connectors', 'tg-life':'events appointments email mail mailbox google outlook',
   voice:'speech speak talk sound audio microphone mic dictation', prefVoiceOut:'speak talk sound voice', setVoice:'speaker language', lblRate:'faster slower voice', stVoiceTest:'voice test',
   notifications:'alerts alarm bell', setProactive:'calendar notifications alarm schedule', setDesktopNotifications:'alerts popups bell quiet mute reminders',
-  devices:'phone mobile tablet network', setLan:'phone wifi wlan', stPairBtn:'phone tablet connect', stDevicesRemoveAll:'phone tablet remove',
+  devices:'phone mobile tablet network tailscale vpn remote', setTailscale:'phone tablet remote vpn away anywhere', setLan:'phone wifi wlan', stPairBtn:'phone tablet connect', stDevicesRemoveAll:'phone tablet remove',
   shortcuts:'keyboard keys hotkeys', data:'privacy backup files', stExport:'save download backup', stExportAll:'save download backup',
   stOpenData:'files where backup', stOpenLogs:'problem error debug', stDeleteAll:'clear remove history', stEraseAll:'delete clear remove reset wipe',
   about:'version update licence license help open source bug report feedback', 'cu-settings-text':'version upgrade',

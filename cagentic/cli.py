@@ -2152,8 +2152,12 @@ def repl(
                 # Pairing needs a gateway a phone can reach, and network access is
                 # plain HTTP for now (checklist audit, gap 3), so this no longer
                 # offers to switch it on. Someone who set gateway.lan by hand made
-                # that choice knowingly; for them it works as before.
-                if not command_utils.boolean_value(config.get_value(cfg, "gateway.lan"), False):
+                # that choice knowingly; for them it works as before. Over Tailscale it is
+                # encrypted, and that switch is in the app, under Settings > Devices.
+                if not any(
+                    command_utils.boolean_value(config.get_value(cfg, key), False)
+                    for key in ("gateway.lan", "gateway.tailscale")
+                ):
                     from .gateway import LAN_PAUSED
 
                     ui.info(LAN_PAUSED)
@@ -2179,6 +2183,9 @@ def repl(
                         f"good for {minutes} minute(s) · this computer is "
                         f'"{remote.get("name", "")}"'
                     )
+                    if remote.get("tailscale"):
+                        ui.info(f"On the phone: open {remote['address']} and enter the code.")
+                        continue
                     ui.info(
                         "On the phone: add a Cagentic gateway and pick this computer "
                         "from the list, then enter the code."

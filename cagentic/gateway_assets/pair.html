@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="color-scheme" content="dark light" />
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/app-icon.png">
+<title>Cagentic</title>
+<!-- What a phone sees until it is paired. On its own, so that nobody who only reaches the address
+     is handed the app. Its colours are those of app.css. -->
+<style>
+  @font-face { font-family: 'Geist'; src: url('/fonts/Geist-Regular.woff2') format('woff2'); font-weight: 400; }
+  @font-face { font-family: 'Geist'; src: url('/fonts/Geist-SemiBold.woff2') format('woff2'); font-weight: 600; }
+  @font-face { font-family: 'Geist Mono'; src: url('/fonts/GeistMono-Medium.woff2') format('woff2'); font-weight: 500; }
+  :root { --bg: #000; --text: #ededed; --dim: #a1a1a1; --line: #6b6b6b; --field: #0a0a0a; --hot: #ff5a5f; }
+  @media (prefers-color-scheme: light) {
+    :root { --bg: #fff; --text: #0a0a0a; --dim: #5c5c5c; --line: #8a8a8a; --field: #fff; --hot: #d12f35; }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; background: var(--bg); color: var(--text);
+    font: 400 16px/1.5 'Geist', -apple-system, BlinkMacSystemFont, sans-serif;
+    display: flex; justify-content: center;
+    padding: max(18vh, 48px) max(24px, env(safe-area-inset-right)) 32px max(24px, env(safe-area-inset-left));
+  }
+  @media (max-height: 480px) { body { padding-top: 24px; } }
+  main { width: 100%; max-width: 340px; }
+  svg { width: 40px; height: 40px; display: block; margin-bottom: 24px; }
+  h1 { margin: 0 0 8px; font-size: 24px; line-height: 1.25; font-weight: 600; letter-spacing: -.01em; }
+  p { margin: 0; color: var(--dim); text-wrap: pretty; }
+  strong { color: var(--text); font-weight: 600; }
+  label { display: block; margin: 32px 0 8px; font-size: 14px; font-weight: 600; }
+  input {
+    width: 100%; height: 56px; padding: 0 16px; border: 1px solid var(--line); border-radius: 10px;
+    background: var(--field); color: var(--text); font: 500 24px/1 'Geist Mono', ui-monospace, monospace;
+    letter-spacing: .3em; -webkit-appearance: none; appearance: none;
+  }
+  input:focus-visible, button:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+  input[aria-invalid="true"] { border-color: var(--hot); }
+  button {
+    width: 100%; height: 48px; margin-top: 12px; border: 0; border-radius: 10px;
+    background: var(--text); color: var(--bg); font: inherit; font-weight: 600; cursor: pointer;
+  }
+  button:disabled { opacity: .5; cursor: default; }
+  #said { min-height: 24px; margin-top: 12px; font-size: 14px; color: var(--hot); }
+</style>
+</head>
+<body>
+<main>
+  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.36 12.36A8.37 8.37 0 0 0 15.86 4.58M12.36 3.64A8.37 8.37 0 0 0 4.58 8.14M3.64 11.64A8.37 8.37 0 0 0 8.14 19.42M11.64 20.36A8.37 8.37 0 0 0 19.42 15.86" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+  <h1>Pair this device</h1>
+  <p>In Cagentic on your computer, open <strong>Settings</strong>, then <strong>Devices</strong>, and press <strong>Show pairing code</strong>.</p>
+  <form id="form" novalidate>
+    <label for="code">Code</label>
+    <input id="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="7" aria-describedby="said" autofocus />
+    <button id="go" type="submit">Pair</button>
+    <p id="said" role="alert"></p>
+  </form>
+</main>
+<script src="/pair.js"></script>
+</body>
+</html>

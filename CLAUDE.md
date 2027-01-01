@@ -8,8 +8,8 @@ open. It is updated with every release, in the same pull request as the version.
 ## What this is
 
 Cagentic is a local-first personal assistant: a terminal REPL and a desktop app,
-where the desktop app is also the gateway (for a Chrome extension and paired
-phones; a native iOS client is shelved off `main`), all driving
+where the desktop app is also the gateway (for a Chrome extension and, over
+Tailscale, paired phones; a native iOS client is shelved off `main`), all driving
 one tool-calling loop against Ollama, OpenAI, or Anthropic. It has since absorbed a full coding agent
 (Collama) and a "personal OS" layer — goals, calendar, deadlines, inbox,
 routines.
@@ -572,6 +572,14 @@ Paired devices each hold their own token (`paired_devices.py`, stored as a
 SHA-256 only) so one can be removed alone. LAN exposure is plain HTTP, so the
 app no longer offers to turn it on (`gateway.LAN_PAUSED`); a hand-set
 `gateway.lan` still works until TLS arrives with the phone app.
+The way in for a phone is Tailscale (`tailnet.py`, Settings > Devices, `gateway.tailscale`): a second
+listener on the Tailscale address only, which the Tailscale program names, never guessed from the range.
+A request there has to call us by that address or name: one that says "localhost" is refused, since
+the page for this computer holds the gateway's own key. `/` gives a phone `pair.html` until it has a
+cookie from `/api/pair`, then the page with the phone's own key in it; the cookie never opens `/api/`.
+Where `tailscale serve --tcp` holds the port already, calls come in on 127.0.0.1 with that address as Host: that counts too.
+Another computer is another address (`/api/computers`, the sidebar's `#computerBtn`, on a phone only): it asks the
+person's own Tailscale devices for `/api/presence`, which tells the network a name and nothing more.
 `discovery.py` is a hand-rolled mDNS *responder* only (IPv4, `_cagentic._tcp.local.`)
 so a LAN client can find the gateway (it was built for the shelved iOS app, and runs only
 in LAN mode); it never browses.

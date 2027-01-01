@@ -1,0 +1,171 @@
+"""The whole way of a phone: the switch on the computer, the code on the phone, a chat, and out."""
+
+from __future__ import annotations
+
+import pytest
+
+sync_api = pytest.importorskip("playwright.sync_api")
+
+from cagentic import tailnet  # noqa: E402
+
+from .test_browser_smoke import send  # noqa: E402
+from .test_settings_page import gw, pg, until  # noqa: E402, F401
+
+HERE = "127.0.0.2"
+PHONE = {"viewport": {"width": 390, "height": 844}, "is_mobile": True, "has_touch": True}
+AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 20_0 like Mac OS X) AppleWebKit/605.1.15 Mobile"
+
+
+def test_a_phone_pairs_chats_and_is_removed(gw, pg, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(tailnet, "look", lambda: tailnet.Found(HERE, ("my-pc",)))
+    monkeypatch.setattr(tailnet, "in_range", lambda address: address.startswith("127."))
+    pg.evaluate("openSettings('devices')")
+    assert not pg.is_visible("#stPairBtn")  # nothing could reach it yet
+    pg.click("label.toggle:has(#setTailscale)")
+    pg.wait_for_selector("#stPairBtn:visible")
+    address = pg.text_content("#stTailAddress")
+    assert address == f"http://{HERE}:{gw.port}"
+    pg.click("#stPairBtn")
+    pg.wait_for_selector("#stPair:not(.hidden)")
+    code = pg.text_content("#stPairCode")
+
+    context = pg.context.browser.new_context(**PHONE, user_agent=AGENT)
+    phone = context.new_page()
+    wrong = []
+    phone.on("pageerror", lambda error: wrong.append(str(error)))
+    phone.goto(address)
+    phone.fill("#code", "000 000" if code != "000 000" else "111 111")
+    phone.wait_for_selector("#said:has-text('isn’t right')")
+    phone.locator("#code").press_sequentially(code)  # sent with the last digit
+    phone.wait_for_selector("#input:enabled")
+    until(lambda: phone.evaluate("state.bootReady"))
+
+    # The computer says so by itself, and puts the used code away.
+    pg.wait_for_selector("#stDevices:has-text('iPhone')")
+    until(lambda: not pg.is_visible("#stPair"))
+
+    assert phone.evaluate("document.documentElement.scrollWidth") <= 390
+    send(phone, "hello from the phone")
+    phone.wait_for_selector(".msg-row.assistant")
+    phone.evaluate("openSettings('devices')")
+    assert phone.is_disabled("#setTailscale") and not phone.is_visible("#stPairBtn")
+    # Refused because only the computer may do it, which doesn't mean that the phone was removed.
+    phone.evaluate("api('/api/accounts',{}).catch(()=>{})")
+    phone.wait_for_timeout(500)
+    assert not phone.is_visible("text=isn’t paired with your computer")
+    # Signing in to a service opens a page on the computer, so a phone isn't offered what is refused.
+    phone.evaluate("stSelectPane('connections')")
+    phone.wait_for_selector("#svNote:has-text('on the computer itself')")
+    phone.wait_for_selector(".sv-card:has-text('Notion')")
+    assert phone.locator("#stPane-connections .sv-acts button:visible").count() == 0
+    phone.reload()  # it stays signed in
+    phone.wait_for_selector("#input:enabled")
+
+    pg.click("#stDevices button")
+    pg.click("#confirmOk")
+    until(lambda: pg.locator("#stDevices button").count() == 0)
+    phone.evaluate("api('/api/settings').catch(()=>{})")
+    phone.wait_for_selector("text=isn’t paired with your computer", state="attached")
+    phone.reload()
+    phone.wait_for_selector("text=Pair this device")
+    assert wrong == []
+    context.close()
+
+
+def test_nothing_lies_under_the_clock_or_the_bar_at_the_bottom(pg):  # noqa: F811
+    """On a home screen the page is as high as the phone. The header and the sidebar lay under the
+    clock there, because later rules undid the ones that made room for it."""
+    context = pg.context.browser.new_context(**PHONE)
+    phone = context.new_page()
+    context.new_cdp_session(phone).send(
+        "Emulation.setSafeAreaInsetsOverride", {"insets": {"top": 59, "bottom": 34}}
+    )
+    phone.goto(pg.url)
+    phone.wait_for_selector("#input:enabled")
+    until(lambda: phone.evaluate("state.bootReady"))
+    send(phone, "hello")
+    phone.wait_for_selector(".msg-row.assistant")
+
+    def box(selector: str) -> tuple[float, float]:
+        found = phone.locator(selector).first.bounding_box()
+        return found["y"], found["y"] + found["height"]
+
+    assert box("#logsBtn")[0] >= 59
+    assert box(".msg-row.user")[0] >= box(".hud-header")[1]
+    assert box("#cmdBox")[1] <= 844 - 34
+    phone.evaluate("openSettings('data')")
+    phone.wait_for_timeout(300)
+    top, bottom = box("#settingsModal .modal-card")
+    assert top >= 59 and bottom <= 844 - 34
+    phone.evaluate("closeSettings(); openSessions()")
+    phone.wait_for_timeout(400)
+    assert box("#closeSessionsBtn")[0] >= 59 and box("#sessionsPanel .sidebar-foot")[1] <= 844 - 34
+    context.close()
+
+
+def test_switching_to_another_computer(gw, pg, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(tailnet, "look", lambda: tailnet.Found(HERE, ("my-pc",)))
+    monkeypatch.setattr(tailnet, "in_range", lambda address: address.startswith("127."))
+    other = f"http://127.0.0.3:{gw.port}"
+    monkeypatch.setattr(tailnet, "other_computers", lambda _p: [{"name": "MacBook", "url": other}])
+    monkeypatch.setattr(gw, "advertised_name", lambda: "Mete-PC")
+    pg.wait_for_timeout(200)
+    assert not pg.is_visible("#computerBtn")  # the window of the app is about this computer
+    gw.tailnet.open(wait=True)
+    context = pg.context.browser.new_context(**PHONE, user_agent=AGENT)
+    phone = context.new_page()
+    phone.route(f"{other}/", lambda route: route.fulfill(body="the other one"))
+    phone.goto(f"http://{HERE}:{gw.port}")
+    phone.locator("#code").press_sequentially(gw.begin_pairing()["code"])
+    phone.wait_for_selector("#input:enabled")
+    phone.click("#logsBtn")
+    phone.wait_for_selector("#computerBtn:has-text('Mete-PC')")
+
+    # One that went to sleep is still offered, and the list is there when this one sleeps too.
+    monkeypatch.setattr(tailnet, "other_computers", lambda _p: [])
+    gw._computers = (-60.0, [])
+    phone.evaluate("loadComputers()")
+    phone.click("#computerBtn")
+    phone.wait_for_selector("#ctxMenu:has-text('not answering')")
+    menu = phone.locator("#ctxMenu").bounding_box()
+    assert menu["y"] >= 0 and menu["y"] + menu["height"] <= 844
+    phone.route("**/api/bootstrap*", lambda route: route.abort())
+    phone.keyboard.press("Escape")
+    phone.evaluate("closeSessions(); reconcileCurrent()")
+    phone.click(".note-act:has-text('Open MacBook')")
+    phone.wait_for_url(f"{other}/")
+    context.close()
+
+
+def test_thoughts_stay_the_way_they_were_left(pg):  # noqa: F811
+    """Mete, Jan 2027: wants reasoning to stay folded or open after leaving and coming back."""
+    send(pg, "quote the rules")
+    pg.wait_for_selector(".think-box")
+    until(lambda: not pg.evaluate("state.busy"))
+
+    def opened() -> bool:
+        return pg.evaluate("document.querySelector('.think-box').open")
+
+    def come_back() -> None:
+        pg.reload()
+        pg.wait_for_selector(".think-box", state="attached")
+
+    come_back()
+    assert not opened()
+    pg.click(".think-box > summary")
+    come_back()
+    assert opened() and pg.text_content(".think-body").strip()
+    pg.click(".think-box > summary")
+    come_back()
+    assert not opened()
+    # The search opens a box to show a match, which is nobody's choice.
+    pg.evaluate("document.querySelector('.think-box').open=true")
+    come_back()
+    assert not opened()
+
+    # Opened while it is still thinking, and left in the middle.
+    send(pg, "ponder this")
+    pg.click(".think-box.live > summary")
+    pg.reload()
+    pg.wait_for_selector(".think-box.live[open]")
+    assert not opened()  # the first one
