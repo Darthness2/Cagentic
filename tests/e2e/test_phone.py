@@ -16,6 +16,13 @@ PHONE = {"viewport": {"width": 390, "height": 844}, "is_mobile": True, "has_touc
 AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 20_0 like Mac OS X) AppleWebKit/605.1.15 Mobile"
 
 
+def write(phone, text):
+    """Return is a new line on a phone, so it is the button that sends."""
+    phone.fill("#input", text)
+    phone.tap("#send")
+    phone.wait_for_function("state.busy||getThread().querySelector('.msg-row.assistant')")
+
+
 def test_a_phone_pairs_chats_and_is_removed(gw, pg, monkeypatch):  # noqa: F811
     monkeypatch.setattr(tailnet, "look", lambda: tailnet.Found(HERE, ("my-pc",)))
     monkeypatch.setattr(tailnet, "in_range", lambda address: address.startswith("127."))
@@ -45,7 +52,7 @@ def test_a_phone_pairs_chats_and_is_removed(gw, pg, monkeypatch):  # noqa: F811
     until(lambda: not pg.is_visible("#stPair"))
 
     assert phone.evaluate("document.documentElement.scrollWidth") <= 390
-    send(phone, "hello from the phone")
+    write(phone, "hello from the phone")
     phone.wait_for_selector(".msg-row.assistant")
     phone.evaluate("openSettings('devices')")
     assert phone.is_disabled("#setTailscale") and not phone.is_visible("#stPairBtn")
@@ -83,7 +90,7 @@ def test_nothing_lies_under_the_clock_or_the_bar_at_the_bottom(pg):  # noqa: F81
     phone.goto(pg.url)
     phone.wait_for_selector("#input:enabled")
     until(lambda: phone.evaluate("state.bootReady"))
-    send(phone, "hello")
+    write(phone, "hello")
     phone.wait_for_selector(".msg-row.assistant")
 
     def box(selector: str) -> tuple[float, float]:
@@ -92,11 +99,14 @@ def test_nothing_lies_under_the_clock_or_the_bar_at_the_bottom(pg):  # noqa: F81
 
     assert box("#logsBtn")[0] >= 59
     assert box(".msg-row.user")[0] >= box(".hud-header")[1]
-    assert box("#cmdBox")[1] <= 844 - 34
+    # That bar is 13 pixels high and the phone keeps 34 free for it. With all of them, and a margin of
+    # its own, the message box stood far above the edge.
+    assert 844 - 34 < box("#cmdBox")[1] <= 844 - 22
     phone.evaluate("openSettings('data')")
     phone.wait_for_timeout(300)
-    top, bottom = box("#settingsModal .modal-card")
-    assert top >= 59 and bottom <= 844 - 34
+    assert box("#settingsModal .st-head")[0] >= 59
+    phone.evaluate("$('#stBody').scrollTop=1e6")
+    assert box("#stPane-data")[1] <= 844 - 34
     phone.evaluate("closeSettings(); openSessions()")
     phone.wait_for_timeout(400)
     assert box("#closeSessionsBtn")[0] >= 59 and box("#sessionsPanel .sidebar-foot")[1] <= 844 - 34
@@ -169,3 +179,104 @@ def test_thoughts_stay_the_way_they_were_left(pg):  # noqa: F811
     pg.reload()
     pg.wait_for_selector(".think-box.live[open]")
     assert not opened()  # the first one
+    pg.click("#stopBtn")  # it thinks for eight seconds, and the next test has no use for that
+
+
+@pytest.fixture
+def phone(pg):  # noqa: F811
+    """The page as a phone has it. Its keyboard is a stand-in: `_keyboard(336)` covers that much."""
+    context = pg.context.browser.new_context(**PHONE, user_agent=AGENT)
+    context.add_init_script(
+        "const seen=new EventTarget();"
+        "Object.assign(seen,{height:innerHeight,width:innerWidth,scale:1,offsetTop:0});"
+        "Object.defineProperty(window,'visualViewport',{value:seen});"
+        "window._keyboard=h=>{ seen.height=innerHeight-h; seen.dispatchEvent(new Event('resize')); };"
+    )
+    page = context.new_page()
+    wrong = []
+    page.on("pageerror", lambda error: wrong.append(str(error)))
+    page.goto(pg.url)
+    page.wait_for_selector("#input:enabled")
+    until(lambda: page.evaluate("state.bootReady"))
+    yield page
+    assert wrong == []
+    context.close()
+
+
+def test_writing_with_a_phones_keyboard(phone):
+    phone.tap("#input")
+    phone.keyboard.type("one")
+    phone.keyboard.press("Enter")
+    phone.keyboard.type("two")
+    assert phone.input_value("#input") == "one\ntwo"
+    # The page ends where the keyboard begins, with the top row still there.
+    phone.evaluate("_keyboard(336)")
+    until(lambda: phone.locator("#cmdBox").bounding_box()["y"] < 844 - 336)
+    box = phone.locator("#cmdBox").bounding_box()
+    assert 844 - 336 - 20 < box["y"] + box["height"] <= 844 - 336
+    assert phone.locator(".hud-header").bounding_box()["y"] == 0
+    phone.tap("#send")
+    # It goes when the message does, and no reply brings it back.
+    phone.wait_for_selector(".msg-row.assistant:not(.live) [data-act='copy']")
+    until(lambda: not phone.evaluate("state.busy"))
+    assert phone.evaluate("document.activeElement!==input")
+    phone.evaluate("_keyboard(0)")
+    until(lambda: phone.locator("#cmdBox").bounding_box()["y"] > 700)
+
+
+def swipe(page, start, end, y=400):
+    client = page.context.new_cdp_session(page)
+    say = lambda kind, points: client.send(  # noqa: E731
+        "Input.dispatchTouchEvent", {"type": kind, "touchPoints": points}
+    )
+    say("touchStart", [{"x": start, "y": y}])
+    for step in range(1, 9):
+        say("touchMove", [{"x": start + (end - start) * step / 8, "y": y}])
+    say("touchEnd", [])
+
+
+def test_the_chats_come_and_go_with_the_finger(phone):
+    is_open = "$('#sessionsPanel').classList.contains('open')"
+    swipe(phone, 60, 330)
+    until(lambda: phone.evaluate(is_open))
+    until(lambda: phone.locator("#sessionsPanel").bounding_box()["x"] == 0)
+    swipe(phone, 300, 30)
+    until(lambda: not phone.evaluate(is_open))
+    assert phone.evaluate("$('#backdrop').classList.contains('hidden')&&!$('#app').inert")
+
+
+def test_settings_are_a_list_and_then_a_page(phone):
+    phone.evaluate("openSettings()")
+    assert phone.text_content("#stPaneTitle") == "Settings"
+    assert not phone.is_visible("#stBody") and not phone.is_visible("#stTab-shortcuts")
+    phone.tap("#stTab-appearance")
+    assert phone.text_content("#stPaneTitle") == "Appearance"
+    assert phone.is_visible("#stPane-appearance") and not phone.is_visible(".st-tabs")
+    card = phone.locator(".st-card").bounding_box()
+    assert (card["x"], card["y"], card["width"], card["height"]) == (0, 0, 390, 844)
+    phone.tap("#stBack")
+    assert phone.is_visible("#stTab-appearance") and not phone.is_visible("#stBody")
+    phone.tap("#closeSettings")
+    phone.evaluate("openSettings('general')")  # asked for by name: the page itself
+    assert phone.is_visible("#stPane-general") and not phone.is_visible("[data-pref='sendKey']")
+
+
+def test_a_chat_at_the_size_of_a_phone(phone):
+    for text in ("first", "second"):
+        write(phone, text)
+        until(lambda: not phone.evaluate("state.busy"))
+    rows = phone.locator(".msg-row.user")
+    until(lambda: rows.count() == 2)
+    # Copy and edit stand under the last message, and come under another one with a tap on it.
+    assert not rows.nth(0).locator("[data-act='edit']").is_visible()
+    assert rows.nth(1).locator("[data-act='edit']").is_visible()
+    rows.nth(0).locator(".bubble").tap()
+    assert rows.nth(0).locator("[data-act='edit']").is_visible()
+    # The answer begins at the left edge, where a column for the logo was.
+    assert phone.locator(".msg-row.assistant .msg-body").first.bounding_box()["x"] <= 16
+    # What was tapped doesn't stay lit: no rule for a mouse is left.
+    left = """[...document.styleSheets].flatMap(s=>[...s.cssRules]).flatMap(r=>r.media?[...r.cssRules]:[r])
+      .filter(r=>/^[^]*:hover/.test((r.selectorText||'').replace(/::-webkit.*/,''))).length"""
+    assert phone.evaluate(left) == 0
+    phone.tap("#newMissionBtn")
+    until(lambda: phone.evaluate("$('#app').classList.contains('empty-chat')"))

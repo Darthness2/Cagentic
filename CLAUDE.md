@@ -575,7 +575,9 @@ app no longer offers to turn it on (`gateway.LAN_PAUSED`); a hand-set
 The way in for a phone is Tailscale (`tailnet.py`, Settings > Devices, `gateway.tailscale`): a second
 listener on the Tailscale address only, which the Tailscale program names, never guessed from the range.
 A request there has to call us by that address or name: one that says "localhost" is refused, since
-the page for this computer holds the gateway's own key. `/` gives a phone `pair.html` until it has a
+the page for this computer holds the gateway's own key. On a phone the page is laid out by the block "A phone" in `app.css` and `PHONE_MEDIA`/`TOUCHED` in
+`app.js`: small and touched, never just narrow.
+`/` gives a phone `pair.html` until it has a
 cookie from `/api/pair`, then the page with the phone's own key in it; the cookie never opens `/api/`.
 Where `tailscale serve --tcp` holds the port already, calls come in on 127.0.0.1 with that address as Host: that counts too.
 Another computer is another address (`/api/computers`, the sidebar's `#computerBtn`, on a phone only): it asks the

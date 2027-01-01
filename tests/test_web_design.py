@@ -288,7 +288,7 @@ class TestOneLook(unittest.TestCase):
             r'<button class="([^"]*)"[^>]*role="menuitem',
             menu[: menu.index("</div>\n      </div>")],
         )
-        self.assertEqual(len(rows), 6)
+        self.assertEqual(len(rows), 7)
         self.assertTrue(all(row.startswith("ctx-item") for row in rows), rows)
 
     def test_what_floats_is_solid(self) -> None:

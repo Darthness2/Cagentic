@@ -11,6 +11,7 @@
 <link rel="apple-touch-icon" href="/app-icon.png">
 <meta name="mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-title" content="Cagentic" />
   <title>Cagentic</title>
 <link rel="stylesheet" href="/app.css" />
 </head>
@@ -190,6 +191,7 @@
           <button class="ctx-item" id="hmProject" type="button" role="menuitem"><svg class="ico" aria-hidden="true"><use href="#i-folder"/></svg><span id="hmProjectLabel">Add to project</span></button>
           <button class="ctx-item" id="hmUnfile" type="button" role="menuitem" hidden><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg>Remove from project</button>
           <button class="ctx-item" id="hmCopy" type="button" role="menuitem"><svg class="ico" aria-hidden="true"><use href="#i-copy"/></svg>Copy chat</button>
+          <button class="ctx-item" id="hmContext" type="button" role="menuitem" hidden><svg class="ico" aria-hidden="true"><use href="#i-gauge"/></svg><span></span></button>
           <button class="ctx-item" id="voiceOutBtn" type="button" role="menuitemcheckbox" aria-checked="false"><svg class="ico" aria-hidden="true"><use href="#i-volume"/></svg>Read replies aloud<svg class="ico ctx-tick" aria-hidden="true"><use href="#i-check"/></svg></button>
           <div class="ctx-sep" role="separator"></div>
           <button class="ctx-item ctx-danger" id="hmDelete" type="button" role="menuitem"><svg class="ico" aria-hidden="true"><use href="#i-trash"/></svg>Delete</button>
@@ -313,6 +315,7 @@
     </nav>
     <div class="st-main">
       <div class="st-head">
+        <button id="stBack" class="icon-btn" type="button" aria-label="All settings" hidden><svg class="ico" aria-hidden="true"><use href="#i-chevron-down"/></svg></button>
         <h3 class="st-pane-title" id="stPaneTitle">General</h3>
         <span id="settingsStatus" class="settings-status" role="status" aria-live="polite"></span>
         <button id="closeSettings" class="icon-btn" type="button" aria-label="Close settings"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
@@ -333,7 +336,7 @@
               </div>
             </div>
             <div class="st-row">
-              <div class="st-label"><label for="prefStarters">Suggestions on a new chat</label><small>Show a few starting points under the message box.</small></div>
+              <div class="st-label"><label for="prefStarters">Suggestions on a new chat</label><small>Show a few starting points with the message box.</small></div>
               <label class="toggle"><input id="prefStarters" type="checkbox" data-pref="starters" /><span></span></label>
             </div>
           </div>
@@ -911,6 +914,7 @@
       <label class="sr-only" for="paletteInput">Search chats, projects and settings</label>
       <input id="paletteInput" dir="auto" type="text" role="combobox" aria-expanded="true" aria-controls="paletteList" aria-autocomplete="list" placeholder="Search chats, projects and settings" autocomplete="off" spellcheck="false" />
       <kbd>Esc</kbd>
+      <button id="palClose" class="icon-btn" type="button" aria-label="Close search" tabindex="-1"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
     </div>
     <div id="paletteList" class="pal-list" role="listbox" aria-label="Results"></div>
     <div class="pal-foot"><span><kbd>&uarr;</kbd><kbd>&darr;</kbd> to move</span><span><kbd>Enter</kbd> to open</span></div>

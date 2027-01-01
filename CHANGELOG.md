@@ -4,6 +4,24 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## 0.8.1.1 — 2027-01-01
+
+**The page on a phone is made for a phone.** A window on a computer looks as it did.
+
+- **The chat has the whole width.** The column for the logo is gone there, the buttons under a message
+  stand close together, and the line with the model and the speed is no longer cut off. Copy and edit
+  show under your last message; tap an older one for its own.
+- **The message box is at the bottom, also in a new chat**, close to the edge of the screen. Return
+  starts a new line and the button sends, after which the keyboard goes away and doesn't come back by
+  itself.
+- **The page makes room for the keyboard**, so the message box and the top row both stay in sight.
+- **Swipe right for your chats**, and left to put them away. New chat has a button at the top.
+- **Settings is a list of pages with a way back**, and Settings, Models and Search fill the screen.
+  Keyboard shortcuts and other things that a phone doesn't have are left out there.
+- Larger text in menus, lists and settings.
+- A button you tapped no longer stays lit, and Safari no longer zooms in on a field.
+- The context meter is in the chat's menu, and under the message box once it is half full.
+
 ## 0.8.1 — 2027-01-01
 
 - **Cagentic on your phone.** Turn on "Open Cagentic on your phone" in Settings > Devices, open the

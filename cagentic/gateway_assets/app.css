@@ -3573,6 +3573,138 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
   .mb-toast.app-toast { top: calc(60px + var(--s-2) + env(safe-area-inset-top)); }
 }
 
+/* ===== A phone ==============================================================
+   The page on a phone is used like an app: with a thumb, without a mouse, often from the home screen.
+   Only there (small and touched), so a narrow window on a computer and Chrome's side panel, which have a
+   mouse, keep what they had. `app.js` takes the mouse's `:hover` out on a touch screen, since a phone
+   leaves it on whatever was tapped last. */
+@media (hover: none) and (pointer: coarse) {
+  html { -webkit-tap-highlight-color: transparent; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; overscroll-behavior: none; }
+  body { overscroll-behavior: none; }
+  button, summary, label, [role="option"], .chat-item-j, .sess-group-head { touch-action: manipulation; }
+  button, summary, .hud-header, .sessions-panel, .st-tabs, .ctx-menu { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  /* Keys that a phone doesn't have. */
+  #sidebarSearchBtn kbd, .pal-search kbd, .pal-foot, .pal-item kbd, .perm-btns kbd, .ix-btn kbd, .keyboard-hint,
+  #stTab-shortcuts, .st-row:has([data-pref="sendKey"]) { display: none !important; }
+  /* Safari zooms into a field whose letters are smaller than this, and stays there. */
+  input:not([type="checkbox"], [type="radio"], [type="range"]), textarea, select { font-size: max(16px, var(--fs-base)) !important; }
+  /* The frame around what has the focus is for a keyboard. After a tap it stood around whatever the page
+     had given the focus to, like the way back in Settings. With a real keyboard it is there. */
+  :root:not(.keyed) :is(button, summary, a, [role], [tabindex]):focus-visible { outline: none !important; }
+  .sessions-panel.dragged, .backdrop.dragged { transition: none; }
+}
+#palClose, #stBack { display: none; }
+@media (max-width: 640px) and (pointer: coarse) {
+  /* Round at the ends, and still a box once it has several lines. */
+  :root { --r-box: 26px; --fs-xs: 13px; --fs-sm: 15px; --bar-h: 48px; --gutter: var(--s-4); --foot: max(10px, calc(env(safe-area-inset-bottom) - 8px)); }
+  /* The keyboard covers the bar at the bottom, which then needs no room. */
+  :root.typing { --foot: 8px; }
+  .typing .modal { bottom: auto; height: var(--seen-h); }
+
+  .hud-header {
+    height: calc(var(--bar-h) + env(safe-area-inset-top)); min-height: calc(var(--bar-h) + env(safe-area-inset-top));
+    padding-inline: var(--s-1);
+  }
+  .model-switch { padding-inline: var(--s-1); }
+  .ms-name { font-size: 16px; font-weight: 600; }
+  .ms-state { font-size: 13px; }
+  #app:not(.empty-chat) .hdr-right #newMissionBtn { display: inline-flex; }
+
+  /* The answer has the whole width. Beside it stood a column for the logo, a tenth of the screen. */
+  .msg-row.assistant { grid-template-columns: minmax(0, 1fr); }
+  .msg-row.assistant > .j-avatar, .thinking-row .j-avatar { display: none; }
+  .msg-row.assistant .assistant-content { grid-column: 1; }
+  .msg-row.user .bubble { max-width: 86%; }
+  /* As close together as they are on a computer; what answers to a thumb reaches beyond the picture. */
+  .msg-actions { gap: 0; }
+  .msg-act-btn:not(.edit-save, .edit-cancel) { min-width: 40px; width: 40px; min-height: 36px; height: 36px; }
+  .msg-act-btn:not(.edit-save, .edit-cancel)::after { content: ""; position: absolute; inset: -4px 0; }
+  .msg-actions.reply { margin-left: -12px; flex-wrap: wrap; }
+  .msg-row.user .msg-actions { margin-right: -10px; }
+  .msg-actions .done-stats { flex: 1 0 100%; margin: 0 0 0 12px; white-space: normal; line-height: 1.5; }
+  /* Under every message of yours they were half of what a chat showed. The last one has them, the others
+     after a tap on the message. */
+  .msg-row.user:not(.versioned, .editing, .tapped, :nth-last-child(1 of .msg-row.user)) .msg-actions { display: none; }
+
+  .cmd-area, #app.empty-chat .cmd-area { padding: var(--s-2) var(--s-3) var(--foot); }
+  .cmd-box, .cmd-box:focus-within, #app.empty-chat .cmd-box, #app.empty-chat .cmd-box:focus-within { min-height: 52px; padding: 4px; border-radius: var(--r-box); align-items: flex-end; }
+  /* A new chat: the box where it stays once you write, in reach of the thumb. */
+  #app.empty-chat .main-area { margin-block: auto; }
+  #app.empty-chat .cmd-area { display: flex; flex-direction: column; margin-bottom: 0; }
+  #app.empty-chat .starter-prompts { order: -1; margin: 0 auto var(--s-2); }
+  .typing #app.empty-chat:not(.no-model) .starter-prompts { display: none; }
+  .cb-copy { min-height: 38px; }
+  .cmd-box textarea { min-height: 42px; line-height: 24px; padding: 9px 2px; }
+  .cmd-box.tall { padding: 6px; }
+  .icon-action, .exec-btn, #app.empty-chat .icon-action, #app.empty-chat .exec-btn { min-width: 42px; min-height: 42px; width: 42px; height: 42px; border-radius: 50%; }
+  /* The meter shows once there is something to say. Until then it is behind the dots. */
+  #app:not(.empty-chat) .cmd-footer:has(.token-stats:is(.quiet, .hidden)) { min-height: 0; margin: 0; }
+  .token-stats.quiet { display: none; }
+  .ctx-panel { width: 100%; }
+  .attach-bar, .attach-note, .queue { padding-inline: var(--s-1); }
+
+  .model-menu {
+    left: var(--s-2); right: var(--s-2); top: calc(var(--bar-h) + env(safe-area-inset-top));
+    max-height: calc(var(--dialog-h) - var(--bar-h) - var(--s-3));
+  }
+  .model-menu .mm-item, .mm-link { min-height: 48px; }
+  .header-actions .ctx-menu, .notice-panel { top: calc(var(--bar-h) + env(safe-area-inset-top)); }
+  .ctx-menu { min-width: 236px; }
+  .ctx-item { font-size: 16px; gap: var(--s-3); padding-inline: var(--s-3); }
+
+  .sessions-panel { width: min(86vw, 340px); border-right: 0; }
+  .sidebar-new-chat, .sidebar-utility, .chat-item-j, .chat-item-j .ci-title { font-size: 16px; }
+  .sess-group-head { font-size: 14px; }
+
+  /* Windows fill the screen, as they do in any app. As boxes they lost a tenth of it on each side. */
+  .modal:has(> :is(.st-card, .mb-card, .pal-card)) { padding: 0; align-items: stretch; background: var(--elev-4); -webkit-backdrop-filter: none; backdrop-filter: none; }
+  .modal > :is(.st-card, .mb-card, .pal-card) {
+    width: 100%; max-width: none; height: 100%; max-height: none; border: 0; border-radius: 0; box-shadow: none;
+    padding-top: env(safe-area-inset-top);
+  }
+  .modal-card.st-card { display: flex; flex-direction: column; }
+  .st-main { display: contents; }
+  .st-head { order: 0; min-height: var(--bar-h); flex: none; gap: 0; padding: 0 var(--s-1) 0 var(--s-4); border-bottom: 1px solid var(--border); }
+  .st-head:has(#stBack:not([hidden])) { padding-left: var(--s-1); }
+  .st-pane-title { font-size: 17px; }
+  #stBack:not([hidden]) { display: inline-flex; }
+  #stBack .ico { transform: rotate(90deg); }
+  .settings-status { margin-left: var(--s-3); }
+  .st-nav { order: 1; flex: 1; min-height: 0; overflow-y: auto; border: 0; padding: var(--s-2) var(--s-2) calc(var(--foot) + var(--s-3)); display: none; }
+  .st-nav-title { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .st-tabs { flex-direction: column; overflow: visible; padding: 0; gap: 0; -webkit-mask-image: none; mask-image: none; }
+  .st-tab, .st-tab.active { width: 100%; height: 50px; padding-inline: var(--s-3); gap: var(--s-3); font-size: 16px; background: none; color: var(--text); font-weight: 400; }
+  .st-tab:not([hidden]) { flex: none; }
+  .st-tab::after { content: ""; width: 7px; height: 7px; margin-left: auto; border: solid var(--text-dim); border-width: 1.5px 1.5px 0 0; transform: rotate(45deg); }
+  .st-tab:active { background: var(--surface-2); }
+  .modal-body.st-body { order: 2; flex: 1; min-height: 0; max-height: none; padding: var(--s-4) var(--s-4) calc(var(--foot) + var(--s-5)); overscroll-behavior: contain; }
+  .st-card.all .st-nav { display: block; }
+  .st-card.all .st-body { display: none; }
+  .st-row:has([data-pref="width"]) { display: none; }
+  .st-label { font-size: 15px; }
+  .st-btn, .mb-btn { min-height: 40px; }
+  .mb-list, .mb-detail { padding-bottom: calc(var(--foot) + var(--s-4)); overscroll-behavior: contain; }
+
+  .modal.pal-modal { padding: 0; }
+  .pal-list { flex: 1; height: auto; min-height: 0; padding-bottom: calc(var(--foot) + var(--s-2)); overscroll-behavior: contain; }
+  .pal-search { padding-right: var(--s-1); flex: none; }
+  #palClose { display: inline-flex; }
+  .pal-item { min-height: 48px; font-size: 16px; }
+  .pal-item.active { background: none; }
+  .pal-item:active { background: var(--surface-2); }
+  .modal-foot button { min-height: 46px; font-size: 16px; }
+}
+/* A phone on its side: 400 pixels of height, and the bars had a third of them. */
+@media (max-height: 480px) and (pointer: coarse) {
+  .hud-header { height: calc(48px + env(safe-area-inset-top)); min-height: calc(48px + env(safe-area-inset-top)); }
+  .cmd-area, #app.empty-chat .cmd-area { padding-bottom: max(6px, calc(env(safe-area-inset-bottom) - 12px)); }
+  #app .cmd-footer:has(.token-stats:is(.quiet, .hidden)) { display: none; }
+  /* The notch is at the side then. */
+  .j-thread, .cmd-area, #app.empty-chat .cmd-area {
+    padding-left: max(var(--gutter), env(safe-area-inset-left)); padding-right: max(var(--gutter), env(safe-area-inset-right));
+  }
+}
+
 @media print {
   @page { margin: 16mm 14mm; }
   body > :not(#app), #app > :not(.main-area), .chat-stage > :not(.center-stack), .center-stack > :not(.chat-log),
