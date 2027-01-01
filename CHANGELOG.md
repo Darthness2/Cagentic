@@ -11,6 +11,10 @@ publishes a release.
 - **Large mixture-of-experts models are no longer "Too big"** where Magnitude can read what doesn't fit in
   memory from the disk. They say "Runs slowly with Magnitude" and why. "Too big" stays for what it
   can't run either.
+- **Run a model without the part that sees pictures**: Settings > Tuning > Advanced > "Load the picture part
+  only when needed". Ollama keeps that part in memory all the time, 3.9 GB beside a Muse Glimmer 1.5 30B of
+  10.7 GB. Turned on, it stays out until a chat has a picture, and then the model is loaded again with it.
+  Nothing is downloaded again. Off unless you turn it on; only for models that run with Ollama.
 - **A label no longer goes missing** in a model search when the sizes came in while the list was being made.
 
 ## 0.8.1.1 — 2027-01-01

@@ -1294,15 +1294,22 @@ def find(query: str = "", sort: str = "trending", here: Callable[[], Here] | Non
 _INCOMPLETE = "Parts of it are missing on Hugging Face, so it can't be downloaded"
 
 
-def fit_quants(info: dict, hw: hardware.Hardware, **model: Any) -> dict:
+def fit_quants(
+    info: dict, hw: hardware.Hardware, without_pictures: bool = False, /, **model: Any
+) -> dict:
     """`hf_files` output with a fit per file, and the recommendation for this computer.
 
     *model* is what else is known for `hardware.verdict`: the architecture, the context asked for.
-    Returns a copy: the listing it is given is cached and shared between requests.
+    *without_pictures*: the part that sees them stays out of memory (`picture_part`), so it doesn't
+    count. Returns a copy: the listing it is given is cached and shared between requests.
     """
     model["name"] = info.get("repo") or ""
+
+    def loaded(q: dict) -> int:
+        return int(q.get("size") or 0) - (int(q.get("pictures") or 0) if without_pictures else 0)
+
     quants = [
-        {**q, **hardware.verdict(hw, int(q.get("size") or 0), **model)}
+        {**q, **hardware.verdict(hw, loaded(q), **model)}
         if q.get("downloadable", True)
         else {**q, "fit": "unknown", "fit_note": _INCOMPLETE}
         for q in info["quants"]
@@ -2011,7 +2018,8 @@ def hf_files(repo: str) -> dict:
         # a file "of 15.7 GB" downloaded as 19.5 (Muse Glimmer 1.5).
         for model in models:
             projector = _pick_projector(projectors, model["quant"])
-            model["size"] += projector["size"] if projector else 0
+            model["pictures"] = projector["size"] if projector else 0
+            model["size"] += model["pictures"]
         quants = sorted(models, key=lambda m: (m["size"], m["label"]))
         if len(_smallest) > 2000:
             _smallest.clear()

@@ -2881,6 +2881,12 @@ class QueryEngine:
             self._sight[key] = sight
         return self._sight.get(key)
 
+    def has_pictures(self) -> bool:
+        """Will the next request hold a picture?"""
+        return (
+            any(sent_images(m) for m in view(self.messages)) and self.sees_pictures() is not False
+        )
+
     def user_message(
         self, prompt: str, visible_prompt: str, piped: str = ""
     ) -> tuple[dict, list[Message]]:

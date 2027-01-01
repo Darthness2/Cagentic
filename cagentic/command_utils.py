@@ -206,8 +206,11 @@ def apply_runtime_setting(state: Any, engine: Any, key: str, value: Any) -> bool
     if key == "ollama.think" and hasattr(engine.client, "think"):
         engine.client.think = value
         return True
+    if key == "ollama.pictures_on_demand" and hasattr(engine.client, "pictures_on_demand"):
+        engine.client.pictures_on_demand = value
+        return True
     dial = tuning.BY_KEY.get(key)
-    if dial is not None and dial.kind == "load":
+    if dial is not None and dial.kind == "load" and dial.name != "pictures_on_demand":
         options = getattr(engine.client, "load_options", None)
         if options is None:
             return False  # a cloud model is active; the next Ollama client reads the config
