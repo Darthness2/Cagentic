@@ -101,6 +101,14 @@ _DEFAULTS: dict[str, Any] = {
     "permissions": {"allow": [], "deny": []},
     "github": {"token": None},
     "mcp": {"servers": {}},  # {name: {"command": "npx", "args": [...], "env": {...}}}
+    # Which search service web_search and deep research ask: "ollama", "tavily", "brave" or
+    # "searxng". Empty reads DuckDuckGo and Bing (search_services.py).
+    "search": {
+        "service": "",
+        "tavily_api_key": None,
+        "brave_api_key": None,
+        "searxng_url": "",
+    },
     # Companion Chrome extension bridge. `sites` is a per-site permission
     # list of host globs — deny always wins, and a non-empty allow turns it
     # into an allow-list. Empty means "any site".

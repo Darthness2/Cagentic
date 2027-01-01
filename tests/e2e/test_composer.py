@@ -951,6 +951,7 @@ def test_dictation_follows_the_browser_language_and_ends_with_the_message(app):
         page.goto(f"http://127.0.0.1:{app[0].port}/")
         page.wait_for_selector("#input:enabled")
         page.click("#micBtn")
+        page.wait_for_selector("#micBtn.listening")
         page.evaluate("heard.say('merhaba')")
         assert page.input_value("#input") == "merhaba"
         assert page.evaluate("heard.lang") == "tr-TR"

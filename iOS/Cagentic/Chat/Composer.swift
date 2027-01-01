@@ -22,10 +22,16 @@ struct Composer: View {
                     if UIImagePickerController.isSourceTypeAvailable(.camera) {
                         Button("Camera", systemImage: "camera") { takesPhoto = true }
                     }
+                    if !chat.home.isDemo {
+                        Divider()
+                        Toggle("Deep research", systemImage: "text.magnifyingglass", isOn: Binding(
+                            get: { Research.question(in: chat.draft) != nil },
+                            set: { _ in chat.draft = Research.toggled(chat.draft); focused = true }))
+                    }
                 } label: {
                     Image(systemName: "plus").font(.body.weight(.medium)).frame(width: 44, height: 44).contentShape(.rect)
                 }
-                .accessibilityLabel("Add a file")
+                .accessibilityLabel("Add a file or start deep research")
                 TextField("Message", text: $chat.draft, axis: .vertical)
                     .lineLimit(1...8).focused($focused).padding(.vertical, 11)
                     .accessibilityIdentifier("message")

@@ -118,6 +118,7 @@ def test_switching_to_another_computer(gw, pg, monkeypatch):  # noqa: F811
     monkeypatch.setattr(tailnet, "in_range", lambda address: address.startswith("127."))
     other = f"http://127.0.0.3:{gw.port}"
     monkeypatch.setattr(tailnet, "other_computers", lambda _p: [{"name": "MacBook", "url": other}])
+    monkeypatch.setattr(gw, "this_computer", lambda: {"name": "Mete-PC", "system": "windows"})
     monkeypatch.setattr(gw, "advertised_name", lambda: "Mete-PC")
     pg.wait_for_timeout(200)
     assert not pg.is_visible("#computerBtn")  # the window of the app is about this computer
@@ -130,6 +131,12 @@ def test_switching_to_another_computer(gw, pg, monkeypatch):  # noqa: F811
     phone.wait_for_selector("#input:enabled")
     phone.click("#logsBtn")
     phone.wait_for_selector("#computerBtn:has-text('Mete-PC')")
+    phone.evaluate("closeSessions()")
+    assert phone.inner_text("#msWhere") == "Mete-PC"  # in sight while a message is written
+    phone.evaluate("showConfirm('It is removed from this computer.',()=>{})")
+    assert phone.inner_text("#confirmMsg") == "It is removed from Mete-PC."
+    phone.click("#confirmCancel")
+    phone.click("#logsBtn")
 
     # One that went to sleep is still offered, and the list is there when this one sleeps too.
     monkeypatch.setattr(tailnet, "other_computers", lambda _p: [])
@@ -144,6 +151,32 @@ def test_switching_to_another_computer(gw, pg, monkeypatch):  # noqa: F811
     phone.evaluate("closeSessions(); reconcileCurrent()")
     phone.click(".note-act:has-text('Open MacBook')")
     phone.wait_for_url(f"{other}/")
+    context.close()
+
+
+@pytest.mark.parametrize("system, tab", [("windows", "For this PC"), ("mac", "For this Mac")])
+def test_a_phone_says_what_the_computer_is_and_not_what_it_is(gw, pg, monkeypatch, system, tab):  # noqa: F811
+    """Mete, Jan 2027: "My pc is selected but it says for this Mac". An iPhone took itself for one."""
+    monkeypatch.setattr(tailnet, "look", lambda: tailnet.Found(HERE, ("my-pc",)))
+    monkeypatch.setattr(tailnet, "in_range", lambda address: address.startswith("127."))
+    monkeypatch.setattr(tailnet, "other_computers", lambda _p: [])
+    monkeypatch.setattr(gw, "this_computer", lambda: {"name": "Study", "system": system})
+    gw.tailnet.open(wait=True)
+    context = pg.context.browser.new_context(**PHONE, user_agent=AGENT)
+    context.add_init_script("Object.defineProperty(navigator,'platform',{get:()=>'iPhone'})")
+    phone = context.new_page()
+    # What was kept for this address before must not name the computer that answers there now.
+    phone.add_init_script(
+        'localStorage.setItem(\'cagentic_computers\',\'{"name":"Old","others":[]}\')'
+    )
+    phone.goto(f"http://{HERE}:{gw.port}")
+    phone.locator("#code").press_sequentially(gw.begin_pairing()["code"])
+    phone.wait_for_selector("#input:enabled")
+    until(lambda: phone.evaluate("state.bootReady"))
+    phone.evaluate("openModels()")
+    assert phone.text_content("#mbTabRec") == tab
+    assert phone.text_content("#modelsTitle") == "Models on Study"
+    assert phone.evaluate("computerNow()") == "Study"
     context.close()
 
 
@@ -252,10 +285,8 @@ def test_settings_are_a_list_and_then_a_page(phone):
     phone.tap("#stTab-appearance")
     assert phone.text_content("#stPaneTitle") == "Appearance"
     assert phone.is_visible("#stPane-appearance") and not phone.is_visible(".st-tabs")
-    # Measured while it was still opening, it is a little smaller.
-    until(lambda: phone.evaluate("!document.querySelector('.st-card').getAnimations().length"))
-    card = phone.locator(".st-card").bounding_box()
-    assert (card["x"], card["y"], card["width"], card["height"]) == (0, 0, 390, 844)
+    whole = {"x": 0, "y": 0, "width": 390, "height": 844}  # once it has opened, which grows it
+    until(lambda: phone.locator(".st-card").bounding_box() == whole)
     phone.tap("#stBack")
     assert phone.is_visible("#stTab-appearance") and not phone.is_visible("#stBody")
     phone.tap("#closeSettings")

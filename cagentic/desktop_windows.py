@@ -29,6 +29,7 @@ import threading
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 _log = logging.getLogger("cagentic.desktop")
 
@@ -264,8 +265,19 @@ def set_up_page(form: Any, zoom: float, on_lost: Callable[[], None]) -> None:
         elif kind == "BrowserProcessExited":
             on_lost()
 
+    def on_permission(sender: Any, args: Any) -> None:
+        # Voice chat. The page asks for the microphone when its button is pressed, and WebView2 then
+        # asked as well whether "127.0.0.1:8700" may have it. Windows' own switch still counts.
+        try:
+            own = urlparse(str(args.Uri)).hostname in ("127.0.0.1", "localhost")
+            if own and str(args.PermissionKind) == "Microphone":
+                args.State = type(args.State).Allow
+        except Exception:
+            _log.warning("could not answer the question about the microphone", exc_info=True)
+
     def set_up() -> None:
         core = view.CoreWebView2
+        core.PermissionRequested += on_permission
         core.ProcessFailed += on_failed
         core.ContextMenuRequested += _on_menu
         core.Settings.AreDefaultContextMenusEnabled = True

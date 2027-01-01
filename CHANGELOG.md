@@ -10,6 +10,64 @@ publishes a release.
   scans once. The connection is encrypted and goes straight to this computer, on your own Wi-Fi or over
   Tailscale. It is off until you turn it on. The app itself isn't in the App Store yet.
 
+## 0.8.2 — 2027-01-01
+
+- **Talk with Cagentic, hands-free.** The button beside the microphone starts a voice chat. It listens,
+  answers aloud while the reply is still being written, and stops when you speak.
+  - **Everything about it runs on your computer's processor**: no sound leaves the computer, and the
+    graphics card stays free for the model. It is a download of about 830 MB, once, and it takes about
+    1 GB of memory while you talk and none afterwards.
+  - **It is an ordinary chat.** What you say and what it answers stand there, with the same model and
+    tools. A file is still only changed after your yes on the screen; that is never taken from a voice.
+  - **You can interrupt it.** A cough or "mhm" only makes it pause. "Stop" makes it stop.
+  - It understands English and 24 other European languages (not Turkish yet), in ten voices to choose
+    from in Settings > Voice, where it can also be removed.
+  - **The microphone button uses it too**, once it is there. In the Windows app that button mostly did
+    nothing useful until now.
+  - Not on a phone: its browser allows no microphone at Cagentic's address.
+- **Deep research.** Press the new button in the message box, or begin a message with `/research` (in
+  the terminal too). Cagentic splits the question into searches, reads up to 24 pages (by the effort
+  dial), looks again for what is missing, and writes a report. The numbers in it lead to the pages it
+  read: the list of sources is made by Cagentic and not by the model, so no address in it is made up.
+- **A search service of your choice**, in Settings > Tools under Web: Ollama (with the account it is
+  signed in with, no key), Tavily, Brave Search or your own SearXNG. It is tried when you choose it. If
+  it fails later, DuckDuckGo and Bing are asked and the answer says so. Without one, search works as
+  before. In the terminal: `/login tavily`, `/login brave`, or `/set search.service ollama`.
+- **Word, Excel, PowerPoint and PDF files.** Ask for "a letter as a Word document", "a budget in
+  Excel" or "six slides about volcanoes", and the file stands under the reply, one click from being
+  open. It needs no Office, no package and no internet, and small local models can do it too, because
+  they only write the text. Before, they were told to write a web page or a .csv.
+  - Word gets real headings, lists and tables; PowerPoint a slide for each heading, speaker notes, and
+    text that gets smaller or goes on to the next slide before it runs over the edge.
+  - Excel gets real numbers, amounts, per cents and dates, a sheet for each table, and formulas.
+    Cagentic works the everyday ones out itself, so the sum in the reply is the one in the file.
+  - "Make the title shorter" changes the file it made. One that you have changed in another program is
+    never written over: the new version becomes a second file. Undo brings back the very file.
+  - Not yet: pictures in the files, and Arabic, Hebrew or Hindi in a PDF (in Word they work).
+- **Spreadsheets are read with their formulas.** Only what they came to was read, so "why is this total
+  wrong?" could only be guessed at.
+- **Run a model you already have in Ollama with Magnitude, without downloading it again.** In Models >
+  Installed, the menu of a model has "Run with Magnitude", and "Run with Ollama" to go back. A
+  mixture-of-experts model that is larger than the graphics card offers it in its row. Chats and settings
+  that name the model go on with it, and it stays one row in every list. Shown where Magnitude is
+  installed and can run the file.
+- **Whether a download fits is Magnitude's own answer.** Opening a model's page asks Magnitude about each
+  size, where it used to be our estimate. The estimate stands for the seconds until the answer is there, and where
+  Magnitude isn't installed.
+- **Shrink the context memory in Settings > Tuning > Advanced.** Ollama can keep what a model has read
+  of the chat in about half or a quarter of the memory, which used to take PowerShell. Cagentic sets
+  it and restarts Ollama for you, and says how much it frees with the model you have chosen: gigabytes
+  with some, very little with others. Windows and Mac, with Ollama's own app.
+- **The model gets its head start on your next message more reliably.** A local model reads the chat while
+  you type. On a busy computer that was sometimes skipped right after a reply, and the next answer began later.
+- **A phone no longer calls your PC a Mac.** "For this Mac" in the Models window came from the iPhone
+  itself, whichever computer it was connected to. It now comes from the computer.
+- **The phone names the computer you are on**: under the model at the top once you have more than one,
+  in Models and Settings, and when it asks before something is deleted.
+- Switching says that the other computer is being opened, and that you are still on this one until then.
+- A Mac goes by the name in its settings. It used the one the network gave it, which can be another
+  computer's.
+
 ## 0.8.1.2 — 2027-01-01
 
 - **Models say when Magnitude runs them**: "Runs well with Magnitude", "Runs slowly with Magnitude", in

@@ -113,6 +113,9 @@ def look_at_the_page(page: Page, seen: dict) -> None:
 
     ready = "!!document.querySelector('#input') && !!window.cagenticUpdate"
     seen["the page came"] = until(lambda: page.js(ready), 60)
+    seen["it can listen"] = page.js(
+        "!!(window.isSecureContext && navigator.mediaDevices && window.AudioWorkletNode)"
+    )
     seen["scales"] = [page.js("devicePixelRatio"), page.scale_after(0), page.scale_after(1)]
     page.scale_after(0)
 
@@ -293,6 +296,7 @@ def seen(tmp_path_factory) -> dict:
 def test_the_app_opens_its_page_and_ends_when_asked_to(seen):
     assert seen.get("error") is None
     assert seen["the page came"] is True
+    assert seen["it can listen"] is True  # voice chat: a microphone for this address
     assert seen.get("looked at everything"), "the app stands still: where is in what it printed"
     assert seen["exit code"] == 0
 

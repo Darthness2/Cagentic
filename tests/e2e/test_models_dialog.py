@@ -2741,3 +2741,37 @@ def test_a_model_under_two_names_takes_its_room_once(dialog: Dialog) -> None:
     expect(asks).to_contain_text(
         "This frees 2 GB. If it was made on this computer, it can’t be downloaded again."
     )
+
+
+def test_a_model_of_ollamas_is_handed_to_magnitude_from_its_row(dialog: Dialog) -> None:
+    """One file, and either program can run it. Nothing is downloaded for that."""
+    path, old, new = "/api/models/engine", "hf.co/acme/Big-GGUF:Q4_K_M", "magnitude:local:big:ab12"
+    dialog.says[INSTALLED]["models"] = [
+        model(old, fit="slow", takes="better", shared=[]),
+        model("qwen3:8b", fit="good", takes="", shared=[]),
+    ]
+    dialog.open("Installed")
+    link = dialog.page.locator("#mbList").get_by_role("button", name="Run with Magnitude")
+    assert link.count() == 1
+    # Where there is no need for it, it isn't offered, in the menu neither.
+    dialog.page.click('#mbList [data-dots="qwen3:8b"]')
+    sync_api.expect(dialog.page.locator("#ctxMenu [data-do=delete]")).to_be_visible()
+    assert dialog.page.locator("#ctxMenu [data-do=engine]").count() == 0
+    dialog.page.keyboard.press("Escape")
+    dialog.hold(path)
+    link.click()
+    row = dialog.page.locator(f'#mbList [data-row="{old}"]')
+    sync_api.expect(row).to_contain_text("Switching…")
+    dialog.wait_held(path)
+    assert (path, {"model": old, "engine": "magnitude"}) in dialog.asked
+    moved = {**dialog.says[INSTALLED], "model": new}
+    moved["models"] = [
+        model(new, source="found", title="Big", fit="good", takes="yes", shared=[old], also=[old]),
+        model("qwen3:8b", fit="good", takes="", shared=[]),
+    ]
+    dialog.says[INSTALLED] = moved
+    dialog.let_go(path, moved)
+    sync_api.expect(dialog.page.locator("#mbToast.show")).to_contain_text("Magnitude runs")
+    dialog.page.click(f'#mbList [data-dots="{new}"]')
+    back = dialog.page.locator("#ctxMenu [data-do=engine]")
+    sync_api.expect(back).to_have_text("Run with Ollama")

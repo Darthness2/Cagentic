@@ -155,4 +155,12 @@ struct ChatModelTests {
         #expect(chat.transcript.turns.count == 1)
         chat.leave()
     }
+
+    @Test func deepResearchIsAWordInFrontOfTheMessage() {
+        #expect(Research.toggled("volcanoes") == "/research volcanoes")
+        #expect(Research.toggled("/research volcanoes") == "volcanoes")
+        #expect(Research.toggled("") == "/research ")
+        #expect(Research.question(in: "/researchers of the year") == nil)
+        #expect(Research.question(in: "volcanoes") == nil)
+    }
 }

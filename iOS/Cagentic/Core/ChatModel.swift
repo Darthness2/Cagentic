@@ -1,6 +1,17 @@
 import Foundation
 import Observation
 
+/// Deep research is a message that begins with "/research", as on the computer's own page.
+enum Research {
+    /// What is asked in it, nil where a message is none.
+    static func question(in text: String) -> String? {
+        guard let start = text.firstMatch(of: /^\s*\/research(\s+|$)/.ignoresCase()) else { return nil }
+        return String(text[start.range.upperBound...])
+    }
+
+    static func toggled(_ text: String) -> String { question(in: text) ?? "/research " + text }
+}
+
 /// One chat on the screen, and the way to its reply.
 @Observable
 final class ChatModel: Identifiable {

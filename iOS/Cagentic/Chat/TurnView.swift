@@ -42,7 +42,11 @@ struct TurnView: View {
         VStack(alignment: .trailing, spacing: Look.Space.small) {
             ForEach(turn.attachments) { FileView(line: chat.home.line, file: $0) }
             if !turn.question.isEmpty {
-                Text(turn.question)
+                let asked = Research.question(in: turn.question)
+                if asked != nil {
+                    Label("Deep research", systemImage: "text.magnifyingglass").font(.footnote).foregroundStyle(.secondary)
+                }
+                Text(asked ?? turn.question)
                     .padding(.horizontal, Look.Space.medium).padding(.vertical, 10)
                     .background(Look.ink.opacity(0.08), in: .rect(cornerRadius: Look.Round.bubble))
                     .contentShape(.contextMenuPreview, .rect(cornerRadius: Look.Round.bubble))

@@ -240,7 +240,7 @@ def test_numbers_that_belong_to_the_text_stay(ctx):
     assert (ctx.root / "toc.txt").read_text() == contents
 
 
-@pytest.mark.parametrize("name", ["essay.docx", "table.xlsx", "report.pdf", "cat.png"])
+@pytest.mark.parametrize("name", ["essay.doc", "table.xls", "deck.odp", "cat.png"])
 def test_text_is_not_saved_as_something_no_program_opens(ctx, name):
     out = dispatch("write_file", {"path": name, "content": "Hello"}, ctx)
     assert out.startswith("ERROR") and "." in out
@@ -454,14 +454,14 @@ def test_nobody_is_asked_about_a_change_that_cannot_be_made(ctx, run):
     events = run(
         ("read_file", {"path": "a.txt"}),
         ("edit_file", {"path": "a.txt", "old_string": "zzz", "new_string": "1"}),
-        ("write_file", {"path": "essay.docx", "content": "Hello"}),
+        ("write_file", {"path": "essay.doc", "content": "Hello"}),
         ("edit_file", {"path": "a.txt", "old_string": "one", "new_string": "2"}),
         ("edit_file", {"path": "b.txt", "old_string": "PRIVATf", "new_string": "3"}),
         resolver=resolver,
     )
     out = results(events)
     assert asked == [("edit_file", "2")]
-    assert "old_string not found" in out[1] and ".html" in out[2] and out[3].startswith("OK")
+    assert "old_string not found" in out[1] and ".docx" in out[2] and out[3].startswith("OK")
     # Nobody refused the first two. The last one was, and its text must not leak out that way.
     assert [e.data["name"] for e in events if e.kind == "tool_denied"] == ["edit_file"]
     assert "denied by rule" in out[4] and "PRIVATE" not in out[4]

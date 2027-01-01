@@ -43,6 +43,10 @@ def keep_our_libraries() -> None:
 
 if __name__ == "__main__":
     keep_our_libraries()
+    if sys.argv[1:2] == ["--voice-worker"]:  # the app starts itself again to hear and to speak
+        from cagentic import voice_worker
+
+        sys.exit(voice_worker.main(sys.argv[2:]))
     if is_cli(sys.executable):
         from cagentic import cli, updater
 
