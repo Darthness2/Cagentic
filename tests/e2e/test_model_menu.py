@@ -273,7 +273,8 @@ def test_the_last_of_two_quick_choices_is_the_one_in_use(gw, pg) -> None:
 
     # Shown at once, not when the gateway is done.
     expect(pg.locator("#msName")).to_have_text("Gemma 3 4B", timeout=500)
-    pg.wait_for_timeout(1200)  # both answers are in
+    # Both answers are in, however long a busy machine takes over them.
+    until(pg, "!mm.switching")
 
     assert gw._model_spec == GEMMA
     assert pg.inner_text("#msName") == "Gemma 3 4B"
