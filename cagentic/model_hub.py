@@ -1060,9 +1060,19 @@ class Listings:
         self._at_it = False
         self._rests_until = 0.0
 
-    def about(self, rows: Iterable[dict], hw: hardware.Hardware) -> bool:
+    def known(self) -> frozenset[str]:
+        """The repositories whose sizes are known, to be handed to `about` after a search."""
+        return frozenset(_smallest.copy())
+
+    def about(
+        self, rows: Iterable[dict], hw: hardware.Hardware, known: frozenset[str] | None = None
+    ) -> bool:
         """Look into those of *rows* (see `find`) that need it; they replace the ones of the search
-        before. Whether there may be more to say about them in a moment."""
+        before. Whether there may be more to say about them in a moment.
+
+        *known* is what `known` said before the search. A size that came in after its row was judged
+        is more to say too: without it the page stopped asking, and the row stayed without a word.
+        """
         if hardware.fit(hw, 10**15) != "no":
             return False  # nothing is known about the computer, so sizes would say nothing
         # With those that are known by now: else each answer would bring the next dozen.
@@ -1082,7 +1092,8 @@ class Listings:
             if self._open and not self._at_it:
                 self._at_it = True
                 threading.Thread(target=self._work, name="cagentic-sizes", daemon=True).start()
-            return bool(self._open)
+            news = known is not None and any(r in _smallest and r not in known for r in first)
+            return bool(self._open) or news
 
     def _work(self) -> None:
         while True:
@@ -1122,7 +1133,8 @@ def _judged(rows: list[dict], here: Here) -> list[dict]:
     of that size comes to it, or where the files have been listed already (see `Listings`): then it
     is what the page of the model will say. `unsupported` is why it can't run.
     `fit_guess` is how a decent copy of it probably does, which is only good for an order, and
-    `fit_doubt` whether the files could still turn out to be too big.
+    `fit_doubt` whether the files could still turn out to be too big. `fit_size` is how large the
+    file is that `fit` speaks of, in bytes.
     """
     keys = [_model_key(row) for row in rows]
     weights = [row["weight"]() for row in rows]
@@ -1144,7 +1156,8 @@ def _judged(rows: list[dict], here: Here) -> list[dict]:
         why = here.cannot_run(kind, row["id"]) if kind and row["context_length"] else ""
         # What is too big stays that, also when an update of Ollama brings support for its kind.
         fit, note = "unknown", why
-        verdict = hardware.verdict(here.hw, _smallest.get(row["id"]) or least, **model)
+        measured = _smallest.get(row["id"]) or least
+        verdict = hardware.verdict(here.hw, measured, **model)
         if verdict["fit"] == "no":
             fit, note = "no", re.sub(r"(?<=eeds )about", "at least", verdict["fit_note"])
         if _smallest.get(row["id"]) == 0:
@@ -1167,7 +1180,14 @@ def _judged(rows: list[dict], here: Here) -> list[dict]:
             odd = here.cannot_run(kind, row["id"]) if part else ""
             if told.get("fit") in ("good", "slow") and not odd:
                 fit, note = told["fit"], told["fit_note"]
-        marks = {"fit": fit, "fit_note": note, "unsupported": why, "fit_guess": guess}
+                measured = int(told.get("size") or size)
+        marks = {
+            "fit_size": measured,
+            "fit": fit,
+            "fit_note": note,
+            "unsupported": why,
+            "fit_guess": guess,
+        }
         judged.append({**row, **marks, "fit_doubt": doubt})
     return judged
 

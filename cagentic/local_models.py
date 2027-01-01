@@ -96,6 +96,67 @@ def engine_for(
     return "magnitude" if fit == "no" or installed and fit != "unknown" else "ollama"
 
 
+# How large a file Magnitude takes on. It keeps the experts that are at work on the graphics card,
+# the next ones in memory, and reads the rest from the SSD. Its makers publish DeepSeek V4.1 Flash,
+# 258 GB, on a card of 32 GB with 64 GB of memory; with a card of 16 GB it suggested one of 240 GB
+# (Dec 2026). So: three times all the memory, of which a sixteenth has to fit the card.
+_FROM_DISK = 3
+_ON_THE_CARD = 16
+
+
+def with_magnitude(judged: dict[str, str], size: int, hw: hardware.Hardware) -> dict[str, str]:
+    """`hardware.verdict` of a mixture of experts that Magnitude would run: what has no room in
+    memory is slow with it, where every list said "Too big" (Mete, Jan 2027).
+
+    Without a graphics card it stays too big: there Magnitude 0.3.60 says "DoesNotFit" of whatever
+    the memory can't hold. This is an estimate. It decides itself before it downloads anything.
+    """
+    most = min(_FROM_DISK * (hw.ram + hw.vram), _ON_THE_CARD * hardware._rooms(hw)[0])
+    if judged["fit"] != "no" or size > most:
+        return judged
+    note = "Larger than this computer's memory. Magnitude reads what doesn't fit from the disk"
+    return {"fit": "slow", "fit_note": f"{note}, so replies are slow"}
+
+
+def fit_words(fit: str, big: bool) -> str:
+    """How a model does here, for the terminal; *big* is for one that Magnitude runs. The page has
+    the same words in `fitName`."""
+    words = {"good": "runs well", "slow": "runs slowly"}.get(fit, "")
+    if fit == "no":
+        return "too big for this computer"
+    if big:
+        return f"{words} with Magnitude" if words else "uses Magnitude"
+    return words if fit == "slow" else ""  # there, what runs well goes without saying
+
+
+def name_engine(rows: Iterable[dict], hw: hardware.Hardware, context: int) -> None:
+    """Mark the search results (`model_hub.find`) that Magnitude would run with `big`, and say how
+    they do with it. Ollama runs the others."""
+    installed = magnitude.executable() is not None
+    for row in rows:
+        size, kind = int(row.get("fit_size") or 0), str(row.get("architecture") or "")
+        own = magnitude_builds.is_ours(row["id"])
+        row["big"] = False
+        if hw.elsewhere or row.get("fit") not in ("good", "slow", "no"):
+            continue
+        about = {"longest": int(row.get("context_length") or 0)}
+        if own:
+            row["big"] = True
+        else:
+            engine = engine_for(
+                kind, row["id"], size, hw, installed=installed, context=context, **about
+            )
+            row["big"] = engine == "magnitude"
+        if row["big"] and row["fit"] == "no" and magnitude.suits(kind, row["id"]):
+            room = its_context(context)
+            model = {"name": row["id"], "architecture": kind, "context": room, **about}
+            judged = with_magnitude(hardware.verdict(hw, size, **model), size, hw)
+            if judged["fit"] in ("slow", "no"):
+                row |= judged
+            else:  # only the smallest file is known, and the others may not do as well
+                row |= {"fit": "unknown", "fit_note": ""}
+
+
 def its_context(context: int, own: int = 0) -> int:
     """How many tokens Magnitude loads a model with: *own* is what it says itself, if it has.
 
@@ -162,9 +223,17 @@ def route_quants(
                 q |= hardware.verdict(hw, q["size"], **model)
         quants.append(q)
     if own:  # the fit of its files has just changed, and with it which one suits
-        return {**info, "quants": quants, "recommended": model_hub.recommended(quants)}
-    recommended = info.get("recommended") or ""
-    return {**info, "quants": quants, "recommended": swapped.get(recommended, recommended)}
+        recommended = model_hub.recommended(quants)
+    else:
+        recommended = info.get("recommended") or ""
+        recommended = swapped.get(recommended, recommended)
+    # After the choice: what has to come off the disk can be had, and is nothing to recommend.
+    if magnitude.suits(architecture, info["repo"]):
+        quants = [
+            {**q, **with_magnitude(q, int(q["size"] or 0), hw)} if is_big(q["model"]) else q
+            for q in quants
+        ]
+    return {**info, "quants": quants, "recommended": recommended}
 
 
 def why_magnitude(info: dict, architecture: str, hw: hardware.Hardware, **about: Any) -> list[dict]:
@@ -253,8 +322,9 @@ def big_picks(
     return picks[:limit]
 
 
-def runs_better(model: str, hw: hardware.Hardware, context: int) -> dict | None:
-    """A file of a model that runs well here, for one that is slow as Ollama's library has it.
+def runs_better(model: str, hw: hardware.Hardware, context: int, than: str = "slow") -> dict | None:
+    """A file of a model that runs well here, for one that is slow as Ollama's library has it, or
+    one that runs at all where that is too big; *than* is the fit of Ollama's.
 
     *model* is what `model_hub.which_model` calls it. Mistral 5 Nano was "Runs well, about 53.4 GB"
     on the first tab and "Runs slowly, about 58 GB" in the library: two files of one model, which
@@ -264,8 +334,8 @@ def runs_better(model: str, hw: hardware.Hardware, context: int) -> dict | None:
     for m in _BIG:
         if model_hub.which_model(PREFIX + m["id"]) == model:
             about: dict[str, Any] = {"name": m["name"], "architecture": "moe", "context": context}
-            verdict = hardware.verdict(hw, m["size"], **about)
-            if verdict["fit"] == "good":
+            verdict = with_magnitude(hardware.verdict(hw, m["size"], **about), m["size"], hw)
+            if verdict["fit"] == "good" or verdict["fit"] == "slow" and than == "no":
                 return {"model": PREFIX + m["id"], "size": m["size"], **verdict}
     return None
 
@@ -321,6 +391,17 @@ def fit_here(row: dict, reckoned: dict[str, str]) -> dict[str, str]:
         return {"fit": "slow", "fit_note": f"{note} and replies are slow"}
     note = "Takes nearly all of this computer's memory, so replies are slow"
     return {"fit": "slow", "fit_note": note}
+
+
+def fit_installed(row: dict, hw: hardware.Hardware, context: int) -> dict[str, str]:
+    """`fit` and `fit_note` of one of the rows of `installed`, for every list that has it."""
+    # What was downloaded for Magnitude is a mixture of experts, though not every name says so
+    # (Inkling 2 Mini, "Runs well" in the search and slow once it was here). Magnitude doesn't
+    # say what kind it is. A file of another program's it only found can be of any kind.
+    kind = "" if row.get("external") else "moe"
+    room = its_context(context, row.get("context") or 0)
+    about: dict[str, Any] = {"name": row.get("title") or row["name"], "architecture": kind}
+    return fit_here(row, hardware.verdict(hw, row["size"], context=room, **about))
 
 
 def installed(ollama_names: set[str] | None, patience: float = 60.0) -> list[dict]:

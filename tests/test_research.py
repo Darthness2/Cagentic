@@ -247,6 +247,18 @@ def test_it_fits_the_model(internet, tmp_path, monkeypatch) -> None:
     assert text_tokens(run(internet, tmp_path)) < 16_000
 
 
+def test_a_small_window_has_it_by_name_only(internet, tmp_path, monkeypatch) -> None:
+    # Every tool a model is told of takes room from the chat, and with 8K there is none to spare.
+    monkeypatch.setattr(QueryEngine, "context_window", lambda self, ask=True: 8192)
+    internet.hits = {"*": addresses(3)}
+    engine = engine_with(Model("It is low [1]."), tmp_path)
+    offered = {tool["function"]["name"] for tool in engine._tool_schemas()}
+    assert "web_search" in offered and TOOL not in offered
+    events = turn(engine, "/research How low is the lake?")
+    answer = next(e for e in events if e.kind == "assistant").data["text"]
+    assert "It is low [1]." in answer and "## Sources" in answer
+
+
 def test_stop_ends_it(internet, tmp_path) -> None:
     internet.hits = {"*": addresses(6)}
     call = hang_up.Call()

@@ -2053,6 +2053,12 @@ kbd {
 .mb-quant-hint { margin-left: var(--s-2); font: var(--fs-xs) var(--ui); color: var(--text-dim); }
 .mb-quant-size { font: var(--fs-sm) var(--ui); color: var(--text-2); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
 .mb-quant-action { display: flex; justify-content: flex-end; }
+/* "Runs slowly with Magnitude" has no room between the name and the size, so it goes under the name. */
+@media (min-width: 621px) {
+  .mb-quants.is-wordy .mb-quant { grid-template-columns: minmax(0, 1fr) 84px 120px; row-gap: 3px; padding-block: var(--s-2); }
+  .mb-quants.is-wordy .mb-quant-fit { grid-column: 1; grid-row: 2; }
+  .mb-quants.is-wordy :is(.mb-quant-size, .mb-quant-action) { grid-row: 1 / span 2; }
+}
 .mb-eyebrow { font: 500 var(--fs-xs) var(--ui); color: var(--text-2); }
 /* Why one would take Magnitude's version, and the way to it from everybody else's. */
 .mb-why ul { margin: 0; padding: 0; list-style: none; display: grid; gap: var(--s-3); }
