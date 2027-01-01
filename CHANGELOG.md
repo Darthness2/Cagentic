@@ -6,20 +6,19 @@ publishes a release.
 
 ## 0.8.2 — 2027-01-01
 
-**Talk with Cagentic, hands-free.** The button beside the microphone starts a voice chat. It listens,
-answers aloud while the reply is still being written, and stops when you speak.
-
-- **Everything about it runs on your computer's processor**: no sound leaves the computer, and the
-  graphics card stays free for the model. It is a download of about 830 MB, once, and it takes about
-  1 GB of memory while you talk and none afterwards.
-- **It is an ordinary chat.** What you say and what it answers stand there, with the same model and
-  tools. A file is still only changed after your yes on the screen; that is never taken from a voice.
-- **You can interrupt it.** A cough or "mhm" only makes it pause. "Stop" makes it stop.
-- It understands English and 24 other European languages (not Turkish yet), in ten voices to choose
-  from in Settings > Voice, where it can also be removed.
-- **The microphone button uses it too**, once it is there. In the Windows app that button mostly did
-  nothing useful until now.
-- Not on a phone: its browser allows no microphone at Cagentic's address.
+- **Talk with Cagentic, hands-free.** The button beside the microphone starts a voice chat. It listens,
+  answers aloud while the reply is still being written, and stops when you speak.
+  - **Everything about it runs on your computer's processor**: no sound leaves the computer, and the
+    graphics card stays free for the model. It is a download of about 830 MB, once, and it takes about
+    1 GB of memory while you talk and none afterwards.
+  - **It is an ordinary chat.** What you say and what it answers stand there, with the same model and
+    tools. A file is still only changed after your yes on the screen; that is never taken from a voice.
+  - **You can interrupt it.** A cough or "mhm" only makes it pause. "Stop" makes it stop.
+  - It understands English and 24 other European languages (not Turkish yet), in ten voices to choose
+    from in Settings > Voice, where it can also be removed.
+  - **The microphone button uses it too**, once it is there. In the Windows app that button mostly did
+    nothing useful until now.
+  - Not on a phone: its browser allows no microphone at Cagentic's address.
 - **Deep research.** Press the new button in the message box, or begin a message with `/research` (in
   the terminal too). Cagentic splits the question into searches, reads up to 24 pages (by the effort
   dial), looks again for what is missing, and writes a report. The numbers in it lead to the pages it
