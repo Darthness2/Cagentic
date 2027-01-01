@@ -27,7 +27,7 @@ on:
   issue_comment:
     types: [created]
   workflow_run:
-    workflows: [CI, Desktop, Real engines]
+    workflows: [CI, Desktop, Real engines, iPhone app]
     types: [completed]
 
 permissions: {}
@@ -100,7 +100,7 @@ jobs:
             # Only the newest run of each workflow: an older one has been replaced.
             bad='select(.status == "completed" and (.conclusion | IN("failure", "cancelled", "timed_out"))) | .id'
             runs=$(gh api "repos/$REPO/actions/runs?head_sha=$sha&per_page=100" \
-              -q "[.workflow_runs[] | select(.name | IN(\"CI\", \"Desktop\", \"Real engines\"))]
+              -q "[.workflow_runs[] | select(.name | IN(\"CI\", \"Desktop\", \"Real engines\", \"iPhone app\"))]
                   | group_by([.workflow_id, .event]) | map(max_by(.run_number)) | .[] | $bad")
             # A publishing run builds main as it is then, which may be a later commit than the merge.
             if raised_the_version; then
