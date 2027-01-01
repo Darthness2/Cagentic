@@ -1087,6 +1087,13 @@ def groups_for_window(chosen: set[str], window: int) -> set[str]:
     return chosen & (SMALL_WINDOW_GROUPS | ASSISTANT_GROUPS) if window >= TINY_WINDOW else set()
 
 
+def left_out(window: int) -> set[str]:
+    """Single tools that a model with this *window* (0: unknown) isn't told of, in groups it has.
+    Every tool takes room from a small one, and research also fills what is left. Whoever asks for it
+    by name (/research) gets it all the same."""
+    return {research.TOOL} if 0 < window < SMALL_WINDOW else set()
+
+
 def _servers(state: AppState, config: dict | None) -> list[str]:
     """The MCP servers a model can use: those that are set up, and one that still runs."""
     entries = mcp_config.servers_in(config or {})
@@ -2311,10 +2318,7 @@ class QueryEngine:
             unused |= _PANEL_TOOLS
         if connected.complete:
             unused |= connected_tools.GENERAL
-        if 0 < self.context_window(ask=False) < SMALL_WINDOW:
-            # Every tool takes room from the chat there, and this one also fills what is left. Whoever
-            # asks for it by name (/research) gets it all the same.
-            unused.add(research.TOOL)
+        unused |= left_out(self.context_window(ask=False))
         schemas = [s for s in schemas if ((s.get("function") or {}).get("name")) not in unused]
         return schemas + connected.schemas
 
