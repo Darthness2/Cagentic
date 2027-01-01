@@ -6947,6 +6947,13 @@ function stSetRadio(group,value){
   });
   if(!group.querySelector('[role="radio"][tabindex="0"]')){ const first=group.querySelector('[role="radio"]'); if(first) first.tabIndex=0; }
 }
+// With none chosen a model gets the temperature it came with, and the slider stands there.
+function stFillTemp(){
+  const t=(state.settings||{}).temperature, auto=t===null||t===undefined, own=(((_tuneStatus||{}).limits||{}).parameters||{}).temperature;
+  const shown=auto?'Auto'+(own===undefined?'':' ('+own+')'):(+t).toFixed(2);
+  $('#setTemp').value=auto?(own===undefined?0.6:own):t; $('#setTemp').setAttribute('aria-valuetext',shown);
+  $('#tempVal').textContent=shown; $('#tempAuto').hidden=auto;
+}
 // Fill every control from what is known. Skips the field being typed in, so a
 // save triggered elsewhere cannot overwrite a half-written name or prompt.
 function stFill(){
@@ -6955,7 +6962,7 @@ function stFill(){
   const check=(id,on)=>{ const el=$('#'+id); if(el) el.checked=!!on; };
   set('setName',s.user_name||'');
   stFillModels();
-  if($('#setTemp')!==active){ $('#setTemp').value=s.temperature; $('#tempVal').textContent=(+s.temperature||0).toFixed(2); }
+  if($('#setTemp')!==active) stFillTemp();
   check('setStream',s.stream); stFillFree();
   stFillApprovals(s.approvals||[]);
   check('setProactive',s.proactive_enabled!==false);
@@ -7474,7 +7481,8 @@ $('#setModel').addEventListener('change',async e=>{
   e.target.value=state.settings.default_model;
 });
 $('#setTemp').addEventListener('input',e=>{ $('#tempVal').textContent=(+e.target.value).toFixed(2); });
-$('#setTemp').addEventListener('change',e=>saveSetting({temperature:parseFloat(e.target.value)}));
+$('#setTemp').addEventListener('change',e=>saveSetting({temperature:parseFloat(e.target.value)}).then(stFillTemp));
+$('#tempAuto').onclick=async()=>{ await saveSetting({temperature:null}); stFillTemp(); $('#setTemp').focus(); };
 $('#setGwPort').addEventListener('change',e=>{
   if(!e.target.value&&!e.target.validity.badInput) e.target.value=e.target.placeholder;   // emptied: the usual one
   const port=parseInt(e.target.value,10);
@@ -7774,6 +7782,7 @@ function tnFill(){
     el.value=v===null||v===undefined?'':v;
   });
   $('#tnCompactVal').textContent=t.compact_at+'%';
+  if($('#setTemp')!==active) stFillTemp();
   $('#tn-num_ctx').placeholder='Auto ('+tnK(tnAuto())+')';
   tnPaintCtx();
   $('#tnThinkHint').textContent=limits.thinks==='never'?'For models that can reason. The one you have chosen answers right away, on or off.'

@@ -295,14 +295,14 @@ def test_a_bad_value_is_refused_and_the_rest_saved(gw) -> None:
 def test_a_hand_broken_config_reads_as_the_default() -> None:
     cfg = {"ollama": {"top_k": "lots", "num_gpu": True}, "context": "x"}
     assert tuning.sample_options(cfg) == {} and tuning.load_options(cfg) == {}
-    assert tuning.read(cfg, "compact_at") == 60
+    assert tuning.read(cfg, "compact_at") == 75
 
 
 def test_reset_restores_every_dial_and_the_temperature(gw) -> None:
     gw.update_settings({"temperature": 1.1, "tuning": {"num_ctx": 4096, "top_k": 3}})
     result = gw.update_settings({"tuning_reset": True})
     assert result["tuning"] == tuning.defaults()
-    assert result["temperature"] == 0.4
+    assert result["temperature"] is None
     assert gw.engine.client.num_ctx == 32768
 
 
@@ -568,3 +568,87 @@ def test_the_terminal_accepts_the_same_dials() -> None:
     assert command_utils.validate_config_value("ollama.min_p", 2)
     assert command_utils.validate_config_value("ollama.keep_alive", "-1")  # Ollama rejects it
     assert command_utils.validate_config_value("ollama.keep_alive", -1) is None
+
+
+# -- what nobody chose -------------------------------------------------------
+
+_MUSE = {
+    "template": "{%- if 'reasoning strength:' not in instructions -%}{{ tools }}",
+    "model_info": {
+        "general.sampling.temp": 1,
+        "general.sampling.top_p": 0.949999988079071,
+        "general.sampling.top_k": 64,
+    },
+    "capabilities": ["completion", "tools"],
+}
+
+
+def _asked(sent, monkeypatch, shown: dict, options: dict, think=None) -> dict:
+    monkeypatch.setattr("cagentic.ollama_client._TEMPLATES", {})
+    monkeypatch.setattr(OllamaClient, "_show", lambda self, model: shown)
+    client = OllamaClient("http://127.0.0.1:1", think=think)
+    said = [{"role": "system", "content": "Be kind."}, {"role": "user", "content": "hi"}]
+    list(client.chat_stream("muse", said, None, options))
+    assert said[0]["content"] == "Be kind.", "the chat itself stays as it is"
+    return sent[-1]
+
+
+def test_a_model_keeps_the_temperature_it_came_with(sent, monkeypatch) -> None:
+    """Every model got 0.4. Muse Glimmer 1.5 is made for 1.0, and its file says so (Jan 2027)."""
+    body = _asked(sent, monkeypatch, _MUSE, {"effort": "medium"})
+    assert "temperature" not in body["options"] and "effort" not in body["options"]
+    body = _asked(sent, monkeypatch, {"parameters": "temperature 0.3"}, {"effort": "medium"})
+    assert "temperature" not in body["options"]
+    # One that says nothing would get 0.8 from Ollama.
+    body = _asked(sent, monkeypatch, {"template": "{{ .Prompt }}"}, {"effort": "medium"})
+    assert body["options"]["temperature"] == 0.6
+    # And what somebody chose is what it gets.
+    body = _asked(sent, monkeypatch, _MUSE, {"effort": "medium", "temperature": 0.2})
+    assert body["options"]["temperature"] == 0.2
+
+
+def test_the_page_says_what_automatic_means_for_this_model(monkeypatch) -> None:
+    monkeypatch.setattr(OllamaClient, "_show", lambda self, model: _MUSE)
+    own = OllamaClient("http://127.0.0.1:1").model_limits("muse")["parameters"]
+    assert own == {"temperature": "1", "top_p": "0.95", "top_k": "64"}
+
+
+@pytest.mark.parametrize("effort, strength", [("low", 8), ("medium", 32), ("high", 256)])
+def test_the_effort_says_how_much_muse_glimmer_thinks(sent, monkeypatch, effort, strength) -> None:
+    """Its template says 512, the most there is, unless the instructions name a number."""
+    body = _asked(sent, monkeypatch, _MUSE, {"effort": effort})
+    assert body["messages"][0]["content"] == f"Be kind.\n\nReasoning strength: {strength}."
+    # Switched off it thinks as little as it can, whatever the effort.
+    body = _asked(sent, monkeypatch, _MUSE, {"effort": effort}, think=False)
+    assert body["messages"][0]["content"] == "Be kind.\n\nReasoning strength: 8."
+
+
+def test_a_model_with_levels_gets_the_effort_as_one(sent, monkeypatch) -> None:
+    levels = {"template": "Reasoning: {{ .ThinkLevel }}"}
+    assert _asked(sent, monkeypatch, levels, {"effort": "high"})["think"] == "high"
+    assert _asked(sent, monkeypatch, {"template": "<think>"}, {"effort": "high"})["think"] is True
+
+
+def test_the_old_temperature_counts_only_where_somebody_chose_it(tmp_path, monkeypatch) -> None:
+    """0.4 was saved into most files as the standard value. Chosen on the page, it stays."""
+    import json
+
+    from cagentic import config
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    config.config_dir().mkdir(parents=True)
+    config.config_path().write_text(json.dumps({"temperature": 0.4}), encoding="utf-8")
+    cfg = config.load()
+    assert cfg["temperature"] is None
+    cfg["user_name"] = "Sam"
+    config.save(cfg)
+    assert config.load()["temperature"] is None
+    cfg["temperature"] = 0.4
+    config.save(cfg)
+    assert config.load()["temperature"] == 0.4
+
+
+def test_back_to_automatic(gw) -> None:
+    assert gw.update_settings({"temperature": 0.9})["temperature"] == 0.9
+    assert gw.update_settings({"temperature": None})["temperature"] is None
+    assert gw.engine.temperature is None and "temperature" not in gw.engine._reply_options()

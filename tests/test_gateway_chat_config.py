@@ -144,7 +144,7 @@ def test_a_profile_replaces_the_standing_prompt_rather_than_stacking(tmp_path, m
 
 def test_temperature_and_effort_are_restored(tmp_path, monkeypatch):
     gw = make_gateway(tmp_path, monkeypatch)
-    gw.engine.temperature = 0.4
+    gw.engine.temperature = gw.agent.engine.temperature = 0.4
     gw.agent.state.update(effort="medium")
     gw.set_chat_config(
         gw.session["id"], profile={"name": "Precise", "temperature": 0.05, "effort": "high"}

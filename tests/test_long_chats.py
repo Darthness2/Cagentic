@@ -157,7 +157,7 @@ def test_a_saved_long_chat_opens_whole_and_shows_where_the_summary_begins(tmp_pa
 
     gw = make_gateway(tmp_path, monkeypatch, 19144)
     gw.engine.load_messages(
-        [m for i in range(12) for m in _turn(f"question {i}", f"answer {i} " + "word " * 900)]
+        [m for i in range(12) for m in _turn(f"question {i}", f"answer {i} " + "word " * 1200)]
     )
     list(gw.engine._make_room(new_turn=True))
     gw._save_current()
@@ -291,7 +291,7 @@ def test_a_paste_longer_than_the_window_is_sent_in_part_and_says_so(chat):
 
 @pytest.mark.parametrize("words", [2600, 9000])
 def test_make_that_shorter_reaches_the_model_with_the_answer_it_is_about(chat, words):
-    # Condensing starts at 60% of the window. The last answer may go past that, and one longer
+    # Condensing starts at 75% of the window. The last answer may go past that, and one longer
     # than the window loses its middle, never all of it.
     answer = "It begins here. " + "word " * words + "It ends here."
     model = Model("Hello.", answer, "Short.")

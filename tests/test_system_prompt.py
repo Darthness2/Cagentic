@@ -582,3 +582,31 @@ def test_the_person_is_told_which_instructions_did_not_fit(tmp_path):
         f"{tmp_path.name}/AGENTS.md (left out)",
     ]
     assert told() == []  # once is enough
+
+
+def _asked_about(tmp_path, window=0, model="ollama:qwen3:8b", **state):
+    home = AppState(workspace=tmp_path, home=tmp_path)
+    home.user_name = "Ana"
+    home.update(**state)
+    return fetch_system_prompt_parts(home, model=model, window=window)
+
+
+def test_the_model_is_told_that_what_it_wrote_before_a_tool_is_on_the_screen(tmp_path):
+    # "I'm doing well, thanks" stood in one reply twice: before a search and again after it.
+    words = " ".join(_asked_about(tmp_path).split())
+    assert "between tool calls" in words
+    assert "Never greet, introduce or answer something a second time" in words
+
+
+def test_the_model_knows_that_the_app_runs_others_too(tmp_path):
+    # It told somebody that Cagentic is "locked to one local model".
+    assert "It isn't tied to one model" in _asked_about(tmp_path)
+    # A small window needs the room for the chat, and a routine has nobody who asks.
+    assert "About Cagentic" not in _asked_about(tmp_path, window=8192)
+    alone = _asked_about(tmp_path, unattended=True)
+    assert "About Cagentic" not in alone and "is chatting with you" not in alone
+
+
+def test_a_file_from_hugging_face_is_called_by_its_name(tmp_path):
+    prompt = _asked_about(tmp_path, model="ollama:hf.co/unsloth/Qwen3-8B-GGUF:Q4_K_M")
+    assert "hf.co/" not in prompt and "Qwen3" in prompt

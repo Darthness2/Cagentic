@@ -1632,7 +1632,7 @@ def test_a_model_or_an_address_that_is_set_is_looked_at_first(chat, ollama) -> N
         ("/set num_ctx 8192", "There is no setting num_ctx. Did you mean ollama.num_ctx?"),
         ("/set olama.num_ctx 8192", "no setting olama.num_ctx. Did you mean ollama.num_ctx?"),
         ("/set ollama.num_ctx", "ollama.num_ctx isn't set"),
-        ("/set temperature", "temperature = 0.4"),
+        ("/set temperature", "temperature isn't set"),
         ("/set ollama.num_thread 400", "This computer runs 8 threads at once."),
         ("/set context.max_steps 40", "set context.max_steps = 40"),
         ("/set hooks {}", "set hooks = {} → saved for the next start"),

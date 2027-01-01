@@ -67,7 +67,7 @@ DIALS: tuple[Dial, ...] = (
     Dial("ollama.repeat_last_n", "sample", int, None, -1, 1_048_576),
     Dial("ollama.presence_penalty", "sample", float, None, -2, 2),
     Dial("ollama.frequency_penalty", "sample", float, None, -2, 2),
-    Dial("context.compact_at", "chat", int, 60, 20, 95),
+    Dial("context.compact_at", "chat", int, 75, 20, 95),
     Dial("context.keep_recent", "chat", int, 24, 4, 200),
     Dial("context.max_steps", "chat", int, 1000, 1, 1000),
     Dial("ollama.llm_summarize", "chat", bool, False),

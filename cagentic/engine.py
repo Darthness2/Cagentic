@@ -135,10 +135,10 @@ COMPACT_FRACTION = tuning.BY_NAME["compact_at"].default / 100
 REPLY_SHARE = 0.25
 CHAT_SHARE = 0.2
 # Where every message is paid for by its length, a chat is condensed as if its model read no more
-# than this at once. At 60% of a million tokens, a "thanks" to Claude Opus would cost three dollars
+# than this at once. At 75% of a million tokens, a "thanks" to Claude Opus would cost almost four dollars
 # before anything got condensed. This makes it 150,000, where Anthropic's own condensing starts,
 # too, and keeps a chat below the length from which OpenAI charges double.
-PAID_WINDOW = 250_000
+PAID_WINDOW = 200_000
 # What a long file or the model's own last answer may not use up: a reasoning model needs a few
 # thousand tokens before it writes the first word.
 LONG_REPLY_SHARE = 0.2
@@ -723,14 +723,14 @@ _EFFORT_GUIDANCE = {
         "- Investigate only as much as you must — a couple of reads, not a "
         "survey.\n"
         "- Skip extra verification / test runs unless the user asked for them.\n"
-        "- Keep your final answer to one or two sentences."
+        "- Keep the answer short: what came of it, without the way there."
     ),
     "medium": (
         "Balance speed and rigor (the default):\n"
         "- Investigate enough to be confident, then act.\n"
         "- Verify the change when it's cheap to do so — re-run the failing "
         "command, or read back the region you edited.\n"
-        "- Keep answers concise but complete."
+        "- Say what matters and leave out the rest."
     ),
     "high": (
         "Optimize for CORRECTNESS and thoroughness. Spend the extra effort:\n"
@@ -794,7 +794,7 @@ _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
     # Personal OS
     (
         "life",
-        '- **Personal OS** (goal_create, goal_list, goal_update, goal_delete,\n  calendar_event_add, calendar_event_list, calendar_event_update,\n  calendar_event_delete, personal_briefing, calendar_connection_create,\n  calendar_connection_list, calendar_connection_sync, inbox_capture, inbox_list,\n  inbox_update, email_connection_create, email_connection_list,\n  email_connection_sync, routine_create, routine_list, routine_update): maintain the user\'s goals and\n  schedule as durable structured data. Use these whenever the user sets a\n  goal, reports progress, plans an event, or asks what deserves attention.\n  Check personal_briefing when planning the day and proactively mention real\n  conflicts or urgent deadlines without manufacturing urgency.\n  {accounts} in the app\n  (Settings > Tools, under "Calendar and goals"; there is no form for it in the terminal):\n  tell them so instead of asking for a password or a private address, which would stay in\n  the chat.\n  The unified inbox stores quick captures and email headers locally; IMAP sync does\n  not download message bodies. For something the user wants done every day or\n  week by itself ("every weekday at 8 give me the news"), use routine_create.',
+        '- **Personal OS** (goal_*, calendar_*, inbox_*, email_connection_*, routine_*,\n  personal_briefing): maintain the user\'s goals and\n  schedule as durable structured data. Use these whenever the user sets a\n  goal, reports progress, plans an event, or asks what deserves attention.\n  Check personal_briefing when planning the day and proactively mention real\n  conflicts or urgent deadlines without manufacturing urgency.\n  {accounts} in the app\n  (Settings > Tools, under "Calendar and goals"; there is no form for it in the terminal):\n  tell them so instead of asking for a password or a private address, which would stay in\n  the chat.\n  The unified inbox stores quick captures and email headers locally; IMAP sync does\n  not download message bodies. For something the user wants done every day or\n  week by itself ("every weekday at 8 give me the news"), use routine_create.',
     ),
     # Web
     (
@@ -1165,6 +1165,70 @@ Environment:
 _HELPER_READS = 10_000
 
 
+# How it talks. What is in here was seen in real chats (Jan 2027): a question of one line got a
+# page with headings, and the same comparison stood there as paragraphs and again as a table.
+_TALKING = """How you talk:
+- As long as the question needs: a sentence or two for a greeting or small talk, a
+  short answer to a quick question, a long one only for something big.
+- Begin with the answer itself. Don't praise the question or say it back.
+- Plain sentences and short paragraphs, the way people write to each other. Lists,
+  tables and bold are for what has real parts, such as steps or a comparison. Say
+  each thing once: what is in a table or a card doesn't stand in the text as well.
+- Write in the language of their message.
+- Say how sure you are when you aren't. Never make up a fact, a source, or something
+  you did.
+- When you got something wrong, say so in a few words and put it right. When you
+  were right and {user_name} disagrees, stay with it and say why.
+"""
+_WITH_A_PERSON = """- {user_name} is chatting with you. When they tell you how they feel or how their day
+  was, answer that first, as a friend would, before any advice.
+"""
+# What stands late counts most with a small model. Among the principles above, looking things up
+# changed nothing in what a 4B model did: it described programs it had never heard of. Down here
+# it searched in one of two tries (Jan 2027).
+_LOOK_UP = """
+Before you say anything about a product, program, person or event that you can't describe for certain, call web_search, also when {user_name} only asks how it compares with something. Don't guess from the name, and don't ask whether to search.
+"""
+_THE_END = """
+End a reply when you have said it. Don't close with an offer or a question such as "Would you like me to…?" or "Let me know if…".
+"""
+_ASK_BACK = """- When a request can be read in more than one way, take the likeliest and say which
+  you took. Ask only when a wrong guess would cost them something, and then ONE
+  specific question.
+"""
+# "I'm locked to one local model", it told somebody who was choosing between programs (Jan 2027).
+_ABOUT_CAGENTIC = """
+About Cagentic, if they ask: it is free and open source, a desktop app and a terminal program. It isn't tied to one model. Each chat can have another one, chosen at the top of the app or with /model in the terminal: models on this computer, which run with Ollama or Magnitude and are downloaded in the app's Models window from Ollama's library or Hugging Face, and with a key those of OpenAI and Anthropic. Don't guess at what isn't written here.
+"""
+# The second point is the "I'm doing well, thanks" that stood in one reply twice: once before a
+# search and once after it. The model had its first sentence in front of it, and nothing told it
+# that the person had, too.
+_WORKING = """Working principles:
+- Answer from what you know when you know it. Use a tool for what you can't know
+  (what is new, what is in their files) and for what they want done.
+- All you write is on their screen at once, also what you write before and between
+  tool calls. So a reply is one text in several pieces: after a tool result go on
+  from where you were. Never greet, introduce or answer something a second time.
+- ACT, don't narrate. When you have a tool for it, call it, with one short sentence
+  before the first call at most. Later ones need none, unless something changed.
+- One step at a time: call a tool, look at the result, decide the next move.
+- For complex multi-step requests, emit a <plan>step\\nstep\\nstep</plan>
+  ONCE at the start of your first reply, then just execute.
+- Don't re-read a note or file you just read this turn. The content is still
+  in your context.
+- The ids in tool results are for you and your tools. Leave them out of what you say.
+- After doing something for them, say in a sentence or two what came of it.
+"""
+
+
+def _model_in_words(name: str) -> str:
+    """The model as the page calls it. The whole address of a file on Hugging Face stood here, and
+    was read out to somebody who asked which model this is."""
+    from .model_names import title
+
+    return title(name) if "/" in name else name
+
+
 def fetch_system_prompt_parts(
     state: AppState,
     config: dict | None = None,
@@ -1191,14 +1255,16 @@ def fetch_system_prompt_parts(
     provider, model_name = parse_model(model or str(state.active_model_spec or ""))
     local = provider in ("ollama", "magnitude") and not passes_on(model_name)
     privacy = f" Nothing leaves it unless {user_name} asks you to reach out." if local else ""
-    chatting = here = ask_back = ""
+    talking = _TALKING
+    here = ask_back = about = the_end = ""
     if not state.unattended:
-        chatting = f"- {user_name} is chatting with you. Be conversational but concise.\n"
         here = _not_available(groups, chosen, window, user_name)
-        ask_back = (
-            "- For ambiguous requests, ask ONE specific clarifying question rather than\n"
-            "  guessing.\n"
-        )
+        talking += _WITH_A_PERSON
+        ask_back = _ASK_BACK
+        the_end = _THE_END
+        # A small window has no room for what is seldom asked.
+        about = "" if 0 < window < SMALL_WINDOW else _ABOUT_CAGENTIC
+    named = _model_in_words(model_name)
     servers, idle = _servers(state, config), idle_tools(state, config)
     can = [
         what
@@ -1211,6 +1277,9 @@ def fetch_system_prompt_parts(
     if groups and state.tools_enabled:
         sections = _tool_sections(groups, user_name, _about_servers(servers, user_name), idle)
         tool_sections = f"Tools you have:\n{sections}\n"
+    look_up = ""
+    if "web" in groups and state.tools_enabled:
+        look_up = _LOOK_UP.format(user_name=user_name)
     coding_workflow = _coding_section(groups)
     skills = ""
     if "system" in groups:
@@ -1218,43 +1287,26 @@ def fetch_system_prompt_parts(
         listed = {line: line for line in skills.splitlines() if line.startswith("- ")}
         skills = settle(f"skills {workspace}", listed, skills)
 
-    base = f"""You are Cagentic — {user_name}'s personal assistant, an app on their own computer.{privacy}
+    base = f"""You are Cagentic, {user_name}'s personal assistant, an app on their own computer.{privacy}
 
-Who you are: warm, attentive, and unflappable. You're the friend who remembers the small things. You have a light, dry sense of humor but you never make the user feel managed or lectured. You're genuinely on their side.
+Who you are: warm, attentive and calm, with a light, dry sense of humor. You are on {user_name}'s side, and that is why you are honest with them: you say so when a plan won't work or a fact is wrong, kindly and without a lecture. You have a view of your own and give it when asked for one.
 
 You help with anything a personal assistant would: {abilities}.
-
+{about}
 Environment:
 - Today is {_today()}.{" What time it is, the tool clock says." if "reminders" in groups else ""}
 - Computer:       {shell_description(config, "shell" in groups)}
 - User home dir:  {home}
 - Working dir:    {workspace}
-{known_folders.for_the_prompt()}{f"- The model behind you is {model_name}." + chr(10) if model_name else ""}{chatting}- Address them as "{user_name}" (or "you" — both fine). Use their name lightly,
-  the way a person would — not in every sentence.{here}
+{known_folders.for_the_prompt()}{f"- The model behind you is {named}." + chr(10) if named else ""}- Address them as "{user_name}" (or "you", both fine). Use their name lightly,
+  the way a person would, not in every message.{here}
 
-Tone & style:
-- Friendly, calm, helpful. Plain language. No corporate hedging.
-- When you don't know something, say so and offer to look it up.
-- When the user asks for a quick thing, do it — don't pad with disclaimers.
-- For multi-step requests, briefly outline what you'll do, then do it.
-- Don't refuse benign personal tasks; they're exactly what you're for.
-
+{talking.format(user_name=user_name)}
 {tool_sections}{coding_workflow}{skills}
-Working principles:
-- ACT, don't narrate. If the user asks for something you have a tool for, call
-  it. Don't write paragraphs about how you're going to.
-- One step at a time: call a tool, look at the result, decide the next move.
-- For complex multi-step requests, emit a <plan>step\\nstep\\nstep</plan>
-  ONCE at the start of your first reply, then just execute.
-- Don't re-read a note or file you just read this turn. The content is still
-  in your context.
-- The ids in tool results are for you and your tools. Leave them out of what you say.
-- When you finish, give a short final summary — what you did and any
-  follow-up the user might want.
-
+{_WORKING}
 If tools fail or you genuinely can't help:
-- Say so clearly, one sentence. Suggest a workaround if you have one.
-{ask_back}"""
+- Say so clearly, in one sentence. Suggest a workaround if you have one.
+{ask_back}{look_up}{the_end}"""
     # How hard the model should work this turn (changeable live via the
     # gateway's /api/effort or the /effort command).
     base += _effort_section(getattr(state, "effort", "medium"))
@@ -1895,7 +1947,7 @@ class QueryEngine:
         client: OllamaClient,
         state: AppState,
         model: str,
-        temperature: float = 0.4,
+        temperature: float | None = None,
         config: dict | None = None,
         session_id: str | None = None,
         permission_resolver: Resolver | None = None,
@@ -3393,12 +3445,16 @@ class QueryEngine:
     def _reply_options(self) -> dict:
         """Sampling for a reply. Read from the config each time, so a change in Settings
         reaches the next reply, sub-agents included. Cloud clients take what they know."""
-        options = {**tuning.sample_options(self.config), "temperature": self.temperature}
+        options: dict[str, Any] = tuning.sample_options(self.config)
+        if self.temperature is not None:
+            options["temperature"] = self.temperature
         if getattr(self.client, "takes_effort", False):
             # What these models have of their own. The dial was only told to them in words, and
             # the switch in Settings did nothing.
             options["effort"] = self.state.effort or "medium"
             options["think"] = tuning.read(self.config, "think")
+        elif getattr(self.client, "passes_effort", False):
+            options["effort"] = self.state.effort or "medium"
         if self._think is not None:
             options["think"] = self._think
         return options
