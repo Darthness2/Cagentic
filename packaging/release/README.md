@@ -26,10 +26,10 @@ update. It never goes in the repository or a chat.
 4. Bring `HANDOFF.md` up to date, as its last section says. It is what the next agent starts from;
    the tests fail while it names another version.
 5. Merge all of that to `main` in one PR.
-6. Once Mete has said yes to publishing this version, put the label **`publish`** on that merged
-   pull request. That is all, and it works from anywhere, also for an agent in the cloud:
-   `gh api -X POST repos/Darthness2/Cagentic/issues/<number>/labels -f 'labels[]=publish'`.
-   It starts the *Desktop* workflow on `main` (`.github/workflows/from-anywhere.yml`).
+6. Once Mete has said yes to publishing this version, write the comment **`/publish`** on that
+   merged pull request. That is all, and it works from anywhere, also for an agent in the cloud:
+   `gh api -X POST repos/Darthness2/Cagentic/issues/<number>/comments -f body=/publish`.
+   A thumbs-up on the comment says that the run was started. It starts the *Desktop* workflow on `main` (`.github/workflows/from-anywhere.yml`).
    (**Actions > Desktop > Run workflow** on `main` with **Publish** ticked does the same in a
    browser, and so does pushing the tag `v<version>`.)
 7. The run checks first, in seconds: on `main`, the signing secret is set, the notes file exists,
@@ -48,11 +48,11 @@ Things that are easy to get wrong:
   installers as workflow artifacts for 14 days, and publishes nothing.
 - **Don't merge the next version bump before publishing this one.** A Publish run builds `main`
   as it is when you click.
-- **A run that died halfway can be re-run.** Put the label **`rerun`** on the same pull request: it
+- **A run that died halfway can be re-run.** Write **`/rerun`** on the same pull request: it
   runs what failed or was cancelled again. A release without `latest.json` isn't finished, so a new
   Publish run picks it up instead of refusing it.
 - **A release can go out without a Mac build** when GitHub had no Mac. The missing build is tried
-  again by itself, up to seven times, and joins the release when it is done. `rerun` does it too.
+  again by itself, up to seven times, and joins the release when it is done. `/rerun` does it too.
 - The PyPI upload in the CI workflow still runs only on a pushed `v*` tag (and only when the
   `PUBLISH_PYPI` variable is `true`); a tag the Publish button creates doesn't start other
   workflows.
