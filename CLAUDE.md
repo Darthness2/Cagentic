@@ -472,6 +472,10 @@ routines and helpers are `hang_up.Errand`s (`Gateway._errand`), and a learning p
 request to this computer goes through `loopback.py`: no proxy, and no two seconds per request on
 Windows for `localhost`.
 
+How much memory Ollama keeps the context in (Settings > Tuning, `ollama_env.py`) is no dial: Ollama reads
+it from its environment when it starts. The system's own record (the registry, launchd) is the only one,
+our config has none, and a change restarts Ollama. An Ollama we start gets it through `hand_on`.
+
 ### Two local engines, one list
 
 `local_models.py` makes Ollama and Magnitude one thing to the person: one list, one set of routes

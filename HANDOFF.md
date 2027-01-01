@@ -137,6 +137,8 @@ The tests can't show these, so don't call them working, and say so if you get to
   except for Jira's, and a stand-in does the rest. Taking GitHub's account from Git on Windows.
 - Speeds and "Runs well" on a real graphics card: checked against made-up hardware. Mete uses the
   app on one, and what is known from there is what Mete reported.
+- What a smaller context memory (Settings > Tuning) does for speed on a graphics card. What it frees
+  was measured on a processor.
 - Magnitude's own versions on a graphics card, and whether they are faster. An EQ2 file has
   answered on a processor only.
 - Voice input inside the app's own window on Windows, and most of the app on a real Mac.

@@ -4,6 +4,13 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## Unreleased
+
+- **Shrink the context memory in Settings > Tuning > Advanced.** Ollama can keep what a model has read
+  of the chat in about half or a quarter of the memory, which used to take PowerShell. Cagentic sets
+  it and restarts Ollama for you, and says how much it frees with the model you have chosen: gigabytes
+  with some, very little with others. Windows and Mac, with Ollama's own app.
+
 ## 0.8.1.1 — 2027-01-01
 
 **The page on a phone is made for a phone.** A window on a computer looks as it did.

@@ -70,6 +70,7 @@ from . import (
     model_hub,
     model_memory,
     model_names,
+    ollama_env,
     ollama_support,
     paired_devices,
     permissions,
@@ -1188,6 +1189,7 @@ class Gateway:
             first=lambda: not self._model_spec,
             closes="Cagentic",
         )
+        self._restarting_ollama = threading.Lock()
         self.pulls.recall()
         self.model_memory = model_memory.ModelMemory(
             self._ollama_client,
@@ -5670,19 +5672,62 @@ class Gateway:
             # What the meter under the chat says. The page showed the number saved for Ollama here:
             # 64K, about a model of Magnitude's that reads 128K.
             told = {"local": False, "model": name, "context": self._open_window()}
+            told["context_memory"] = self._context_memory()
             if provider == "magnitude" and name:
                 sizes = magnitude.engine.context_sizes(name)
                 told.update(sizes=sizes, usual=magnitude.usual_size(sizes))
             return told
         limits = _build_client(self.config, "ollama").model_limits(name)
+        memory = self._context_memory()
+        most = limits.get("context") or int(tuning.BY_NAME["num_ctx"].high)
+        longest = self._longest_context(name, limits.get("context") or 0)
         return {
             "local": True,
             "model": name,
             "limits": limits,
+            "context_memory": memory,
             # What an empty box for the context length gives this model.
             "auto_context": min(tuning.AUTO_CONTEXT, limits.get("context") or tuning.AUTO_CONTEXT),
-            "longest": self._longest_context(name, limits.get("context") or 0),
+            "longest": ollama_env.longer(longest, most, memory["kind"]),
         }
+
+    def _context_memory(self) -> dict:
+        """How much memory Ollama keeps the context in, and why that can't be changed here, if so."""
+        return {
+            "kind": ollama_env.chosen(),
+            "shares": ollama_env.SHARES,
+            "why_not": ollama_env.why_not(ollama_host(self.config)),
+        }
+
+    def set_context_memory(self, kind: Any) -> tuple[dict, int]:
+        """Have Ollama keep the context of its models in less memory, or in all of it again ("").
+
+        Ollama reads that when it starts, so a running one is restarted. A download waits for it
+        and goes on, and so does a load; a reply would be cut off, so that one goes first.
+        """
+        if not isinstance(kind, str) or kind and kind not in ollama_env.SHARES:
+            return {"error": "That isn't a size for the context memory."}, 400
+        if why := ollama_env.why_not(ollama_host(self.config)):
+            return {"error": why}, 400
+        if not self._restarting_ollama.acquire(blocking=False):
+            return {"error": "Ollama is restarting already. Try again in a moment."}, 409
+        try:
+            if kind == ollama_env.chosen():
+                return self.tuning_status(), 200
+            writing = [self._spec_of(c.engine) for c in self._all_chats() if c.emit is not None]
+            if any(_parse_model(spec)[0] == "ollama" for spec in writing):
+                busy = "Ollama has to restart for this, and a model is writing a reply."
+                return {"error": f"{busy} Change it when that is done."}, 409
+            self._end_errands("Ollama was restarted meanwhile.")
+            try:
+                ollama_env.choose(kind)
+            except OSError:
+                _log.warning("could not save Ollama's context memory", exc_info=True)
+                return {"error": "This couldn't be saved on this computer."}, 502
+            problem = ollama_env.restart(_build_client(self.config, "ollama"))
+        finally:
+            self._restarting_ollama.release()
+        return {**self.tuning_status(), **({"problem": problem} if problem else {})}, 200
 
     def _open_window(self) -> int:
         """How much the open chat's chosen model reads at once, by the same rule as the meter."""
@@ -8473,6 +8518,10 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/models/context":
             data = self._body()
             result, status = gw.set_model_context(str(data.get("model") or ""), data.get("tokens"))
+            self._json(result, status=status)
+            return
+        if path == "/api/ollama/context-memory":
+            result, status = gw.set_context_memory(self._body().get("kind"))
             self._json(result, status=status)
             return
         if path == "/api/models/unload":

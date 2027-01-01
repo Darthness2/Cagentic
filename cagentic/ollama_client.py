@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 
 import requests
 
-from . import hang_up, loopback, model_names
+from . import hang_up, loopback, model_names, ollama_env
 from .hang_up import Call
 from .reasoning import answer_in, split
 from .tuning import BY_KEY, MEMORY_OPTIONS, frees_at_once, in_seconds, never_frees, problem
@@ -1876,6 +1876,8 @@ class OllamaClient:
                 out["thinks"] = "always"
             elif not _KNOWS_THOUGHTS.search(f"{data['capabilities']} {data.get('template')}"):
                 out["thinks"] = "never"
+        if takes := ollama_env.cost(data.get("model_info")):
+            out["context_cost"] = takes
         out["parameters"] = {name: f"{value:g}" for name, value in _own_sampling(data).items()}
         for line in str(data.get("parameters") or "").splitlines():
             name, _, raw = line.strip().partition(" ")

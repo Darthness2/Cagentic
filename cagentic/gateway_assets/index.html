@@ -612,6 +612,10 @@
               <div class="st-section-head"><h4>Memory and speed</h4></div>
               <div class="st-group">
                 <div class="st-row">
+                  <div class="st-label"><label for="tnKeep">Context memory</label><small id="tnKeepHint" aria-live="polite"></small></div>
+                  <select id="tnKeep" class="st-select short" aria-describedby="tnKeepHint" disabled><option value="">Full size</option><option value="q8_0">About half</option><option value="q4_0">About a quarter</option></select>
+                </div>
+                <div class="st-row">
                   <div class="st-label"><label for="tn-num_gpu">Layers on the graphics card</label><small><span id="tnLayersHint">0 runs the model on the processor only. Automatic fits as many as it can.</span></small></div>
                   <input id="tn-num_gpu" class="st-input narrow" type="number" inputmode="numeric" min="0" max="999" step="1" placeholder="Auto" autocomplete="off" data-tune="num_gpu" />
                 </div>
