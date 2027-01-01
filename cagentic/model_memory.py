@@ -41,6 +41,7 @@ from .ollama_client import (
     names_of,
     used_briefly,
 )
+from .picture_part import loads_size
 from .tuning import frees_at_once
 
 _log = logging.getLogger(__name__)
@@ -422,7 +423,7 @@ class ModelMemory:
             return
         for m in files:
             if model_key(str(m.get("name"))) == model_key(op["model"]):
-                op["file_size"] = int(m.get("size") or 0)
+                op["file_size"] = loads_size(m)
         # With a number of layers set by hand, how two models share the card is anybody's guess.
         by_hand = getattr(client, "load_options", {}).get("num_gpu") is not None
         if _is_local_host(getattr(client, "host", "")) and not by_hand:
