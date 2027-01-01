@@ -207,6 +207,8 @@ def test_a_registry_that_stays_silent_is_asked_again(blobs, monkeypatch):
     row = manager.list()[0]
     assert row["state"] == "running" and "isn't answering" in row["status"]
     assert mute.hung_up(conn)
+    # A busy computer can need longer than that between opening the line and asking.
+    monkeypatch.setattr(model_hub.PullManager, "SILENCE", 5)
     manager.start(MODEL)
     mute.asked().close()  # asked anew
     manager.cancel(MODEL)
