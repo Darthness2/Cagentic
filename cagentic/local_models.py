@@ -44,6 +44,7 @@ from . import (
     magnitude_builds,
     model_hub,
     ollama_support,
+    picture_part,
     pull_progress,
     pull_records,
 )
@@ -429,6 +430,7 @@ def installed(ollama_names: set[str] | None, patience: float = 60.0) -> list[dic
         if m.get("found_in") != "Ollama"
         or ollama_names is not None
         and m["name"] not in ollama_names
+        and not picture_part.is_copy(m["name"])
     ]
 
 

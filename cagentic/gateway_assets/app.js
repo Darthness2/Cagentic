@@ -796,7 +796,8 @@ function showContextMeter(d){
   const level=share>=0.9?'hot':share>=0.75?'warn':'';
   $('#ctxFill').style.width=share*100+'%';
   $('#ctxText').textContent='Context '+pct;
-  // Half of a window is no news, and "Context 23%" after one short question reads like a warning.
+  // Only a phone goes by this: a meter under half full is in the chat's menu there. Everywhere else
+  // the number always shows; it used to wait for the pointer, and a bare bar says nothing.
   el.classList.toggle('quiet',share<0.5);
   for(const node of [el,$('#ctxPanel')]){
     node.classList.toggle('ctx-warn',level==='warn'); node.classList.toggle('ctx-hot',level==='hot');

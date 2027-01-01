@@ -111,3 +111,13 @@ def test_a_note_that_is_not_there_names_those_that_are() -> None:
     assert "Vaillant" in _call("note_get", name="boiler.md")
     for tool in ("note_get", "note_delete"):
         assert "The notes there are: boiler" in _call(tool, name="heating")
+
+
+def test_a_note_named_like_its_file_is_that_note() -> None:
+    """ "profile.md" was written to profile.md.md, and the profile was still empty."""
+    assert notes.write("profile.md", "Plays soccer.").path.name == "profile.md"
+    assert notes.get("profile") and notes.profile()
+    (notes.notes_dir() / "profile.md").rename(notes.notes_dir() / "profile.md.md")
+    assert notes.get("profile").body.strip() == "Plays soccer."
+    assert notes.write("profile", "Plays chess.").path.name == "profile.md.md"
+    assert len(notes.list_all()) == 1

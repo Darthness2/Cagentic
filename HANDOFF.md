@@ -86,6 +86,15 @@ in place of "Too big". Where "Too big" stays is the agent's choice. What changes
   `local_models.fit_words` has the same words for the terminal. Change them together.
 - `local_models.with_magnitude` is the only place that says what Magnitude runs from the disk. It is an
   estimate, and what it lets through is never recommended.
+- Mete wants the context percentage in sight all the time, not under the pointer: don't hide it again on a
+  computer. That a phone has it in the chat's menu until half full is the agent's choice.
+- "Load the picture part only when needed" (`ollama.pictures_on_demand`, `picture_part.py`) was the agent's
+  idea, and Mete said yes to it for this release. That it is a switch, and off at first, is the agent's choice.
+  It makes a second entry in Ollama, `cagentic-without-pictures:…`, that names the same file. `OllamaClient`
+  hides it everywhere, so ask it for lists and never Ollama directly. Tried with the real Muse Glimmer file
+  on a processor; what it gains on a graphics card hasn't been seen yet.
+- The note `profile.md` is memory too, which Mete asked for. `notes.profile()` is the only place that finds
+  it, `engine._profile_section` says what it is, and `QueryEngine._prompt_facts` sees when it changed.
 
 From 0.8.1.1:
 

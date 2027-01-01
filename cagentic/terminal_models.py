@@ -441,6 +441,8 @@ class Engines:
         spec = str(engine.state.active_model_spec or engine.model)
         if parse_model(spec)[0] not in ("ollama", "magnitude") or sent_to(spec):
             return 0
+        if isinstance(engine.client, OllamaClient):
+            engine.client.expect_pictures(engine.model, engine.has_pictures())
         took = self.bring_in(spec, engine.stopping)
         if isinstance(engine.client, OllamaClient):
             engine.client.use_briefly(engine.model)  # also when it is stopped before the reply
@@ -631,7 +633,8 @@ class Engines:
             raise (NoSuchModel if other else ValueError)(info["cannot_chat"])
         kind = info["architecture"]
         about = {"context": context, "longest": info["context_length"]}
-        info = model_hub.fit_quants(info, machine, architecture=kind, **about)
+        spare = bool(tuning.read(self.cfg, "pictures_on_demand"))
+        info = model_hub.fit_quants(info, machine, spare, architecture=kind, **about)
         tags = [_tags_of(q) for q in info["quants"]]
         refused = self.big_pulls.refused
         info = local_models.route_quants(info, kind, machine, have, refused, **about)

@@ -475,6 +475,12 @@ routines and helpers are `hang_up.Errand`s (`Gateway._errand`), and a learning p
 request to this computer goes through `loopback.py`: no proxy, and no two seconds per request on
 Windows for `localhost`.
 
+`picture_part.py` leaves the part of an Ollama model that sees pictures out of memory until a chat has
+one (`ollama.pictures_on_demand`, off by default). Ollama has no switch for it, so there is a second entry
+of the same file, `cagentic-without-pictures:<digest>`. Only `OllamaClient` knows of it: `_as_loaded` puts it
+into a request, `list_models_detailed` and `loaded_models` take it out again. Say how big a model is in
+memory with `loads_size(row)`, not `size`, and tell the client with `expect_pictures` before a reply loads.
+
 ### Two local engines, one list
 
 `local_models.py` makes Ollama and Magnitude one thing to the person: one list, one set of routes

@@ -47,6 +47,7 @@ from . import (
 from .model_hub import clean_model_name
 from .model_memory import model_key
 from .ollama_client import can_chat
+from .picture_part import loads_size
 from .providers import (
     CLOUD,
     PATIENCE,
@@ -269,7 +270,7 @@ def _ollamas(client: Any, rows: list[dict], here: _Here) -> list[Model]:
                 size,
                 where="runs on Ollama's servers" if away else "",
                 cant=cant,
-                notes=() if away else here.notes(name, family, size),
+                notes=() if away else here.notes(name, family, loads_size(row)),
                 row=row,
             )
         )

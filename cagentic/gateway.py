@@ -76,6 +76,7 @@ from . import (
     paired_devices,
     permissions,
     phone_app,
+    picture_part,
     plans,
     proactive,
     projects,
@@ -106,6 +107,7 @@ from .ollama_client import (
     names_of,
     sees_pictures,
 )
+from .picture_part import loads_size
 from .project_scope import command_summaries
 from .providers import (
     ACCESS,
@@ -1931,7 +1933,7 @@ class Gateway:
         # With another context length between two steps of a reply, Ollama loaded the model again in
         # the middle of the answer: minutes for a big one, spent on "Thinking" (Dec 2026).
         kept = [c.engine.client for c in chats if c.emit is not None]
-        kept = kept if name in tuning.MEMORY_OPTIONS else []
+        kept = kept if name in tuning.LOADS_AGAIN else []
         # The app's own engine answers nobody. It keeps what the next chat starts with.
         engines: list[Any] = [self.agent.engine, *(chat.engine for chat in chats)]
         if key.startswith("ollama."):
@@ -4496,7 +4498,9 @@ class Gateway:
                     **(
                         {"fit": "", "fit_note": ""}
                         if remote
-                        else fits(size, name, family, int(details.get("context_length") or 0))
+                        else fits(
+                            loads_size(m), name, family, int(details.get("context_length") or 0)
+                        )
                     ),
                 }
             )
@@ -4702,7 +4706,13 @@ class Gateway:
         architecture = info["architecture"]
         about = {"context": context, "longest": info["context_length"]}
         info = local_models.route_quants(
-            model_hub.fit_quants(info, hw, architecture=architecture, **about),
+            model_hub.fit_quants(
+                info,
+                hw,
+                bool(tuning.read(self.config, "pictures_on_demand")),
+                architecture=architecture,
+                **about,
+            ),
             architecture,
             hw,
             {str(m["name"]) for m in self._models_here(installed)},
@@ -5709,6 +5719,7 @@ class Gateway:
             return ["tuning must map a setting to its value"]
         errors: list[str] = []
         stay = tuning.read(self.config, "keep_alive")
+        pictures = tuning.read(self.config, "pictures_on_demand")
         for name, value in changes.items():
             dial = tuning.BY_NAME.get(str(name))
             if dial is None:
@@ -5723,7 +5734,16 @@ class Gateway:
                 self._apply_shared_runtime_setting(dial.key, tuning.read(self.config, dial.name))
         if tuning.read(self.config, "keep_alive") != stay:
             self.model_memory.keep_as_set()
+        if tuning.read(self.config, "pictures_on_demand") != pictures:
+            work = threading.Thread(target=self._weigh_again, name="picture-part", daemon=True)
+            work.start()
+            work.join(2.0)  # so that the page mostly has it when it looks
         return errors
+
+    def _weigh_again(self) -> None:
+        """How much of each model comes into memory has changed, and with it how well it runs."""
+        picture_part.prepare(_build_client(self.config, "ollama"))
+        self._refresh_model_list()
 
     def tuning_status(self) -> dict:
         """What the active local model allows.
@@ -5768,7 +5788,7 @@ class Gateway:
         hw, _ = self._computer()
         return hardware.longest_context(
             hw,
-            0 if m.get("remote_host") else int(m.get("size") or 0),
+            0 if m.get("remote_host") else loads_size(m),
             made_for or int(tuning.BY_NAME["num_ctx"].high),
             name=name,
             architecture=str(details.get("family") or ""),
@@ -6955,6 +6975,8 @@ class Gateway:
                         break
                     if not isinstance(call, hang_up.Errand):
                         self._go_first(spec)
+                    if chat is not None and hasattr(engine.client, "expect_pictures"):
+                        engine.client.expect_pictures(engine.model, engine.has_pictures())
                     if self._memory_of(spec).turn_of(_parse_model(spec)[1]):
                         waiting = spec  # already on its way, and a Cancel from here on counts
                 row, known = self._in_memory(spec)
@@ -7037,7 +7059,10 @@ class Gateway:
         """The memory settings that *engine* has its model loaded with."""
         from .ollama_client import OllamaClient
 
-        return engine.client.memory_options() if isinstance(engine.client, OllamaClient) else {}
+        if not isinstance(engine.client, OllamaClient):
+            return {}
+        pictures = not engine.client.pictures_on_demand or engine.has_pictures()
+        return {**engine.client.memory_options(), "pictures": pictures}
 
     def _wait_in_line(self, chat: _Chat, call: hang_up.Call) -> bool:
         """Wait until no reply comes before the one in *chat*. Returns whether there was any."""
