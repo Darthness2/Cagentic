@@ -3548,6 +3548,46 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 :is(.msg-body, .md-small) :is(code, .tex) { direction: ltr; unicode-bidi: isolate; }
 :is(.msg-body, .md-small) :is(.codeblock, .card-slot, div.tex) { direction: ltr; }
 .codeblock :is(pre, code) { text-align: left; }
+/* ===== Voice chat ============================================================
+   Takes the place of the message box while it lasts, at the same size, so the chat above stays where
+   it is. The ring is the logo, and grows with the voice that is heard. */
+.voice-bar {
+  display: flex; align-items: center; gap: var(--s-3); max-width: 860px; min-height: 64px; margin: 0 auto;
+  padding: var(--s-2) var(--s-2) var(--s-2) var(--s-3);
+  border: 1px solid var(--border-h); border-radius: var(--r-card); background: var(--elev-3); outline: 0;
+}
+.voice-bar.hidden { display: none; }
+.voice-ring {
+  --level: 0; flex: none; width: 34px; height: 34px; fill: none; stroke: var(--text); stroke-width: 2.2; stroke-linecap: round;
+  transform: scale(calc(.8 + .35 * var(--level)));
+}
+.voice-bar:is([data-phase="starting"], [data-phase="thinking"]) .voice-ring { animation: voiceTurn 1.6s linear infinite; }
+.voice-bar:is([data-phase="muted"], [data-phase="waiting"]) .voice-ring { stroke: var(--text-dim); }
+.voice-bar[data-phase="speaking"] .voice-ring { stroke-width: 3; }
+@keyframes voiceTurn { to { rotate: 360deg; } }
+.voice-words { flex: 1; min-width: 0; }
+.voice-words p { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#voiceState { color: var(--text); font-size: var(--fs-sm); font-weight: 500; line-height: 1.5; }
+#voiceSoFar { min-height: 1.5em; color: var(--text-dim); font-size: var(--fs-sm); line-height: 1.5; }
+#voiceSoFar.words { color: var(--text-2); }
+#voiceMute[aria-pressed="true"] { background: var(--surface-2); color: var(--text); }
+.voice-end {
+  flex: none; height: 34px; padding: 0 var(--s-4); border: 0; border-radius: var(--r-control);
+  background: var(--accent); color: var(--on-accent); font: 500 var(--fs-sm) var(--ui); cursor: pointer;
+}
+.voice-end:hover { opacity: .88; }
+/* With something typed, the button beside it is Send. */
+.cmd-box:has(textarea:not(:placeholder-shown)) #voiceBtn { display: none; }
+#voiceBtn:disabled { opacity: .4; cursor: default; }
+.voice-on :is(.starter-prompts, .keyboard-hint) { display: none; }
+.st-note a { color: var(--text-2); }
+.vm-list { margin: var(--s-3) 0; padding-left: var(--s-4); color: var(--text-2); font-size: var(--fs-sm); line-height: 1.6; }
+.vm-list li + li { margin-top: var(--s-1); }
+.vm-line { margin: var(--s-1) 0 0; color: var(--text-2); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
+.vm-error { margin: var(--s-2) 0 0; color: var(--hot); font-size: var(--fs-sm); }
+@media (prefers-reduced-motion: reduce) { .voice-ring { transform: none; animation: none !important; } }
+:root[data-motion="reduce"] .voice-ring { transform: none; animation: none !important; }
+
 /* -- On paper a chat is its messages, all of them. What came out was the window: one page, cut off below,
    pale grey, with the message box on it. The page puts the light colours on for as long as it prints. */
 /* -- The Mac app's window has no bar of its own. Its red, yellow and green buttons sit in the page's

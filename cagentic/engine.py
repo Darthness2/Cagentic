@@ -2800,6 +2800,7 @@ class QueryEngine:
         *,
         display_prompt: str | None = None,
         piped: str = "",
+        think: bool | None = None,
     ) -> Iterator[Message]:
         """Run one user turn, firing the Stop hook however the turn ends.
 
@@ -2807,9 +2808,11 @@ class QueryEngine:
         raising, or by the consumer closing the generator (Ctrl-C at the
         terminal), and "the turn ended" should mean all three. Putting the emit
         next to each `done` yield would have missed two of them.
+
+        *think* set to False asks for this answer without thoughts, whatever the settings say.
         """
         start = len(self.messages)
-        turn = self._submit_message(prompt, display_prompt=display_prompt, piped=piped)
+        turn = self._submit_message(prompt, display_prompt=display_prompt, piped=piped, think=think)
         ending: dict | None = STOPPED
         self._turn_open = self._declined = False
         learn.passes.reply_begins()
@@ -2982,6 +2985,7 @@ class QueryEngine:
         *,
         display_prompt: str | None = None,
         piped: str = "",
+        think: bool | None = None,
     ) -> Generator[Message, None, None]:
         """Run one user turn.
 
@@ -3078,7 +3082,7 @@ class QueryEngine:
         self._refusals = 0
         limit = tuning.read(self.config, "max_steps")
         max_steps = min(limit, self.most_steps or limit)
-        self._nudge, self._think = "", None
+        self._nudge, self._think = "", think
         nudged = corrected = False
         for step in range(max_steps):
             for note in self.background.drain_notifications(self.session_id or "", self.messages):

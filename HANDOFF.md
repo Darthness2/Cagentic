@@ -159,7 +159,9 @@ The tests can't show these, so don't call them working, and say so if you get to
   Magnitude" ends and "Too big" begins is reckoned from what its makers published.
 - Magnitude's own versions on a graphics card, and whether they are faster. An EQ2 file has
   answered on a processor only.
-- Voice input inside the app's own window on Windows, and most of the app on a real Mac.
+- Voice chat with a real microphone and loudspeaker, above all whether it hears itself through the
+  speakers of a computer and interrupts itself. Dictation in the app's own window on Windows, which
+  uses the same. And most of the app on a real Mac.
 - Real OpenAI and Anthropic keys, mailboxes and calendars; Excel; a real OneDrive.
 - Changing the context length of a large Magnitude model: tried with a 350M model on a processor.
 - The in-app update from a four-part version (0.7.1.2) to this one. The comparison of versions is

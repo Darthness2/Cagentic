@@ -645,8 +645,8 @@ Something leaves your computer only in these cases:
 | You pick an OpenAI or Anthropic model (or another OpenAI-compatible address) | The conversation, including files and pages the assistant read for it | That provider |
 | The assistant searches the web | The search words | DuckDuckGo (Bing as a fallback) |
 | The assistant opens a page, or you load an image in a reply | An ordinary request for that address | That site |
-| You browse or download models | Your search words; the download itself | Hugging Face, Ollama |
-| You dictate a message, or pick a voice marked as online | What you say; the text it reads out | The speech service of your browser or system |
+| You browse or download models, or download voice chat | Your search words; the download itself | Hugging Face, Ollama; PyPI for voice chat |
+| You dictate a message without having downloaded voice chat, or pick a voice marked as online | What you say; the text it reads out | The speech service of your browser or system |
 | The desktop app checks for updates (on start and every 6 hours) | A request for the release list, no identifiers | GitHub |
 | You connect a calendar, email account, GitHub or an MCP server | What that connection needs | The service you connected |
 
