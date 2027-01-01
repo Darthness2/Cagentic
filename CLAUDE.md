@@ -414,7 +414,9 @@ dependency and no second runtime: a downloaded model is an ordinary Ollama tag.
 Its first tab, "For this PC", is `hardware.py` (memory and graphics card read with the stdlib;
 unknown stays unknown, never guessed) feeding `model_hub.recommend()`. `hardware.verdict()` is the
 only rule for what fits, everywhere and for both engines: "Runs well" is a model that fits the
-graphics card, or a mixture of experts that fits card and memory together. `model_hub.identity()`
+graphics card, or a mixture of experts that fits card and memory together. What Magnitude would run says so
+(`fitName` on the page, `local_models.fit_words` in the terminal), and what has no room in memory is slow
+with it, not too big (`with_magnitude`, an estimate: it decides itself before a download). `model_hub.identity()`
 compares models across names and engines. Hugging Face results pass through `group_repos()`, which folds re-uploads of one model (same
 `base_model:quantized:` tag, or names that differ only by packaging) into one row with the rest
 under `variants`.

@@ -5575,10 +5575,16 @@ function modelFacts(m){
   if(mb.deleting.has(mbKey(m.spec))) return 'Deleting…';
   if(m.missing) return 'Not installed';
   if(m.unsupported&&mm.why===m.spec) return m.unsupported;
-  return [m.remote?'':fmtSize(m.size),m.unsupported?'Can’t run':fitWords(m.fit,m.fit_note),m.sees&&(!m.remote||mm.sees)?'Sees pictures':''].filter(Boolean).join(' · ');
+  return [m.remote?'':fmtSize(m.size),m.unsupported?'Can’t run':fitWords(m.fit,m.fit_note,isBig(m.spec)),m.sees&&(!m.remote||mm.sees)?'Sees pictures':''].filter(Boolean).join(' · ');
+}
+// What Magnitude runs says so: it copes with models that would be too big otherwise.
+// `local_models.fit_words` has the same words for the terminal.
+function fitName(fit,big){
+  if(big&&fit==='unknown') return 'Uses Magnitude';
+  return FIT[fit]?FIT[fit][0]+(big&&fit!=='no'?' with Magnitude':''):'';
 }
 // Where the setting is what makes it too big, a smaller one lets the same model run.
-function fitWords(fit,note){ return fit==='no'?(/^With a context length/.test(note||'')?'Too big with your context length':'Too big for this computer'):(FIT[fit]||[''])[0]; }
+function fitWords(fit,note,big){ return fit==='no'?(/^With a context length/.test(note||'')?'Too big with your context length':'Too big for this computer'):fitName(fit,big); }
 // Every model that can be chosen: one list for the menu, the settings and the command palette.
 function mmModels(){ return (mm.catalog||fallbackCatalog()).groups.flatMap(g=>g.models); }
 // Those of them that can answer. The menu has the others too, with the reason.
@@ -9103,14 +9109,14 @@ function mbFail(box,title,why,again){
 // -- For this PC --
 // Whether this computer can run it, in the same words here and in the model menu. "Unknown" draws
 // nothing: a label the machine can't back up would be a guess.
-function mbFit(fit,note){
-  const is=FIT[fit];
-  return is?'<span class="mb-fit mb-fit-'+fit+'" title="'+esc(note||is[1])+'"><i aria-hidden="true"></i>'+is[0]+'</span>':'';
+function mbFit(fit,note,big){
+  const says=fitName(fit,big);
+  return says?'<span class="mb-fit mb-fit-'+fit+'" title="'+esc(note||(FIT[fit]||[])[1]||'')+'"><i aria-hidden="true"></i>'+says+'</span>':'';
 }
 // What speaks against a search result before it is opened.
 function mbAgainst(m){
   const no=m.cannot_chat?['Not for chat',m.cannot_chat]:m.fit==='none'?['No files',m.fit_note]:m.unsupported&&m.fit!=='no'?['Can’t run yet',m.unsupported]:null;
-  return no?'<span class="mb-fit mb-fit-no" title="'+esc(no[1])+'"><i aria-hidden="true"></i>'+no[0]+'</span>':mbFit(m.fit,m.fit_note);
+  return no?'<span class="mb-fit mb-fit-no" title="'+esc(no[1])+'"><i aria-hidden="true"></i>'+no[0]+'</span>':mbFit(m.fit,m.fit_note,m.big);
 }
 async function mbFetchRecommended(){
   try{ mb.rec=await api('/api/models/recommended'); mb.recError=false; }
@@ -9148,7 +9154,7 @@ function mbRenderRecommended(){
     // For the others the heading has said it: "For writing code. Trained for writing and fixing code."
     const why=p.role==='best'||p.role==='big'||!p.desc?p.why:'';
     return '<div class="mb-pick'+(i||best?'':' lead')+'" data-row="'+esc(p.model)+'">'+
-      '<div class="mb-pick-head"><span class="mb-eyebrow">'+esc(says)+'</span>'+mbFit(p.fit,p.fit_note)+'</div>'+
+      '<div class="mb-pick-head"><span class="mb-eyebrow">'+esc(says)+'</span>'+mbFit(p.fit,p.fit_note,isBig(p.model))+'</div>'+
       '<h4 title="'+esc(p.model)+'">'+esc(modelTitle(p.model))+'</h4>'+
       '<p>'+esc([why,p.desc].filter(Boolean).join(' '))+'</p>'+
       '<div class="mb-pick-foot"><span class="mb-line">'+mbLine([p.size?'About '+fmtSize(p.size):'',...mbCaps((p.caps||[]).filter(c=>c==='vision'))])+'</span>'+
@@ -9212,8 +9218,8 @@ function mbLabelLater(ask,wait=700){
     const r=await ask().catch(()=>null); if(!r||seq!==mb.seq) return;
     const now=new Map((r.results||[]).flatMap(mbGroupRepos).map(m=>[m.id,m])); let news=false;
     for(const m of mb.results.flatMap(mbGroupRepos)){
-      const is=now.get(m.id); if(!is||is.unsupported===m.unsupported&&is.fit===m.fit) continue;
-      Object.assign(m,{unsupported:is.unsupported,fit:is.fit,fit_note:is.fit_note}); news=true;
+      const is=now.get(m.id); if(!is||is.unsupported===m.unsupported&&is.fit===m.fit&&is.big===m.big) continue;
+      Object.assign(m,{unsupported:is.unsupported,fit:is.fit,fit_note:is.fit_note,big:is.big}); news=true;
     }
     if(news) mbRenderHfList();
     mbLabelLater(r.asking&&wait<15000?ask:null,wait*2);
@@ -9242,19 +9248,27 @@ function mbRenderChoices(box,rows,o){
   const row=(r,lead)=>'<div class="mb-quant'+(lead?' lead':'')+'" data-row="'+esc(r.model)+'"><div class="mb-quant-text">'+
       (lead?'<span class="mb-eyebrow">'+(r===wanted?'The one you asked for':r.from?'You have it from '+esc(r.from):r.mine?'On this computer':r.fit==='slow'?'The smallest that keeps its quality':'Recommended for this computer')+'</span>':'')+
       '<span class="mb-quant-name"><code>'+esc(r.name)+'</code>'+(r.hint?'<span class="mb-quant-hint">'+esc(r.hint)+'</span>':'')+'</span></div>'+
-      '<span class="mb-quant-fit">'+mbFit(r.fit,r.note)+'</span><span class="mb-quant-size">'+esc(size(r))+'</span>'+
+      '<span class="mb-quant-fit">'+mbFit(r.fit,r.note,isBig(r.model))+'</span><span class="mb-quant-size">'+esc(size(r))+'</span>'+
       '<span class="mb-quant-action">'+(r.cant?'<span class="mb-state-pill" title="These files don’t add up to one model.">Incomplete</span>'
         :mbActionButton(r.model,{primary:lead&&r===top[0]&&(r===wanted||r.fit!=='slow'),fit:r.fit,blocked:!!o.warn,size:size(r),note:r.note}))+'</span></div>';
+  const wordy=rows=>rows.some(r=>isBig(r.model)&&fitName(r.fit,true).includes('Magnitude'))?' is-wordy':'';
   const open=rest.length&&(!top.length||rest.length<=5||mb.more.has('sizes'));
   let html=o.warn?'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-warning"/></svg><span>'+esc(o.warn)+'</span></div>':'';
   if(!can.length) html+=mbEmpty('Nothing to download',o.none);
   else if(!top.length&&can.every(r=>r.fit==='no')) html+='<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-warning"/></svg><span>'+(can.length>1?'All of these are too big for this computer. They':'This model is too big for this computer. It')+' would be very slow, or not start at all.</span></div>';
+  else if(!top.length){
+    const hard=can.find(r=>r.fit==='slow'&&isBig(r.model));
+    if(hard&&hard.note) html+='<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-info"/></svg><span>'+esc(hard.note)+'.</span></div>';
+  }
   // Why the best there is isn't good was only in a tooltip.
   const slow=top.length&&top[0].fit==='slow'&&top[0].note;
-  if(top.length) html+='<div class="mb-quants">'+top.map(r=>row(r,true)).join('')+'</div>'+(slow?'<p class="mb-footnote">'+esc(slow)+'.</p>':'');
+  if(top.length) html+='<div class="mb-quants'+wordy(top)+'">'+top.map(r=>row(r,true)).join('')+'</div>'+(slow?'<p class="mb-footnote">'+esc(slow)+'.</p>':'');
   html+=o.why||'';
+  // The labels name it, so it says once what that is, beside the first of them.
+  const named=rows=>rows.some(r=>!r.cant&&isBig(r.model)&&r.fit!=='no'), whatItIs=o.why||o.warn?'':'<p class="mb-footnote"><a class="mb-linkbtn" href="https://magnitude.dev" target="_blank" rel="noopener noreferrer">Magnitude</a> is free and open source, and runs models that are bigger than the graphics card.</p>';
+  if(named(top)) html+=whatItIs;
   if(rest.length&&can.length) html+=(top.length?'<button class="mb-fold" type="button" data-fold aria-expanded="'+!!open+'"><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg>'+(rest.length===1?'One other size':rest.length+' other sizes')+'</button>':'')+
-    '<div class="mb-others'+(open?'':' hidden')+'"><div class="mb-quants">'+rest.map(r=>row(r,false)).join('')+'</div>'+(o.sizes&&rows.length>1?'<p class="mb-footnote">'+esc(o.sizes)+'</p>':'')+'</div>';
+    '<div class="mb-others'+(open?'':' hidden')+'"><div class="mb-quants'+wordy(rest)+'">'+rest.map(r=>row(r,false)).join('')+'</div>'+(o.sizes&&rows.length>1?'<p class="mb-footnote">'+esc(o.sizes)+'</p>':'')+(named(rest)&&!named(top)?whatItIs:'')+'</div>';
   mbDraw(box,html);
   mbBindActions(box);
   const fold=box.querySelector('[data-fold]');
@@ -9375,7 +9389,10 @@ async function mbLoadFiles(repo,wait=1500){
   r.raw=JSON.stringify(r); mb.files[repo]=r;
   // Its row couldn't tell from the search alone. For whoever goes down the list and compares.
   const row=mb.results.flatMap(mbGroupRepos).find(m=>m.id===repo), best=(r.quants||[]).find(q=>q.model===r.recommended);
-  if(mb.tab==='hf'&&row&&row.fit==='unknown'&&!row.unsupported&&best&&FIT[best.fit]){ Object.assign(row,{fit:best.fit,fit_note:best.fit_note,unsupported:r.unsupported||''}); mbRenderHfList(); }
+  if(mb.tab==='hf'&&row&&row.fit==='unknown'&&!row.unsupported&&best&&FIT[best.fit]){ Object.assign(row,{fit:best.fit,fit_note:best.fit_note,big:isBig(best.model),unsupported:r.unsupported||''}); mbRenderHfList(); }
+  // A search doesn't always tell the kind of model, and without it Magnitude wasn't thought of.
+  const big=(r.quants||[]).find(q=>isBig(q.model)&&q.fit==='slow');
+  if(mb.tab==='hf'&&row&&row.fit==='no'&&big){ Object.assign(row,{fit:'slow',fit_note:big.fit_note,big:true}); mbRenderHfList(); }
   if(mb.selected===repo&&(!had||had.raw!==r.raw)) mbShowFiles(repo);
   // Ollama was busy, and hasn't said yet whether it can run this kind of model.
   if(r.asking&&wait<30000) setTimeout(()=>{ if(seq===mb.fileSeq&&mbIsOpen()&&mb.tab==='hf'&&mb.selected===repo) mbLoadFiles(repo,wait*2); },wait);
@@ -9526,15 +9543,15 @@ function mbRenderLibraryList(){
   const direct=exact?'<div class="mb-direct" data-row="'+esc(name)+'"><span class="mb-direct-text"><span>Download by its exact name</span><code>'+esc(name)+'</code></span>'+mbActionButton(name,{primary:true})+'</div>':'';
   const rows=mb.results.map((m,i)=>{
     // Where Ollama's own file is slow here, another one of the same model may not be.
-    const better=m.better||{}, fitOf=s=>better[s]?'good':(m.fits||{})[s], best=m.best||m.sizes.filter(s=>better[s]).pop();
-    const sizes=m.sizes.map(s=>s.toUpperCase()), fits=Object.values(m.fits||{});
+    const better=m.better||{}, fitOf=s=>better[s]?better[s].fit:(m.fits||{})[s], best=m.best||m.sizes.filter(s=>fitOf(s)==='good').pop();
+    const sizes=m.sizes.map(s=>s.toUpperCase()), fits=Object.keys(m.fits||{}).map(fitOf), slow=Object.keys(m.fits||{}).filter(s=>fitOf(s)==='slow');
     // The size that was typed is what the row answers for: "gpt-oss 120b" was told "20B runs well",
     // and "gemma 27b" that it is installed, because the 4B was.
     const own=mbKey(m.name+(m.asked?':'+m.asked:'')), rest=m.asked?'-':':', judged=m.asked&&sizes.length>1?fitOf(m.asked):'';
     return mbRow({i,raw:m.name,title:modelParts(m.name).title,desc:m.desc,on:mb.selected===m.name,have:here.some(n=>(n===own||n.startsWith(own+rest))&&!(mbInstalledRow(n)||{}).remote)||Object.values(better).some(b=>here.includes(mbKey(b.model)))||Object.entries(m.identities||{}).some(([s,is])=>(!m.asked||s===m.asked)&&mbMine(is)),
       line:[sizes.length>1?sizes[0]+' to '+sizes[sizes.length-1]:sizes[0]||'',...mbCaps((m.caps||[]).filter(c=>c==='vision'||c==='embedding'))],
-      side:FIT[judged]?'<span class="mb-fit mb-fit-'+judged+'" title="'+esc((m.fit_notes||{})[m.asked]||FIT[judged][1])+'"><i aria-hidden="true"></i>'+esc(m.asked.toUpperCase())+' '+(judged==='no'?'is too big':FIT[judged][0].toLowerCase())+'</span>'
-        :best?'<span class="mb-fit mb-fit-good" title="The largest size that runs well on this computer"><i aria-hidden="true"></i>'+(sizes.length>1?esc(best.toUpperCase())+' runs well':'Runs well')+'</span>':mbFit(fits.includes('slow')?'slow':fits.length&&fits.every(f=>f==='no')?'no':'')});
+      side:FIT[judged]?'<span class="mb-fit mb-fit-'+judged+'" title="'+esc((better[m.asked]||{}).fit_note||(m.fit_notes||{})[m.asked]||FIT[judged][1])+'"><i aria-hidden="true"></i>'+esc(m.asked.toUpperCase())+' '+(judged==='no'?'is too big':fitName(judged,!!better[m.asked]).replace('Runs','runs'))+'</span>'
+        :best?'<span class="mb-fit mb-fit-good" title="The largest size that runs well on this computer"><i aria-hidden="true"></i>'+(sizes.length>1?esc(best.toUpperCase())+' ':'')+fitName('good',!!better[best]).replace('Runs',sizes.length>1?'runs':'Runs')+'</span>':mbFit(slow.length?'slow':fits.length&&fits.every(f=>f==='no')?'no':'','',slow.length>0&&slow.every(s=>better[s]))});
   }).join('');
   const others=close||slip?'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-info"/></svg><span>“'+esc(asked.hub||asked.name||asked.words)+'” isn’t in this list of Ollama’s best known models. These come closest.'+whole+'</span><button class="mb-btn" type="button" data-hub>Search Hugging Face</button></div>':'';
   mbDraw(list,direct+others+(rows||mbEmpty('Not in this list','The list has Ollama’s best known models. Hugging Face has many more.'+whole,
@@ -9565,7 +9582,7 @@ function mbRenderFamily(){
     const row={name:s?s.toUpperCase():'Standard',best:!!s&&s===m.best,wanted:!!s&&s===mb.want}, better=(m.better||{})[s];
     if(mine) return {...row,model:mine.name,size:mine.size,fit:mine.fit,mine:true,from:mbFrom(mine)};
     const its={...row,model,mine:here,size:(m.about||{})[s],about:true,fit:(m.fits||{})[s],note:(m.fit_notes||{})[s]};
-    return better?[{...better,name:row.name+' from '+mbFrom({name:better.model}),note:better.fit_note,best:!m.best,wanted:row.wanted},{...its,wanted:false}]:its;
+    return better?[{...better,name:row.name+' from '+mbFrom({name:better.model}),note:better.fit_note,best:!m.best&&better.fit==='good',wanted:row.wanted},{...its,wanted:false}]:its;
   }),
     {family:true,sizes:'Bigger models answer better, but more slowly.'});
 }
@@ -9656,7 +9673,7 @@ function mbRenderInstalled(again){
         '<span class="mb-row-main"><span class="mb-row-title" title="'+esc(m.name)+'">'+esc(name)+'</span>'+
         (m.unsupported?'<span class="mb-row-sub is-bad">'+esc(m.unsupported)+'</span>'
           :(m.remote?'':'<span class="mb-row-sub mem-detail hidden" data-mem-detail="'+esc(m.name)+'"></span>')+
-           '<span class="mb-row-sub mm-facts">'+mbLine([m.remote||m.can_chat===false?'':fitWords(m.fit,m.fit_note),m.modified?'Added '+mbAgo(m.modified):'',m.source==='found'?'From another app':'',owner])+'</span>')+'</span>'+
+           '<span class="mb-row-sub mm-facts">'+mbLine([m.remote||m.can_chat===false?'':fitWords(m.fit,m.fit_note,isBig(m.name)),m.modified?'Added '+mbAgo(m.modified):'',m.source==='found'?'From another app':'',owner])+'</span>')+'</span>'+
         (m.remote||m.unsupported||going?'':'<button class="mb-btn quiet hidden" type="button" data-mem="'+esc(m.name)+'"></button>')+
         '<span class="mb-row-size">'+esc(m.remote?'Cloud':fmtSize(m.size))+'</span>'+
         '<span class="mb-row-actions">'+mbUseButton(m.name)+(going?'</span></div>':

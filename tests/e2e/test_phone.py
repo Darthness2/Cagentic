@@ -252,6 +252,8 @@ def test_settings_are_a_list_and_then_a_page(phone):
     phone.tap("#stTab-appearance")
     assert phone.text_content("#stPaneTitle") == "Appearance"
     assert phone.is_visible("#stPane-appearance") and not phone.is_visible(".st-tabs")
+    # Measured while it was still opening, it is a little smaller.
+    until(lambda: phone.evaluate("!document.querySelector('.st-card').getAnimations().length"))
     card = phone.locator(".st-card").bounding_box()
     assert (card["x"], card["y"], card["width"], card["height"]) == (0, 0, 390, 844)
     phone.tap("#stBack")

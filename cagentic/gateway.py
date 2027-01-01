@@ -4450,23 +4450,12 @@ class Gateway:
                 hw, size, name=name, architecture=architecture, context=context, longest=longest
             )
 
-        def fits_magnitude(m: dict) -> dict[str, str]:
-            kind = "" if m.get("external") else "moe"
-            room = local_models.its_context(context, m.get("context") or 0)
-            reckoned = hardware.verdict(
-                hw, m["size"], name=m["title"], architecture=kind, context=room
-            )
-            return local_models.fit_here(m, reckoned)
-
-        # What was downloaded for Magnitude is a mixture of experts, though not every name says so
-        # (Inkling 2 Mini, "Runs well" in the search and slow once it was here). Magnitude doesn't
-        # say what kind it is. A file of another program's it only found can be of any kind.
         models = [
             {
                 **m,
                 "also": [],
                 "can_chat": can_chat(m),
-                **fits_magnitude(m),
+                **local_models.fit_installed(m, hw, context),
             }
             for m in found.magnitude
         ]
@@ -4676,10 +4665,13 @@ class Gateway:
             return model_hub.Here(*self._computer(), cannot_run)
 
         try:
+            listed = self._listings.known()
             found = model_hub.find(query, sort, here)
         except model_hub.HubError as exc:
             return {"error": str(exc), "results": []}
-        sizes = self._listings.about(found["results"], self._computer()[0])
+        rows = [row for shown in found["results"] for row in (shown, *shown["variants"])]
+        local_models.name_engine(rows, *self._computer())
+        sizes = self._listings.about(found["results"], self._computer()[0], listed)
         if known().late or known().error:
             return {**found, "asking": known().late or sizes}
         kinds = [
@@ -4743,12 +4735,15 @@ class Gateway:
 
     def library_search(self, query: str) -> dict:
         """The library families for *query*. `better` has, by size, another file of the model that
-        runs well here where the library's own doesn't."""
+        runs well here where the library's own doesn't, or runs at all where that is too big."""
         hw, context = self._computer()
         rows = model_hub.search_library(query, hw, context)
         for row in rows:
             slow = [size for size, fit in row["fits"].items() if fit in ("slow", "no")]
-            found = {s: local_models.runs_better(row["identities"][s], hw, context) for s in slow}
+            found = {
+                s: local_models.runs_better(row["identities"][s], hw, context, row["fits"][s])
+                for s in slow
+            }
             row["better"] = {size: better for size, better in found.items() if better}
         return {"results": rows}
 

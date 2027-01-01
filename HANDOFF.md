@@ -2,9 +2,9 @@
 
 For an agent (or a person) who has never seen this project and should start working now.
 
-**Current as of 0.8.1.1** (2027-01-01). Everything under [Where it stands](#where-it-stands) is
+**Current as of 0.8.1.2** (2027-01-01). Everything under [Where it stands](#where-it-stands) is
 rewritten with every release; a test fails when the version here isn't the one being released.
-What changed after that is in `git log v0.8.1.1..origin/main` and the open pull requests.
+What changed after that is in `git log v0.8.1.2..origin/main` and the open pull requests.
 
 ## Start here
 
@@ -77,7 +77,17 @@ Mete owns the project. These are settled; don't reopen or work around them witho
 
 ## Where it stands
 
-### What 0.8.1.1 changed
+### What 0.8.1.2 changed
+
+Mete asked that the app shows when Magnitude will run a model, with words like "runs well with Magnitude"
+in place of "Too big". Where "Too big" stays is the agent's choice. What changes how you should work here:
+
+- A label about how a model runs has to know the engine: `fitName` and `fitWords` in `app.js` take it, and
+  `local_models.fit_words` has the same words for the terminal. Change them together.
+- `local_models.with_magnitude` is the only place that says what Magnitude runs from the disk. It is an
+  estimate, and what it lets through is never recommended.
+
+From 0.8.1.1:
 
 Mete opened 0.8.1 on an iPhone and asked for the page to be made for a phone, as a web app. How it looks
 and behaves there is the agent's choice; Mete asked for the goal. What changes how you should work here:
@@ -140,6 +150,8 @@ The tests can't show these, so don't call them working, and say so if you get to
   except for Jira's, and a stand-in does the rest. Taking GitHub's account from Git on Windows.
 - Speeds and "Runs well" on a real graphics card: checked against made-up hardware. Mete uses the
   app on one, and what is known from there is what Mete reported.
+- A model that Magnitude reads partly from the disk, and how slow that is. Where "Runs slowly with
+  Magnitude" ends and "Too big" begins is reckoned from what its makers published.
 - Magnitude's own versions on a graphics card, and whether they are faster. An EQ2 file has
   answered on a processor only.
 - Voice input inside the app's own window on Windows, and most of the app on a real Mac.
