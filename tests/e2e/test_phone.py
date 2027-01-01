@@ -96,3 +96,71 @@ def test_nothing_lies_under_the_clock_or_the_bar_at_the_bottom(pg):  # noqa: F81
     phone.wait_for_timeout(400)
     assert box("#closeSessionsBtn")[0] >= 59 and box("#sessionsPanel .sidebar-foot")[1] <= 844 - 34
     context.close()
+
+
+def test_switching_to_another_computer(gw, pg, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(tailnet, "look", lambda: tailnet.Found(HERE, ("my-pc",)))
+    monkeypatch.setattr(tailnet, "in_range", lambda address: address.startswith("127."))
+    other = f"http://127.0.0.3:{gw.port}"
+    monkeypatch.setattr(tailnet, "other_computers", lambda _p: [{"name": "MacBook", "url": other}])
+    monkeypatch.setattr(gw, "advertised_name", lambda: "Mete-PC")
+    pg.wait_for_timeout(200)
+    assert not pg.is_visible("#computerBtn")  # the window of the app is about this computer
+    gw.tailnet.open(wait=True)
+    context = pg.context.browser.new_context(**PHONE, user_agent=AGENT)
+    phone = context.new_page()
+    phone.route(f"{other}/", lambda route: route.fulfill(body="the other one"))
+    phone.goto(f"http://{HERE}:{gw.port}")
+    phone.locator("#code").press_sequentially(gw.begin_pairing()["code"])
+    phone.wait_for_selector("#input:enabled")
+    phone.click("#logsBtn")
+    phone.wait_for_selector("#computerBtn:has-text('Mete-PC')")
+
+    # One that went to sleep is still offered, and the list is there when this one sleeps too.
+    monkeypatch.setattr(tailnet, "other_computers", lambda _p: [])
+    gw._computers = (-60.0, [])
+    phone.evaluate("loadComputers()")
+    phone.click("#computerBtn")
+    phone.wait_for_selector("#ctxMenu:has-text('not answering')")
+    menu = phone.locator("#ctxMenu").bounding_box()
+    assert menu["y"] >= 0 and menu["y"] + menu["height"] <= 844
+    phone.route("**/api/bootstrap*", lambda route: route.abort())
+    phone.keyboard.press("Escape")
+    phone.evaluate("closeSessions(); reconcileCurrent()")
+    phone.click(".note-act:has-text('Open MacBook')")
+    phone.wait_for_url(f"{other}/")
+    context.close()
+
+
+def test_thoughts_stay_the_way_they_were_left(pg):  # noqa: F811
+    """Mete, Jan 2027: wants reasoning to stay folded or open after leaving and coming back."""
+    send(pg, "quote the rules")
+    pg.wait_for_selector(".think-box")
+    until(lambda: not pg.evaluate("state.busy"))
+
+    def opened() -> bool:
+        return pg.evaluate("document.querySelector('.think-box').open")
+
+    def come_back() -> None:
+        pg.reload()
+        pg.wait_for_selector(".think-box", state="attached")
+
+    come_back()
+    assert not opened()
+    pg.click(".think-box > summary")
+    come_back()
+    assert opened() and pg.text_content(".think-body").strip()
+    pg.click(".think-box > summary")
+    come_back()
+    assert not opened()
+    # The search opens a box to show a match, which is nobody's choice.
+    pg.evaluate("document.querySelector('.think-box').open=true")
+    come_back()
+    assert not opened()
+
+    # Opened while it is still thinking, and left in the middle.
+    send(pg, "ponder this")
+    pg.click(".think-box.live > summary")
+    pg.reload()
+    pg.wait_for_selector(".think-box.live[open]")
+    assert not opened()  # the first one

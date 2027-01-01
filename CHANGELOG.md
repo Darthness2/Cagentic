@@ -10,6 +10,13 @@ publishes a release.
   address it shows in the phone's browser, and enter a code once. It goes through
   [Tailscale](https://tailscale.com), which has to be on the computer and the phone: the
   connection is encrypted, and Cagentic listens on that address only, not on your Wi-Fi.
+- **Switch between your computers on the phone.** With Cagentic open to your phone on more than one,
+  the sidebar names the one you are on and lists the others. Each is paired once, and nothing of one
+  goes to another.
+- **Reasoning stays the way you left it.** What you opened or folded is still so when you come back to
+  the chat, also in the middle of a reply.
+- "Download it", "Try again" and the other buttons under a failed reply did nothing when pressed right
+  away.
 - `/token`, in the app and in the terminal, gives a code for that as well.
 - With `gateway.lan` set by hand, a device on the same network could get the app's own key by calling the
   computer "localhost". Only this computer gets it now.

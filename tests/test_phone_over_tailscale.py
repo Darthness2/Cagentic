@@ -86,6 +86,56 @@ def pair(gw, **kw):
     return text, headers["Set-Cookie"]
 
 
+# -- the person's other computers ----------------------------------------------
+
+
+def _peer(address="100.64.0.9", **changes) -> dict:
+    return {
+        "UserID": 7,
+        "Online": True,
+        "OS": "macOS",
+        "HostName": "MacBook",
+        "TailscaleIPs": ["fd7a::9", address],
+        **changes,
+    }
+
+
+def test_only_the_persons_own_computers_that_are_on_are_asked():
+    peers = [
+        _peer(),
+        _peer("100.64.0.10", UserID=8),  # somebody invited into the network
+        _peer("100.64.0.11", Online=False),
+        _peer("100.64.0.12", ShareeNode=True),
+        _peer("100.64.0.13", OS="iOS"),
+        _peer("192.168.1.4"),
+        None,
+    ]
+    said = {"Self": {"UserID": 7}, "Peer": {str(n): p for n, p in enumerate(peers)}}
+    assert tailnet.read_peers(json.dumps(said)) == [("100.64.0.9", "MacBook")]
+    for broken in ("", "[]", "{}", '{"Self": {"UserID": 7}, "Peer": null}'):
+        assert tailnet.read_peers(broken) == []
+
+
+def test_a_phone_hears_of_the_other_computers_and_they_only_say_their_name(gw, monkeypatch):
+    gw.tailnet.open(wait=True)
+    status, text, _ = ask(gw, "/api/presence")
+    assert status == 200 and json.loads(text) == {"app": "cagentic", "name": gw.advertised_name()}
+    assert ask(gw, "/api/presence", Origin="http://evil.example")[0] == 403
+    assert ask(gw, "/api/computers")[0] == 403
+
+    asked = []
+    monkeypatch.setattr(
+        tailnet, "peers", lambda: asked.append(1) or [(HERE, "x"), ("127.0.0.9", "off")]
+    )
+    token = json.loads(pair(gw, Origin="")[0])["token"]
+    for _ in range(2):
+        found = json.loads(ask(gw, "/api/computers", X_Cagentic_Token=token)[1])
+        # This one stands in for another that has Cagentic; nothing answers on the second.
+        other = {"name": gw.advertised_name(), "url": f"http://{HERE}:{gw.port}"}
+        assert found == {"name": gw.advertised_name(), "others": [other]}
+    assert asked == [1]
+
+
 # -- what Tailscale says ------------------------------------------------------
 
 

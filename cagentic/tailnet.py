@@ -27,7 +27,8 @@ import socket
 import subprocess
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from http.server import HTTPServer
 from typing import Any
@@ -38,6 +39,7 @@ _log = logging.getLogger(__name__)
 
 _RANGE = ipaddress.ip_network("100.64.0.0/10")
 _PATIENCE = 6.0  # seconds for Tailscale to answer
+_MOST_PEERS = 16  # asked at once whether Cagentic is there
 
 NOT_INSTALLED = "Tailscale isn’t installed on this computer. Get it from tailscale.com."
 SIGNED_OUT = "Tailscale is signed out on this computer. Sign in there first."
@@ -103,14 +105,11 @@ def read_status(text: str) -> Found:
     return Found(address, tuple(dict.fromkeys(n for n in (name, name.split(".")[0]) if n)))
 
 
-def look() -> Found:
-    """Ask Tailscale for this computer's address. Takes up to some seconds."""
-    command = program()
-    if command is None:
-        return Found(problem=NOT_INSTALLED)
+def _ask(command: str, *more: str) -> str | None:
+    """What `tailscale status` says, or None when it doesn't answer. Takes up to some seconds."""
     try:
         done = subprocess.run(
-            [command, "status", "--json", "--peers=false"],
+            [command, "status", "--json", *more],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -121,8 +120,83 @@ def look() -> Found:
         )
     except (OSError, subprocess.SubprocessError) as exc:
         _log.info("Tailscale can't be asked: %s", exc)
-        return Found(problem=NO_ANSWER)
-    return read_status(done.stdout.decode("utf-8", "replace"))
+        return None
+    return done.stdout.decode("utf-8", "replace")
+
+
+def look() -> Found:
+    """Ask Tailscale for this computer's address."""
+    command = program()
+    if command is None:
+        return Found(problem=NOT_INSTALLED)
+    said = _ask(command, "--peers=false")
+    return Found(problem=NO_ANSWER) if said is None else read_status(said)
+
+
+def read_peers(text: str) -> list[tuple[str, str]]:
+    """(address, name) of the person's own other devices that are connected right now.
+
+    Somebody else's computer, shared into this network or invited to it, isn't theirs to switch to,
+    and asking it would tell it that Cagentic runs here.
+    """
+    try:
+        said = json.loads(text)
+    except ValueError:
+        return []
+    if not isinstance(said, dict):
+        return []
+    own, peers = said.get("Self"), said.get("Peer")
+    owner = own.get("UserID") if isinstance(own, dict) else None
+    if not owner or not isinstance(peers, dict):
+        return []
+    found = []
+    for peer in peers.values():
+        if not isinstance(peer, dict) or not peer.get("Online") or peer.get("ShareeNode"):
+            continue
+        if peer.get("UserID") != owner or str(peer.get("OS") or "").lower() in ("ios", "android"):
+            continue
+        address = next((str(a) for a in peer.get("TailscaleIPs") or [] if in_range(str(a))), "")
+        if address:
+            found.append((address, str(peer.get("HostName") or address)))
+    return found
+
+
+def peers() -> list[tuple[str, str]]:
+    command = program()
+    return read_peers(_ask(command) or "") if command else []
+
+
+def _presence(address: str, port: int, host: str) -> dict[str, Any] | None:
+    """What the Cagentic at *address* says of itself, or None without one."""
+    call = http.client.HTTPConnection(address, port, timeout=3)
+    try:
+        call.request("GET", "/api/presence", headers={"Host": host})
+        said = json.loads(call.getresponse().read(65536))
+        return said if isinstance(said, dict) and said.get("app") == "cagentic" else None
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    finally:
+        call.close()
+
+
+def other_computers(ports: Sequence[int]) -> list[dict[str, str]]:
+    """The person's other computers on which a phone gets through to Cagentic: name and address."""
+
+    def ask(peer: tuple[str, str]) -> dict[str, str] | None:
+        address, name = peer
+        for port in ports:
+            said = _presence(address, port, f"{address}:{port}")
+            if said is not None:
+                name = str(said.get("name") or name)[:64]
+                return {"name": name, "url": f"http://{address}:{port}"}
+        return None
+
+    asked = peers()[:_MOST_PEERS]
+    if not asked:
+        return []
+    with ThreadPoolExecutor(len(asked), "cagentic-computers") as pool:
+        found = [one for one in pool.map(ask, asked) if one]
+    return sorted(found, key=lambda one: one["name"].lower())
 
 
 def _still_ours(address: str) -> bool:
@@ -141,15 +215,7 @@ def leads_here(address: str, port: int) -> bool:
     `tailscale serve --tcp=8700` does that. Tailscale then holds the port on that address itself and
     hands each call on to 127.0.0.1, so ours couldn't be opened, although all was well.
     """
-    call = http.client.HTTPConnection(address, port, timeout=3)
-    try:
-        call.request("GET", "/api/presence", headers={"Host": "localhost"})
-        said = json.loads(call.getresponse().read(65536))
-        return isinstance(said, dict) and said.get("app") == "cagentic"
-    except (OSError, ValueError, http.client.HTTPException):
-        return False
-    finally:
-        call.close()
+    return _presence(address, port, "localhost") is not None
 
 
 class Door:

@@ -1121,6 +1121,10 @@ input[type=search], ::-webkit-search-decoration { -webkit-appearance: none; appe
 /* A switch in a menu: the tick stands at the end of its row, and only while it is on. */
 .ctx-item .ctx-tick { margin-left: auto; color: var(--text); }
 .ctx-item:not([aria-checked="true"]) .ctx-tick { visibility: hidden; }
+.ctx-item small { margin-left: 6px; color: var(--text-2); font-size: inherit; }
+#computerBtn[hidden] { display: none; }
+#computerName { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#computerBtn .computer-more { width: 16px; height: 16px; margin-left: auto; }
 .ctx-sep { height: 1px; margin: var(--s-1) 0; background: var(--border); }
 
 /* ---- PROJECT PICKER MODAL ITEMS ---- */
@@ -1476,6 +1480,7 @@ kbd {
 /* Beside the action it belongs to, it is a word and no box. */
 .sidebar-new-chat kbd, .perm-btns kbd { min-width: 0; padding: 0; border: 0; line-height: 1; }
 .sidebar-new-chat kbd { margin-left: auto; color: var(--text-dim); }
+@media (hover: none) and (pointer: coarse) { .sidebar-new-chat kbd { display: none; } }
 .sidebar-section-head {
   display: flex; justify-content: space-between; padding: var(--s-2) var(--s-2) var(--s-1);
   color: var(--text-dim); font-size: var(--fs-xs);

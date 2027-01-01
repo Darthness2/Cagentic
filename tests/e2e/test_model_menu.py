@@ -1130,6 +1130,24 @@ def test_a_missing_model_is_replaced_or_fetched_from_the_reply_that_missed_it(gw
     assert gw._model_spec == GEMMA
 
 
+def test_a_way_out_pressed_before_the_reply_is_quite_over_still_works(gw, pg, ollama):
+    """The line with the buttons stands there a moment before the page counts the reply as over. A
+    press in that moment did nothing at all (seen once on GitHub's machines, Jan 2027)."""
+    pg.evaluate("m => switchModel(m)", LLAMA)
+    pg.wait_for_function("m => state.settings.model === m", arg=LLAMA)
+    ollama.names.remove(LLAMA)
+    ollama.script.fail = ModelMissingError(f'"{LLAMA}" isn\'t installed. Download it under Models.')
+    pg.fill("#input", "hello there")
+    pg.press("#input", "Enter")
+    way = pg.locator(".ending .note-act:has-text('Download it')")
+    expect(way).to_be_visible(timeout=15000)
+    expect(pg.locator("#input")).to_be_enabled()
+    pg.wait_for_timeout(300)
+    pg.evaluate("state.busy = true; setTimeout(() => { state.busy = false; }, 400)")
+    way.click()
+    expect(pg.locator("#mbList .mb-direct code")).to_be_visible()
+
+
 def test_a_model_typed_as_a_command_is_looked_up_in_the_menu(gw, pg, ollama) -> None:
     # "/model" had a list of its own, answered with tags ("model → hf.co/unsloth/…") and left the
     # model it chose to be loaded by the first message.

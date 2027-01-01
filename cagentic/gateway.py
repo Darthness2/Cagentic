@@ -1114,6 +1114,8 @@ class Gateway:
         self.bind = "0.0.0.0" if self.lan else "127.0.0.1"
 
         # The one other address it may listen on, while that is switched on.
+        self._computers_lock = threading.Lock()
+        self._computers: tuple[float, list[dict[str, str]]] = (-60.0, [])  # when asked, and found
         self.tailnet = tailnet.Door(
             self._listen_on_tailnet, lambda address: tailnet.leads_here(address, self.port)
         )
@@ -6222,6 +6224,21 @@ class Gateway:
             ):  # what another reply needs stays late
                 self._apply_shared_runtime_setting(dial.key, tuning.read(self.config, dial.name))
 
+    def computers(self) -> dict:
+        """This computer and the person's others that a phone can switch to.
+
+        Asked again at most twice a minute: every window and every reload of a phone comes by here,
+        and each look starts the Tailscale program and knocks on every computer.
+        """
+        with self._computers_lock:
+            asked, others = self._computers
+            if not self.tailnet.address:
+                others = []
+            elif time.monotonic() - asked > 30:
+                others = tailnet.other_computers(list(dict.fromkeys((self.port, 8700))))
+                self._computers = (time.monotonic(), others)
+        return {"name": self.advertised_name(), "others": others}
+
     def presence(self) -> dict:
         """The one answer an allowed website may read: that Cagentic is here.
 
@@ -7714,6 +7731,14 @@ class _Handler(BaseHTTPRequestHandler):
         exactly, so the answer is never readable by a site that isn't listed.
         """
         gw = self._gw()
+        if self._host_is_tailnet() and not self.headers.get("Origin"):
+            # Another computer of the person's, which offers this one to their phone. Whoever is in
+            # the network can ask, so it hears no more than a name.
+            name = gw.advertised_name()
+            self._json(
+                {"app": "cagentic", "name": name}, extra_headers={"Cache-Control": "no-store"}
+            )
+            return
         if not gw.lan and not self._host_is_local():
             self._deny()
             return
@@ -7947,6 +7972,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json({"commands": self._gw().list_commands()})
         elif path == "/api/devices":
             self._json(self._gw().list_devices())
+        elif path == "/api/computers":
+            self._json(self._gw().computers())
         elif path == "/api/memory":
             self._json(self._gw().memory_overview())
         elif path == "/api/notices":

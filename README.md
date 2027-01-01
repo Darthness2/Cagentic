@@ -408,7 +408,8 @@ code from **Show pairing code**. That is needed once; after it the phone stays s
 remove it in the same place. Tailscale encrypts the connection, and Cagentic listens on the
 Tailscale address only, never on your Wi-Fi or the internet. A paired phone can do nearly all
 that the app can, commands included, so pair only your own. The computer has to be awake. If
-Windows asks whether Cagentic may use the network, allow it.
+Windows asks whether Cagentic may use the network, allow it. With this on for several of your computers,
+the sidebar on the phone switches between them; each is paired once.
 
 **Pairing over Wi-Fi** is paused: those connections aren't encrypted, so anyone
 on the same network could read the key.

@@ -558,6 +558,8 @@ A request there has to call us by that address or name: one that says "localhost
 the page for this computer holds the gateway's own key. `/` gives a phone `pair.html` until it has a
 cookie from `/api/pair`, then the page with the phone's own key in it; the cookie never opens `/api/`.
 Where `tailscale serve --tcp` holds the port already, calls come in on 127.0.0.1 with that address as Host: that counts too.
+Another computer is another address (`/api/computers`, the sidebar's `#computerBtn`, on a phone only): it asks the
+person's own Tailscale devices for `/api/presence`, which tells the network a name and nothing more.
 `discovery.py` is a hand-rolled mDNS *responder* only (IPv4, `_cagentic._tcp.local.`)
 so a LAN client can find the gateway (it was built for the shelved iOS app, and runs only
 in LAN mode); it never browses.
