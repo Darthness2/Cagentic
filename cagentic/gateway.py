@@ -4994,8 +4994,15 @@ class Gateway:
         ours = {self._model_id(model)}
         try:
             if engine == "magnitude":
-                names = names_of(self._ollama_client().host, name)
-                now = local_models.take_over(names)
+                client = self._ollama_client()
+                names = names_of(client.host, name)
+
+                def clear() -> None:
+                    if picture_part.name_in_memory(client, name):
+                        self.model_memory.free(name)  # Ollama frees it by a name it still has
+                        picture_part.drop(client, name)
+
+                now = local_models.take_over(names, clear)
                 ours |= {self._model_id(n) for n in names}
             else:
                 now = local_models.give_back(model)

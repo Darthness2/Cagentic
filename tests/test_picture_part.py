@@ -19,7 +19,7 @@ from cagentic import hardware, model_hub, picture_part
 from cagentic import ollama_client as oc
 from cagentic.agent import Agent
 from cagentic.engine import QueryEngine
-from cagentic.ollama_client import OllamaClient
+from cagentic.ollama_client import OllamaClient, model_key
 
 MODEL, EYES, SEES = "a" * 64, "b" * 64, "hf.co/someone/sees:Q4"
 COPY = "cagentic-without-pictures:"
@@ -275,3 +275,30 @@ def test_a_file_on_hugging_face_is_judged_by_what_will_be_loaded() -> None:
     )
     assert (whole["fit"], without["fit"]) == ("slow", "good")
     assert without["size"] == 27 * gb // 2  # what the download is
+
+
+def test_a_model_that_magnitude_runs_has_no_copy(ollama, monkeypatch) -> None:
+    """Magnitude lists a file once. With a copy there it went by the copy's name, couldn't be found
+    for "Run with Magnitude", and a model that had moved no longer saw pictures (tried, Jan 2027)."""
+    elsewhere: set[str] = set()
+    monkeypatch.setattr(picture_part, "run_elsewhere", lambda: elsewhere)
+    client = _client(ollama)
+    client.list_models_detailed()
+    _until(lambda: any(picture_part.is_copy(n) for n in ollama.models))
+    (copy,) = [n for n in ollama.models if picture_part.is_copy(n)]
+    assert model_key(picture_part.model_of(copy)) == model_key(SEES)
+    assert picture_part.model_of("other:7b") == "other:7b"
+    elsewhere.add(model_key(SEES))
+    picture_part.drop(client, SEES)
+    picture_part.drop(client, SEES)  # there is none any more, and that is fine
+    client.list_models_detailed()
+    picture_part.prepare(client)
+    assert picture_part.copy_of(client, SEES) == "" and copy not in ollama.models
+    # One that another program of ours made meanwhile goes as well.
+    ollama.add(copy, [MODEL])
+    client.list_models_detailed()
+    _until(lambda: copy not in ollama.models)
+    # Back in Ollama, it gets one again.
+    elsewhere.clear()
+    client.list_models_detailed()
+    _until(lambda: copy in ollama.models)

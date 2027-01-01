@@ -518,6 +518,7 @@ _MOVED = "magnitude_moved"  # by Magnitude's id: {"id", "names": Ollama's, "on"}
 # Deleted in Ollama a moment ago. Magnitude looks again every few seconds, and until it has, a model
 # that was just deleted stood in the list as one of Magnitude's own.
 _gone: set[str] = set()
+_moving: set[str] = set()  # by `model_key`: on their way to Magnitude
 
 
 def _records() -> list[dict]:
@@ -527,6 +528,13 @@ def _records() -> list[dict]:
 def _moved() -> dict[str, list[str]]:
     """Ollama's models that Magnitude runs for the person: its id, and Ollama's names for each."""
     return {str(r["id"]): [str(n) for n in r["names"]] for r in _records() if r.get("on")}
+
+
+def _run_by_magnitude() -> set[str]:
+    return {model_key(n) for names in _moved().values() for n in names} | _moving
+
+
+picture_part.run_elsewhere = _run_by_magnitude
 
 
 def names_in_ollama(spec: str) -> list[str]:
@@ -550,11 +558,13 @@ def as_run(spec: str) -> str:
 
 
 def _found(names: Iterable[str], rows: Iterable[dict]) -> dict | None:
-    """Magnitude's row for the file that Ollama has under *names*."""
+    """Magnitude's row for the file that Ollama has under *names*. It gives a file one name, and that
+    can be the one of its copy without the picture part."""
     keys = {model_key(name) for name in names}
-    return next(
-        (m for m in rows if m.get("found_in") == "Ollama" and model_key(m["name"]) in keys), None
-    )
+    for m in rows:
+        if m.get("found_in") == "Ollama" and model_key(picture_part.model_of(m["name"])) in keys:
+            return m
+    return None
 
 
 def can_take(row: dict, names: list[str], hw: hardware.Hardware, context: int) -> str:
@@ -579,17 +589,32 @@ def can_take(row: dict, names: list[str], hw: hardware.Hardware, context: int) -
 TAKES_A_LOOK = 60.0  # seconds for Magnitude to find a file and try it out
 
 
-def take_over(names: list[str]) -> str:
+def take_over(names: list[str], clear: Callable[[], None] = lambda: None) -> str:
     """Have Magnitude run the model that Ollama has under *names*, from the same file. Returns its
-    spec from now on. Starts Magnitude, as only that can tell. Raises MagnitudeError."""
+    spec from now on. Starts Magnitude, as only that can tell. Raises MagnitudeError.
+
+    *clear* deletes the model's copy without the picture part. No new one is made from here on.
+    """
+    if not magnitude.engine.ensure():
+        raise magnitude.MagnitudeError(magnitude.engine.trouble)
+    ours = {model_key(name) for name in names}
+    _moving.update(ours)
+    try:
+        clear()
+        return _take_over(names)
+    finally:
+        _moving.difference_update(ours)
+
+
+def _take_over(names: list[str]) -> str:
     engine = magnitude.engine
-    if not engine.ensure():
-        raise magnitude.MagnitudeError(engine.trouble)
     began = time.monotonic()
     while True:
         engine.changed()
         listed = engine.rows()
         its, waited = _found(names, listed), time.monotonic() - began
+        if its and picture_part.is_copy(its["name"]):
+            its = None  # it hasn't seen yet that this one is gone, and would do without pictures
         if its and its["fit"] != "checking" or waited > TAKES_A_LOOK:
             break
         if not its and waited > TAKES_A_LOOK / 4:  # it lists what it finds within a second or two

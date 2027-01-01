@@ -18,6 +18,8 @@ is among its messages. The trades:
     for as long as that chat goes on, and a message in a chat without any changes it back.
   * **The file stays for as long as the copy does,** so a copy goes with its model: when Cagentic
     deletes that, or finds that somebody else has.
+  * **None for a model that Magnitude runs** (`local_models.take_over`). It lists a file once, and once
+    there was a copy, by the copy's name and as a model that can't see pictures (0.3.60).
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ import logging
 import re
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 _log = logging.getLogger(__name__)
@@ -43,6 +46,14 @@ _WHOLE: set[tuple[str, str]] = set()
 # The models whose chat has a picture.
 _WANTED: set[tuple[str, str]] = set()
 _cleaned: dict[str, float] = {}  # by server, when copies without a model were last deleted
+
+
+def _nothing() -> set[str]:
+    return set()
+
+
+# The models of Ollama's that another engine runs, by `model_key`. `local_models` says which.
+run_elsewhere: Callable[[], set[str]] = _nothing
 
 
 def is_copy(name: Any) -> bool:
@@ -65,7 +76,7 @@ def sort_out(client: Any, host: str, rows: list[dict]) -> list[dict]:
     with _lock:
         _MODELS[host], _COPIES[host] = models, copies
     rows = [m for m in rows if not is_copy(m["name"])]
-    lost = [mark for mark in copies if mark not in models]
+    lost = [m for m in copies if m not in models or _is_elsewhere(models[m])]
     missing: list[str] = []
     if client.pictures_on_demand:
         for m in rows:
@@ -115,7 +126,15 @@ def _look_after(client: Any, host: str, lost: list[str], missing: list[str]) -> 
         copy_of(client, name)
 
 
+def _is_elsewhere(m: dict) -> bool:
+    from .ollama_client import model_key
+
+    return model_key(str(m["name"])) in run_elsewhere()
+
+
 def _may_have_one(host: str, m: dict) -> bool:
+    if _is_elsewhere(m):
+        return False
     can = m.get("capabilities")
     sees = "vision" in can if isinstance(can, list) and can else True
     away = m.get("remote_host") or str(m["name"]).lower().endswith("cloud")
@@ -282,6 +301,25 @@ def asked_as(client: Any, model: str, pictures: bool) -> str:
     if client.pictures_on_demand and key not in _WANTED:
         return copy_of(client, model) or model
     return model
+
+
+def model_of(name: str) -> str:
+    """The model that a copy was made of, for who finds the files by themselves. Any other name is
+    its own answer."""
+    if not is_copy(name):
+        return name
+    mark = name.partition(":")[2]
+    with _lock:
+        return next((str(rows[mark]["name"]) for rows in _MODELS.values() if mark in rows), name)
+
+
+def drop(client: Any, model: str) -> None:
+    """Delete the copy of *model*, if there is one. Raises OllamaError."""
+    name = name_in_memory(client, model)
+    if name:
+        client.remove(name, client.host)
+        with _lock:
+            _COPIES.get(client.host, {}).pop(name.partition(":")[2], None)
 
 
 def forget(host: str) -> None:

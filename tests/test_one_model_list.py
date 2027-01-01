@@ -22,6 +22,7 @@ from cagentic import (
     model_hub,
     ollama_client,
     ollama_support,
+    picture_part,
     providers,
     pull_progress,
     pull_records,
@@ -30,7 +31,7 @@ from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 from cagentic.magnitude_client import MagnitudeClient
-from cagentic.model_memory import Answer, Latest
+from cagentic.model_memory import Answer, Latest, model_key
 from cagentic.ollama_client import ModelMissingError, OllamaClient, OllamaUnreachableError
 
 GB = 1024**3
@@ -2060,3 +2061,32 @@ def test_moving_is_offered_only_where_it_can_work(both, engine, monkeypatch):
     assert listed(both)[TAG]["takes"] == ""  # no second program for what runs already
     assert both.run_with("openai:gpt-5", "magnitude")[1] == 400
     assert both.run_with(TAG, "ollama")[1] == 400
+
+
+def test_a_model_moves_also_when_magnitude_names_its_copy_without_pictures(
+    both, engine, monkeypatch
+):
+    copy = f"{picture_part.NAME}:a"
+    monkeypatch.setattr(picture_part, "_MODELS", {"here": {"a": {"name": TAG}}})
+    monkeypatch.setattr(picture_part, "name_in_memory", lambda _c, _m: copy)
+    seen = []
+
+    def drop(_client, _model):
+        seen.append({*local_models._run_by_magnitude()})
+        engine.shown[0].update(name=TAG, vision=True)
+
+    monkeypatch.setattr(picture_part, "drop", drop)
+    engine.shown[0].update(name=copy, vision=False)
+    before = listed(both)
+    assert set(before) == {TAG, TWIN, "qwen3:8b"}  # the copy is nobody's model
+    assert before[TAG]["takes"]
+    result, status = both.run_with(TAG, "magnitude")
+    assert status == 200
+    spec = f"magnitude:{FOUND}"
+    after = listed(both)[spec]
+    assert after["sees"] and set(after["shared"]) == {TAG, TWIN}
+    # No new copy was made meanwhile, nor is one later. Back in Ollama, it can be.
+    ours = {model_key(TAG), model_key(TWIN)}
+    assert seen == [ours] and local_models._run_by_magnitude() == ours
+    both.run_with(spec, "ollama")
+    assert local_models._run_by_magnitude() == set()
