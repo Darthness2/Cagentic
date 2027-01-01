@@ -93,6 +93,8 @@ in place of "Too big". Where "Too big" stays is the agent's choice. What changes
   It makes a second entry in Ollama, `cagentic-without-pictures:…`, that names the same file. `OllamaClient`
   hides it everywhere, so ask it for lists and never Ollama directly. Tried with the real Muse Glimmer file
   on a processor; what it gains on a graphics card hasn't been seen yet.
+- The note `profile.md` is memory too, which Mete asked for. `notes.profile()` is the only place that finds
+  it, `engine._profile_section` says what it is, and `QueryEngine._prompt_facts` sees when it changed.
 
 From 0.8.1.1:
 

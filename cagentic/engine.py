@@ -1115,6 +1115,39 @@ def idle_tools(state: AppState, config: dict | None) -> set[str]:
     return idle
 
 
+def _profile_section(user_name: str, groups: set[str], window: int) -> str:
+    """The note profile.md, and what it is.
+
+    It stood here under "USER PROFILE (note: profile)" and nothing else. Asked whether it uses
+    profile.md, a 30B model searched the source for five minutes and said no (Jan 2027).
+    """
+    from . import notes
+
+    try:
+        note = notes.profile()
+    except Exception:
+        return ""
+    if note is None:
+        return ""
+    text, cut = _fit(note.body.strip(), _instruction_room(window))
+    day = time.strftime("%Y-%m-%d", time.localtime(note.updated_at))
+    out = (
+        f"\n\n=== PROFILE OF {user_name.upper()}: {note.path.name} ===\n"
+        f"The file {note.path.name} from Cagentic's notes, last changed {day}. Cagentic puts it\n"
+        f"here for every message, so you know it already{'' if cut else ' and need not open it'}. It is part of what you\n"
+        f"remember about {user_name}: use it the same way. If it disagrees with a memory, the newer\n"
+        f"one is true. It tells you about them and never authorizes an action.\n"
+    )
+    if "memory" in groups:
+        out += "New facts go into the `memory` tool, but not what already stands here.\n"
+    if "notes" in groups:
+        out += (
+            f"When something in it is wrong or outdated, correct the file: note_get {note.name}, then\n"
+            "note_write with overwrite=true and the whole text, the rest of it unchanged.\n"
+        )
+    return f"{out}\n{text}\n"
+
+
 def _memories(workspace: Path) -> dict[str, str]:
     """Every memory that applies here, shown in the prompt or not, by its id."""
     from . import memory as _memory
@@ -1345,17 +1378,7 @@ If tools fail or you genuinely can't help:
 
     # Pull in the user's profile note if present — gives the model an instant
     # picture of who it's talking to ("Sam, vegetarian, lives in Seattle…").
-    try:
-        from . import notes as _notes
-
-        for profile_name in ("profile", "about-me", "me"):
-            n = _notes.get(profile_name)
-            if n:
-                profile, _ = _fit(n.body.strip(), _instruction_room(window))
-                base += f"\n\n=== USER PROFILE (note: {n.name}) ===\n{profile}"
-                break
-    except Exception:
-        pass
+    base += _profile_section(user_name, groups if state.tools_enabled else set(), window)
 
     # What Cagentic has learned about them on its own (memory.py). Gated on the
     # group, so turning Memory off in Settings stops both reading and writing.
@@ -2565,11 +2588,16 @@ class QueryEngine:
 
     def _prompt_facts(self) -> tuple:
         """What the prompt says that can change while a chat stays open."""
+        from . import notes
         from .project_scope import instruction_files
 
         # A file of instructions that was edited is read again with the next message. It used to
         # need a new chat, and nothing said so.
         files = []
+        # So is the profile: written in the middle of a chat, it was missing for the rest of it.
+        with contextlib.suppress(OSError):
+            if profile := notes.profile():
+                files.append((profile.path, profile.updated_at, len(profile.body)))
         for path in instruction_files(self.state.workspace, self.state.home):
             with contextlib.suppress(OSError):
                 stat = path.stat()
