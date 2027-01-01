@@ -86,6 +86,8 @@ in place of "Too big". Where "Too big" stays is the agent's choice. What changes
   `local_models.fit_words` has the same words for the terminal. Change them together.
 - `local_models.with_magnitude` is the only place that says what Magnitude runs from the disk. It is an
   estimate, and what it lets through is never recommended.
+- The note `profile.md` is memory too, which Mete asked for. `notes.profile()` is the only place that finds
+  it, `engine._profile_section` says what it is, and `QueryEngine._prompt_facts` sees when it changed.
 
 From 0.8.1.1:
 

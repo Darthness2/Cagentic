@@ -12,6 +12,12 @@ publishes a release.
   memory from the disk. They say "Runs slowly with Magnitude" and why. "Too big" stays for what it
   can't run either.
 - **A label no longer goes missing** in a model search when the sizes came in while the list was being made.
+- **`profile.md` counts as memory.** The note goes along with every message, and the model now knows that
+  this is what it has in front of it, corrects it when something in it is outdated, and says so when something
+  you want forgotten is still written there.
+- A profile that was written or changed in the middle of a chat counts from the next message. It was
+  missing until a new chat.
+- A note saved as "profile.md" became the file `profile.md.md`, which was not taken for the profile.
 
 ## 0.8.1.1 — 2027-01-01
 
