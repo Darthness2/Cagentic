@@ -4,8 +4,14 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
-## Unreleased
+## 0.8.1.2 — 2027-01-01
 
+- **Models say when Magnitude runs them**: "Runs well with Magnitude", "Runs slowly with Magnitude", in
+  the model menu, the Models window and the terminal.
+- **Large mixture-of-experts models are no longer "Too big"** where Magnitude can read what doesn't fit in
+  memory from the disk. They say "Runs slowly with Magnitude" and why. "Too big" stays for what it
+  can't run either.
+- **A label no longer goes missing** in a model search when the sizes came in while the list was being made.
 - **The context meter always shows its number.** Under half full it was a bare bar, and "Context 12%" came
   only with the pointer on it. On a phone it stays in the chat's menu until it is half full.
 

@@ -546,6 +546,8 @@ class Engines:
         if offer.cant:
             ui.warn(f"{display_name(offer.model, ())} can't be used here. {offer.cant}")
             return not ask and _yes("Download it anyway?")
+        if local_models.is_big(offer.model) and offer.fit in ("good", "slow"):
+            ui.meta(f"It {local_models.fit_words(offer.fit, True)}. {offer.why}.")
         needs = (
             magnitude.needs(local_models.bare(offer.model))
             if local_models.is_big(offer.model)
@@ -660,6 +662,9 @@ class Engines:
                 f"{title} doesn't come as {tag}. It comes as: {', '.join(filter(None, sizes))}"
             )
         least = min(quants, key=lambda q: q["size"] or 0)
+        if local_models.is_big(least["model"]) and least["fit"] == "slow":
+            chosen = f"The smallest of {title}; none of them fits this computer's memory"
+            return Offer(least["model"], least["size"], "slow", least["fit_note"], chosen)
         raise ValueError(f"No size of {title} runs on this computer. {least['fit_note']}.")
 
     def download(self, name: str) -> bool:

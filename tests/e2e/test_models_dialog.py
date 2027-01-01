@@ -1522,6 +1522,42 @@ def test_the_library_offers_the_file_of_a_model_that_runs_well(dialog: Dialog) -
     assert sizes.nth(0).locator("[data-pull]").get_attribute("data-pull") == theirs
 
 
+def test_what_magnitude_runs_says_so(dialog: Dialog) -> None:
+    """ "Too big" stood at models that run, with Magnitude (Mete, Jan 2027)."""
+    page, expect = dialog.page, sync_api.expect
+    spec, note = "magnitude:hf:acme/Big-95B-A7B-GGUF/Big-{}.gguf", "Magnitude can read the rest"
+    dialog.says[SEARCH] = {
+        "results": [
+            repo("acme/Big-95B-A7B-GGUF", fit="slow", fit_note=note, big=True),
+            repo("acme/Tiny-GGUF", fit="good", fit_note="Fits your graphics card", big=False),
+        ]
+    }
+    sizes = (("Q4_K_M", 105, "slow"), ("Q8_0", 400, "no"))
+    dialog.says[FILES] = {
+        "quants": [
+            {
+                **file("acme/Big-95B-A7B-GGUF", quant, size=size * GB, fit=fit, fit_note=note),
+                "model": spec.format(quant),
+            }
+            for quant, size, fit in sizes
+        ],
+        "recommended": "",
+    }
+    dialog.open("Hf")
+    rows = page.locator("#mbList .mb-row .mb-fit")
+    expect(rows).to_have_text(["Runs slowly with Magnitude", "Runs well"])
+    page.click("#mbList .mb-row")
+    expect(page.locator("#mbQuants .mb-fit")).to_have_text(
+        ["Runs slowly with Magnitude", "Too big"]
+    )
+    # The longer label ran into the size beside it.
+    first = page.locator("#mbQuants .mb-quant").first
+    label, size = first.locator(".mb-fit").bounding_box(), first.locator(".mb-quant-size")
+    assert label["x"] + label["width"] <= size.bounding_box()["x"]
+    expect(page.locator("#mbQuants .mb-callout")).to_contain_text(note)
+    expect(page.locator("#mbQuants")).to_contain_text("Magnitude is free and open source")
+
+
 def test_the_installed_filter_takes_words_in_any_order_and_links(dialog: Dialog) -> None:
     """ "gemma 4b" found nothing with gemma3:4b in the list, though the model menu finds it."""
     here = [model("gemma3:4b", params="4.3B"), model("hf.co/acme/Tiny-GGUF:Q8_0", quant="Q8_0")]
