@@ -64,6 +64,7 @@ from . import (
     loopback,
     magnitude,
     magnitude_builds,
+    magnitude_verdicts,
     mcp_auth,
     mcp_catalog,
     mcp_config,
@@ -2109,7 +2110,7 @@ class Gateway:
     def _model_of(self, session: dict) -> tuple[str, Any, str]:
         """The model a chat goes on with, its client and its name there."""
         now = self._open
-        spec = self._model_for_chat(session.get("model") or "")
+        spec = self._model_for_chat(local_models.as_run(session.get("model") or ""))
         if spec != now.spec or getattr(now.client, "_session", None) is not None:
             # A connection to a cloud model isn't made for two replies at once.
             provider, name = _parse_model(spec)
@@ -4415,7 +4416,10 @@ class Gateway:
             found = _on_this_computer(self.config, hurry=True)
         # Magnitude keeps no dates, and what somebody fetched for it they fetched on purpose.
         models = self._listed_models(found)
-        models.sort(key=lambda m: (local_models.is_big(m["name"]), m["modified"]), reverse=True)
+        models.sort(
+            key=lambda m: (local_models.is_big(m["name"]) and not m["shared"], m["modified"]),
+            reverse=True,
+        )
         return {
             "available": found.running,
             "reason": found.problem,
@@ -4459,7 +4463,17 @@ class Gateway:
         for m in models:
             m["identity"] = model_hub.which_model(m["name"], m["size"])
         host = self._ollama_client().host
+        moved = {}  # files of Ollama's that Magnitude runs: one row each, and that is its
+        for m in models:
+            m.setdefault("shared", [])
+            m["takes"] = "yes" if m["shared"] else ""
+            if m["shared"]:
+                m["also"] = names_of(host, m["shared"][0])
+                moved.update(dict.fromkeys((*m["also"], *m["shared"]), m))
         for m in found.ollama:
+            if str(m["name"]) in moved:
+                moved[str(m["name"])]["modified"] = m.get("modified_at") or ""
+                continue
             raw_details = m.get("details")
             details: dict = raw_details if isinstance(raw_details, dict) else {}
             name, size = str(m["name"]), int(m.get("size") or 0)
@@ -4487,6 +4501,13 @@ class Gateway:
                     # The search results say the same word of the same model from anybody else.
                     "identity": model_hub.which_model(name, size),
                     "unsupported": m.get("unsupported") or "",
+                    "shared": [],
+                    # Whether the other engine could run it, from the file that is here.
+                    "takes": local_models.can_take(
+                        {**m, "remote": remote, "family": family}, names_of(host, name), hw, context
+                    )
+                    if can_chat(m)
+                    else "",
                     **(
                         {"fit": "", "fit_note": ""}
                         if remote
@@ -4709,7 +4730,12 @@ class Gateway:
             hw,
             {str(m["name"]) for m in self._models_here(installed)},
             self.big_pulls.refused,
+            magnitude_verdicts.known(info["repo"], hw),
             **about,
+        )
+        # Its own word on what fits. Until that is there, ours stands.
+        weighing = any(local_models.is_big(q["model"]) for q in info["quants"]) and (
+            magnitude_verdicts.asking.about(info["repo"], hw, self._memory_unused)
         )
         info["why"] = local_models.why_magnitude(info, architecture, hw, **about)
         if info["cannot_chat"]:
@@ -4718,7 +4744,7 @@ class Gateway:
         ours = {q["model"] for q in info["quants"] if not local_models.is_big(q["model"])}
         known = self._kinds.look(1.0, after=before)
         if not ours or known.late or known.error:
-            return {**info, "unsupported": "", "asking": bool(ours) and known.late}
+            return {**info, "unsupported": "", "asking": weighing or bool(ours) and known.late}
         client = _build_client(self.config, "ollama")
         info = model_hub.mark_unreadable(
             info,
@@ -4735,7 +4761,7 @@ class Gateway:
             "unsupported": known.value.get(architecture, "")
             # Every file has a problem of its own: then it is the whole model's.
             or (problems[0] if problems and all(problems) else ""),
-            "asking": asking,
+            "asking": asking or weighing,
         }
 
     def library_search(self, query: str) -> dict:
@@ -4951,6 +4977,47 @@ class Gateway:
             return {"error": str(exc)}, 502
         return self.tuning_status(), 200
 
+    def run_with(self, model: str, engine: str) -> tuple[dict, int]:
+        """Have the other engine run a model that is here, from the same file. What was chosen by its
+        old name goes on with the new one: the open chat and new chats now, others when opened."""
+        model = (model or "").strip()
+        provider, name = _parse_model(model)
+        if (provider, engine) not in (("ollama", "magnitude"), ("magnitude", "ollama")):
+            return {"error": "That isn't a model that can be run another way."}, 400
+        if not self._ollama_is_here():
+            return {"error": "Ollama runs on another computer, so its files aren't here."}, 400
+        if self._at_work(model):
+            busy = "This model is writing a reply. Change what runs it when that is done."
+            return {"error": busy}, 409
+        ours = {self._model_id(model)}
+        try:
+            if engine == "magnitude":
+                names = names_of(self._ollama_client().host, name)
+                now = local_models.take_over(names)
+                ours |= {self._model_id(n) for n in names}
+            else:
+                now = local_models.give_back(model)
+        except (OllamaError, RuntimeError) as exc:
+            return {"error": str(exc)}, 502
+        if not now:
+            return {"error": "Ollama doesn't have this model."}, 400
+        self._refresh_model_list()
+        default, selected = self._model_id(self.default_model), self._model_id(self._model_spec)
+        failed = ""
+        if selected in ours:
+            kept = self.default_model
+            failed = str(self.set_model(now).get("error") or "")
+            if default not in ours and not failed:
+                self._set_default(kept)  # choosing for the open chat chose for new ones, too
+        if default in ours and not failed:
+            self._set_default(now)
+        # In the memory of the old one it is no use any more.
+        if not self._at_work(model):
+            self.unload_model(model)
+        if failed:
+            return {"error": failed}, 502
+        return {**self.installed_models(), "settings": self.get_settings(), "model": now}, 200
+
     def _make_room(self, engine: str, hold: Callable[[str], bool], turn: int) -> None:
         """Before a load by *engine*: have the other one free what it holds, as Ollama does among
         its own models, and wait until it has.
@@ -4997,6 +5064,11 @@ class Gateway:
         the next to answer."""
         model = (model or "").strip()
         big = local_models.is_big(model)
+        host = self._ollama_client().host
+        # A file of Ollama's that Magnitude runs is Ollama's to delete, under all of its names:
+        # Magnitude only hides it.
+        shared = local_models.names_in_ollama(model)
+        names = sorted({n for s in shared for n in names_of(host, s)} | {*shared}) or [model]
         if not (
             magnitude.valid_model(local_models.bare(model))
             if big
@@ -5005,7 +5077,9 @@ class Gateway:
             return {"error": "That isn't a valid model name."}, 400
 
         def remove() -> None:
-            if big:
+            if shared:
+                magnitude.engine.let_go(local_models.bare(model))
+            elif big:
                 # Only it knows which files are the model's, so it has to be running.
                 if not magnitude.engine.ensure():
                     raise OllamaError(f"Nothing was deleted. {magnitude.engine.trouble}")
@@ -5023,20 +5097,22 @@ class Gateway:
                 )
             # Ollama deletes the files without freeing the model first, and Windows won't
             # remove a file a running model still has open.
-            self.model_memory.free(model)
-            try:
-                client.delete_model(model)
-            except OllamaUnreachableError:
-                # Off, and started for this as a load or a message starts it. It was the only click
-                # on a model that answered "nothing is listening at http://localhost:11434".
-                if problem := self._ensure_ollama_running():
-                    raise OllamaError(f"Nothing was deleted. {problem}") from None
+            self.model_memory.free(names[0])
+            for name in names:
                 try:
-                    client.delete_model(model)
+                    client.delete_model(name)
                 except OllamaUnreachableError:
-                    raise OllamaError(
-                        "Ollama stopped again before it had deleted the model. Try again in a moment."
-                    ) from None
+                    # Off, and started for this as a load or a message starts it. It was the only click
+                    # on a model that answered "nothing is listening at http://localhost:11434".
+                    if problem := self._ensure_ollama_running():
+                        raise OllamaError(f"Nothing was deleted. {problem}") from None
+                    try:
+                        client.delete_model(name)
+                    except OllamaUnreachableError:
+                        raise OllamaError(
+                            "Ollama stopped again before it had deleted the model. Try again in a moment."
+                        ) from None
+            local_models.deleted_in_ollama(names)
 
         try:
             changed, status = self._delete_model(model, remove, then)
@@ -6197,7 +6273,7 @@ class Gateway:
         (e.g. 'openai:gpt-4o', 'anthropic:claude-opus-4-8'). One that can't answer is refused, and
         the model there is stays.
         """
-        model, chat = (model or "").strip(), chat or self._open
+        model, chat = local_models.as_run((model or "").strip()), chat or self._open
         if not model:
             return {"model": chat.spec}
         problem = self._why_not(model)
@@ -8604,6 +8680,13 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/models/ahead":
             gw.read_ahead(self._shown_chat(self._body(), away=True))
             self._json({"ok": True})
+            return
+        if path == "/api/models/engine":
+            data = self._body()
+            result, status = gw.run_with(
+                str(data.get("model") or ""), str(data.get("engine") or "")
+            )
+            self._json(result, status=status)
             return
         if path == "/api/models/context":
             data = self._body()

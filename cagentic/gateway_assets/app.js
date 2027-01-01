@@ -8998,7 +8998,7 @@ const mb={
   // How each search tab was left (see mbKeep), the search its results answer, and what is folded out.
   kept:{}, shownFor:'', lent:{}, more:new Set(), lead:false,
   files:{}, installed:[], known:false, listError:'', ollamaUp:true, ollamaReason:'', askedAt:0, asleep:[], pulls:[], pollTimer:null,
-  searchTimer:null, seq:0, listSeq:0, pullSeq:0, fileSeq:0, goTo:'', want:'', shape:null, loading:false, error:'', settling:new Set(), deleting:new Set(),
+  searchTimer:null, seq:0, listSeq:0, pullSeq:0, fileSeq:0, goTo:'', want:'', shape:null, loading:false, error:'', settling:new Set(), deleting:new Set(), moving:new Set(),
   said:[], pressed:new Map(), stoppedAt:0, // the gateway's list of downloads, and what was pressed since (see mbPress)
 };
 function mbCount(n){
@@ -9026,15 +9026,16 @@ function mbKey(name){
 // Until the list of installed models has been answered once, the menu's names stand in for it:
 // guessing "nothing" offered an installed model for download.
 // Ollama being off uninstalls nothing either, so the names it last gave still count then.
-function mbInstalledSet(){ return new Set((mb.known?[...mb.installed.map(m=>m.name),...mb.asleep]:state.settings.models||[]).map(mbKey)); }
-function mbInstalledRow(name){ return mb.installed.find(m=>mbKey(m.name)===mbKey(name)); }
+function mbInstalledSet(){ return new Set((mb.known?[...mb.installed.flatMap(m=>[m.name,...m.shared||[]]),...mb.asleep]:state.settings.models||[]).map(mbKey)); }
+// A file of Ollama's that Magnitude runs is one row, and goes by Ollama's names for it as well.
+function mbInstalledRow(name){ const key=mbKey(name); return mb.installed.find(m=>mbKey(m.name)===key)||mb.installed.find(m=>(m.shared||[]).some(n=>mbKey(n)===key)); }
 // The copy on this computer of the model that a search result stands for, whoever packed it and
 // whichever engine has it: "qwen4:35b-a3b" from Ollama was offered as new under Hugging Face.
 function mbMine(identity){
   const all=identity?mb.installed.filter(m=>m.identity===identity&&!m.remote):[];
   return all.find(m=>mbKey(m.name)===mbKey(state.settings.model))||all[0]||null;
 }
-function mbFrom(m){ return m.source==='found'?'another app':modelParts(m.name).owner||(isBig(m.name)?'Magnitude':'Ollama'); }
+function mbFrom(m){ return (m.shared||[]).length?modelParts(m.shared[0]).owner||'Ollama':m.source==='found'?'another app':modelParts(m.name).owner||(isBig(m.name)?'Magnitude':'Ollama'); }
 // What to call a model when asking for it: the name it is installed by, if it is.
 function mbOwnName(name){ return (mbInstalledRow(name)||{name}).name; }
 function mbPull(name){ return mb.pulls.find(p=>mbKey(p.model)===mbKey(name)); }
@@ -9272,7 +9273,7 @@ function mbLabelLater(ask,wait=700){
 }
 function mbShowFiles(repo){
   const info=mb.files[repo], box=$('#mbQuants'); if(!info||!box) return;
-  const mine=mbMine((mb.group||{}).identity), isMine=q=>!!mine&&mbKey(q.model)===mbKey(mine.name);
+  const mine=mbMine((mb.group||{}).identity), isMine=q=>!!mine&&[mine.name,...mine.shared||[]].some(n=>mbKey(n)===mbKey(q.model));
   const rows=(info.quants||[]).map(q=>({model:q.model,name:q.label,size:q.size,fit:info.unsupported?'':q.fit,note:q.fit_note,
     hint:q.hint,wanted:mbIsWanted(q),best:q.model===info.recommended&&!info.unsupported,mine:isMine(q),cant:q.downloadable===false&&!mbInstalledSet().has(mbKey(q.model))}));
   if(mine&&!rows.some(r=>r.mine)) rows.push({model:mine.name,name:(modelParts(mine.name).owner&&modelParts(mine.name).build)||mine.name,size:mine.size,fit:mine.fit,note:mine.fit_note,mine:true,from:mbFrom(mine)});
@@ -9438,6 +9439,8 @@ async function mbLoadFiles(repo,wait=1500){
   // A search doesn't always tell the kind of model, and without it Magnitude wasn't thought of.
   const big=(r.quants||[]).find(q=>isBig(q.model)&&q.fit==='slow');
   if(mb.tab==='hf'&&row&&row.fit==='no'&&big){ Object.assign(row,{fit:'slow',fit_note:big.fit_note,big:true}); mbRenderHfList(); }
+  // The search went by the size. By now Magnitude itself has said that none of them fits.
+  if(mb.tab==='hf'&&row&&row.big&&row.fit!=='no'&&(r.quants||[]).length&&r.quants.every(q=>q.fit==='no')){ Object.assign(row,{fit:'no',fit_note:r.quants[0].fit_note,big:false}); mbRenderHfList(); }
   if(mb.selected===repo&&(!had||had.raw!==r.raw)) mbShowFiles(repo);
   // Ollama was busy, and hasn't said yet whether it can run this kind of model.
   if(r.asking&&wait<30000) setTimeout(()=>{ if(seq===mb.fileSeq&&mbIsOpen()&&mb.tab==='hf'&&mb.selected===repo) mbLoadFiles(repo,wait*2); },wait);
@@ -9467,7 +9470,8 @@ function mbActionButton(model,opts={}){
 }
 // For a model that is on this computer: Use, or why there is nothing to press.
 function mbUseButton(model,primary=false){
-  const row=mbInstalledRow(model);
+  const row=mbInstalledRow(model); if(row) model=row.name;
+  if(mb.moving.has(mbKey(model))) return '<span class="mb-state-pill">Switching…</span>';
   if(mb.deleting.has(mbKey(model))) return '<span class="mb-state-pill">Deleting…</span>';
   if(mbKey(state.settings.model)===mbKey(model)) return '<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>Selected</span>';
   if(row&&row.unsupported) return mbCantRun(row.unsupported);
@@ -9713,18 +9717,19 @@ function mbRenderInstalled(again){
     '<div class="mem-total hidden" data-mem-total><span></span><button class="mm-mem is-in" type="button" data-mem-all>Unload all</button></div></div>'+
     (mb.ollamaUp?'':'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-warning"/></svg><span>'+ollamaAway().title.replace(' yet','')+', so the models it runs aren’t listed.</span>'+ollamaAway().button('mb-btn')+'</div>')+
     rows.map(m=>{
-      const active=mbKey(state.settings.model)===mbKey(m.name), name=modelTitle(m.name), owner=modelParts(m.name).owner, going=mb.deleting.has(mbKey(m.name));
+      const active=mbKey(state.settings.model)===mbKey(m.name), name=modelTitle(m.name), owner=modelParts(m.name).owner, going=mb.deleting.has(mbKey(m.name))||mb.moving.has(mbKey(m.name));
       return '<div class="mb-row mb-installed'+(active?' active':'')+'" data-row="'+esc(m.name)+'">'+
         '<span class="mb-row-main"><span class="mb-row-title" title="'+esc(m.name)+'">'+esc(name)+'</span>'+
         (m.unsupported?'<span class="mb-row-sub is-bad">'+esc(m.unsupported)+'</span>'
           :(m.remote?'':'<span class="mb-row-sub mem-detail hidden" data-mem-detail="'+esc(m.name)+'"></span>')+
-           '<span class="mb-row-sub mm-facts">'+mbLine([m.remote||m.can_chat===false?'':fitWords(m.fit,m.fit_note,isBig(m.name)),m.modified?'Added '+mbAgo(m.modified):'',m.source==='found'?'From another app':'',owner])+'</span>')+'</span>'+
+           '<span class="mb-row-sub mm-facts">'+mbLine([m.remote||m.can_chat===false?'':fitWords(m.fit,m.fit_note,isBig(m.name)),m.modified?'Added '+mbAgo(m.modified):'',m.source==='found'&&!(m.shared||[]).length?'From another app':'',owner])+(m.takes==='better'&&!going?' \u00b7 <button class="mb-linkbtn" type="button" data-engine="'+esc(m.name)+'" title="Magnitude is made for models that are bigger than the graphics card. It uses the file that is here.">Run with Magnitude</button>':'')+'</span>')+'</span>'+
         (m.remote||m.unsupported||going?'':'<button class="mb-btn quiet hidden" type="button" data-mem="'+esc(m.name)+'"></button>')+
         '<span class="mb-row-size">'+esc(m.remote?'Cloud':fmtSize(m.size))+'</span>'+
         '<span class="mb-row-actions">'+mbUseButton(m.name)+(going?'</span></div>':
         '<button class="icon-btn mb-dots" type="button" data-dots="'+esc(m.name)+'" aria-haspopup="menu" aria-expanded="false" aria-label="More for '+esc(name)+'" title="More"><svg class="ico" aria-hidden="true"><use href="#i-more"/></svg></button></span></div>');
     }).join(''));
   mbBindActions(list); memPaint();
+  list.querySelectorAll('[data-engine]').forEach(b=>b.onclick=()=>mbRunWith(b.dataset.engine));
   list.querySelectorAll('[data-dots]').forEach(b=>b.onclick=e=>{ e.stopPropagation(); showModelCtx(e,b.dataset.dots); });
 }
 // What is done now and then to a model, out of the way of the one thing done to it daily. Load, Use
@@ -9739,12 +9744,14 @@ function showModelCtx(e,name){
   const menu=$('#ctxMenu'); menu.inert=false;
   menu.innerHTML=(m.remote||m.unsupported||!memCan(name)?'':item('mem','i-cube',inside?'Unload from memory':'Load into memory'))+
     (page?'<a class="ctx-item" role="menuitem" href="'+esc(page)+'" target="_blank" rel="noopener noreferrer">'+icon('i-external')+'Model page</a>':'')+
-    item('copy','i-copy','Copy its exact name')+(m.external?'':'<div class="ctx-sep"></div>'+item('delete','i-trash','Delete',' ctx-danger'));
+    (m.takes&&!m.unsupported?item('engine','i-retry','Run with '+(isBig(name)?'Ollama':'Magnitude')):'')+
+    item('copy','i-copy','Copy its exact name')+(m.external&&!(m.shared||[]).length?'':'<div class="ctx-sep"></div>'+item('delete','i-trash','Delete',' ctx-danger'));
   menu.classList.remove('hidden'); positionCtxMenu(menu,e);
   menu.querySelectorAll('.ctx-item').forEach(b=>b.onclick=ev=>{
     ev.stopPropagation(); hideCtx(true);
     const act=b.dataset.do;
     if(act==='mem') memAct(inside?'/api/models/unload':'/api/models/load',{model:name});
+    else if(act==='engine') mbRunWith(name);
     else if(act==='copy') copyText(m.name).then(()=>mbToast('Name copied'),()=>mbToast('Couldn’t copy the name.',true));
     else if(act==='delete') mbDelete(name);
   });
@@ -9780,6 +9787,19 @@ async function mbUse(model,button){
   if(mbIsOpen()) closeModels();
   input.focus();
 }
+// The same file, run by the other engine. Nothing is downloaded, and the same press takes it back.
+async function mbRunWith(model){
+  const key=mbKey(model), to=isBig(model)?'ollama':'magnitude', label=modelTitle(model), since=mm.changes, redraw=()=>{ mbRerender(); refreshModelMenu(); };
+  if(mb.moving.has(key)) return;
+  mb.moving.add(key); redraw();
+  try{
+    const r=await api('/api/models/engine',{model,engine:to});
+    mb.moving.delete(key);
+    if(r.settings) adoptSettings(r.settings,since);
+    mbTakeInstalled(r); await loadModelCatalog(); redraw(); memPoll(); refreshContextMeter();
+    mbToast((to==='ollama'?'Ollama':'Magnitude')+' runs '+label+' from now on.');
+  }catch(e){ mb.moving.delete(key); redraw(); mbToast(e.message||'Couldn’t switch. Try again.',true); }
+}
 // Deleting the selected model is allowed: the gateway goes on with another one on this computer, or
 // with none when that was the last. Which one is the gateway's to say, and is then kept to.
 function mbAfterDelete(spec){ return mb.after&&mbKey(mb.after.active)===mbKey(spec)?mb.after.next:null; }
@@ -9800,7 +9820,7 @@ function mbDelete(model){
   const label=modelTitle(model), row=mbInstalledRow(model), then=mbAfterDelete(model)||'';
   // Others may use the Ollama of another computer, and it is their model as well.
   const at=!isBig(model)&&(((state.settings.providers||{}).ollama)||{}).elsewhere?'the computer Ollama runs on':'this computer';
-  const stays=((row&&row.also)||[]).map(modelTitle);
+  const stays=row&&(row.shared||[]).length?[]:((row&&row.also)||[]).map(modelTitle); // with Magnitude it goes under all of them
   showConfirm((stays.length?'This frees no space: '+stays[0]+' is the same file under another name.':(row&&row.size?'This frees '+fmtSize(row.size)+(at==='this computer'?'':' on '+at)+'.':'It is removed from '+at+'.')+(row&&row.again===false?' If it was made on this computer, it can’t be downloaded again.':' You can download it again later.'))+mbDeleteNote(model),async()=>{
     const since=mm.changes, key=mbKey(model), redraw=()=>{ mbRerender(); mbRenderDownloads(); refreshModelMenu(); };
     const forNew=mbKey(state.settings.default_model)===key;

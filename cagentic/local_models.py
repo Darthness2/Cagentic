@@ -25,8 +25,12 @@ The trades made here:
   * **Magnitude's own builds are its own.** What its makers put out (`magnitude_builds`) goes to it
     whatever kind of model it is: Ollama can't open half of them, and leaves out the helper that
     makes the others quick.
-  * **Its refusal isn't the end.** Whether a model fits is Magnitude's call and it only makes it
-    when asked to download. If it says no and Ollama could run the model slowly, Ollama gets it.
+  * **Its refusal isn't the end.** Whether a model fits is Magnitude's call. It says so when the
+    model's page is open (`magnitude_verdicts`), or else when asked to download. If that is a no and
+    Ollama could run the model slowly, Ollama gets it.
+  * **One file, either engine.** Magnitude opens the files in Ollama's folder where they are, the
+    part for pictures too. A model moves to it without a download, when somebody says so
+    (`take_over`), and stays one row in every list. The files remain Ollama's, to delete as well.
 """
 
 from __future__ import annotations
@@ -42,12 +46,15 @@ from . import (
     hardware,
     magnitude,
     magnitude_builds,
+    magnitude_verdicts,
     model_hub,
     ollama_support,
     picture_part,
     pull_progress,
     pull_records,
+    storage,
 )
+from .fmt import fmt_bytes
 from .magnitude_client import PREFIX, MagnitudeClient, explain
 from .model_memory import ERROR_TTL, blank_row, seconds_left, turns
 from .ollama_client import OllamaClient, OllamaError, OllamaUnreachableError, model_key
@@ -119,6 +126,32 @@ def with_magnitude(judged: dict[str, str], size: int, hw: hardware.Hardware) -> 
     return {"fit": "slow", "fit_note": f"{note}, so replies are slow"}
 
 
+def as_told(told: dict, judged: dict[str, str], size: int, hw: hardware.Hardware) -> dict[str, str]:
+    """`fit` and `fit_note` of a file by what Magnitude says of it (`magnitude.judgement`).
+
+    It knows whether the file fits and what has to stay on the disk. How quick that is it doesn't
+    say (its estimates run high), so there *judged*, which is `hardware.verdict`, still counts.
+    """
+    if told["fit"] == "no":
+        short = f", {fmt_bytes(told['short_by'])} more than it can have" if told["short_by"] else ""
+        return {"fit": "no", "fit_note": f"It needs more memory than this computer has{short}"}
+    if told["fit"] != "yes":
+        return judged
+    if told["streamed"] and (judged["fit"] != "good" or told["disk"] > size * _A_BIT):
+        note = "Too large for this computer's memory, so part of it stays on the disk"
+        return {"fit": "slow", "fit_note": f"{note} and replies are slow"}
+    if hw.vram and told["gpu"] and not told["ram"] and not told["disk"]:
+        cards = f"graphics card{'s' if hw.cards > 1 else ''}"
+        return {"fit": "good", "fit_note": f"Fits your {cards}"}
+    if judged["fit"] == "no":
+        note = "Takes nearly all of this computer's memory, so replies are slow"
+        return {"fit": "slow", "fit_note": note}
+    return judged
+
+
+_A_BIT = 0.1  # of a file: read from the disk now and then, that isn't felt
+
+
 def fit_words(fit: str, big: bool) -> str:
     """How a model does here, for the terminal; *big* is for one that Magnitude runs. The page has
     the same words in `fitName`."""
@@ -138,6 +171,7 @@ def name_engine(rows: Iterable[dict], hw: hardware.Hardware, context: int) -> No
         size, kind = int(row.get("fit_size") or 0), str(row.get("architecture") or "")
         own = magnitude_builds.is_ours(row["id"])
         row["big"] = False
+        told = magnitude_verdicts.known(row["id"], hw) if magnitude.suits(kind, row["id"]) else {}
         if hw.elsewhere or row.get("fit") not in ("good", "slow", "no"):
             continue
         about = {"longest": int(row.get("context_length") or 0)}
@@ -148,6 +182,9 @@ def name_engine(rows: Iterable[dict], hw: hardware.Hardware, context: int) -> No
                 kind, row["id"], size, hw, installed=installed, context=context, **about
             )
             row["big"] = engine == "magnitude"
+            if row["big"] and told and all(t["fit"] != "yes" for t in told.values()):
+                row["big"] = False  # it has been asked, and takes none of the files
+                continue
         if row["big"] and row["fit"] == "no" and magnitude.suits(kind, row["id"]):
             room = its_context(context)
             model = {"name": row["id"], "architecture": kind, "context": room, **about}
@@ -179,13 +216,16 @@ def route_quants(
     hw: hardware.Hardware,
     have: set[str],
     refused: set[str],
+    told: dict[str, dict] | None = None,
     **about: Any,
 ) -> dict:
     """`model_hub.hf_files` output where the files Magnitude should run carry its spec.
 
     A file that is already here keeps the engine it is in (*have* holds the installed specs), and
-    one Magnitude has *refused* goes back to Ollama. Returns a copy, as the listing is cached.
+    one Magnitude has *refused* goes back to Ollama, as does one it says no to in *told*
+    (`magnitude_verdicts.known`). Returns a copy, as the listing is cached.
     """
+    told = told or {}
     installed = magnitude.executable() is not None
     known = {name.lower() for name in have}
     own = magnitude_builds.is_ours(info["repo"])
@@ -200,9 +240,12 @@ def route_quants(
             q = {**q, **magnitude_builds.judged(hw, int(q["size"] or 0), **model), "hint": hint}
         spec = f"{PREFIX}hf:{info['repo']}/{sorted(q['files'])[0]}" if q.get("files") else ""
         mine = q["model"].lower() in known
+        said = told.get(bare(spec)) or {}
+        no = said.get("fit") in ("no", "unsupported")
         if spec and (
             spec.lower() in known
             or not mine
+            and (its or not no)
             and (spec not in refused or packed in _ELASTIC)
             and q.get("downloadable", True)
             # Magnitude looks for the other parts by the first one's name, except for its own.
@@ -222,16 +265,25 @@ def route_quants(
                 model = {"name": info["repo"], "architecture": architecture, **about}
                 model["context"] = its_context(model.get("context", hardware.DEFAULT_CONTEXT))
                 q |= hardware.verdict(hw, q["size"], **model)
+            if said and not q.get("unsupported"):
+                size = int(q["size"] or 0)
+                q |= {**as_told(said, q, size, hw), "said": said["fit"]}
+                if said["fit"] == "unsupported":
+                    q["unsupported"] = _cannot_run(said)
         quants.append(q)
-    if own:  # the fit of its files has just changed, and with it which one suits
-        recommended = model_hub.recommended(quants)
+    if own or told:  # the fit of its files has just changed, and with it which one suits
+        recommended = model_hub.recommended(
+            [q for q in quants if not (told.get(bare(q["model"])) or {}).get("streamed")]
+        )
     else:
         recommended = info.get("recommended") or ""
         recommended = swapped.get(recommended, recommended)
     # After the choice: what has to come off the disk can be had, and is nothing to recommend.
     if magnitude.suits(architecture, info["repo"]):
         quants = [
-            {**q, **with_magnitude(q, int(q["size"] or 0), hw)} if is_big(q["model"]) else q
+            {**q, **with_magnitude(q, int(q["size"] or 0), hw)}
+            if is_big(q["model"]) and not q.get("said")
+            else q
             for q in quants
         ]
     return {**info, "quants": quants, "recommended": recommended}
@@ -301,6 +353,9 @@ def big_picks(
             # runs off the SSD: Magnitude's one idea for a 64 GB computer was a 240 GB download.
             if verdict["fit"] != "good" or hardware.in_graphics_memory(hw, m["size"], **model):
                 continue
+            told = magnitude_verdicts.known(hub_parts(m["id"])[0], hw).get(m["id"])
+            if told and as_told(told, verdict, m["size"], hw)["fit"] != "good":
+                continue
             names = {model_hub.identity(m["name"]), model_hub.identity(PREFIX + m["id"])}
             if names & seen:
                 continue
@@ -366,14 +421,18 @@ def facts(row: dict) -> dict:
         "source": "huggingface" if repo else "found",
         "found_in": row.get("found_in") or "",
         "external": bool(row.get("external")),
+        "architecture": row.get("architecture") or "",
         "sees": row.get("vision"),
         "context": int(row.get("context") or 0),
         "runs": row.get("fit") or "",  # by Magnitude, which has tried: see `fit_here`
         "streamed": bool(row.get("streamed")),
+        **{key: int(row.get(key) or 0) for key in ("gpu", "ram", "disk")},
     }
 
 
-def fit_here(row: dict, reckoned: dict[str, str]) -> dict[str, str]:
+def fit_here(
+    row: dict, reckoned: dict[str, str], hw: hardware.Hardware = hardware.Hardware()
+) -> dict[str, str]:
     """`fit` and `fit_note` of a model of Magnitude's that is here, where *reckoned* is what
     `hardware.verdict` makes of its size.
 
@@ -381,17 +440,13 @@ def fit_here(row: dict, reckoned: dict[str, str]) -> dict[str, str]:
     on the disk as well, and it has tried the model out: one that had been answering was "Too big for
     this computer" in the list (NemoChonk Nano 95B, Dec 2026).
     """
-    if row.get("runs") == "no":
-        return {"fit": "no", "fit_note": "It needs more memory than this computer has"}
+    if row.get("runs") in ("yes", "no"):
+        keys = ("streamed", "gpu", "ram", "disk")
+        told = {"fit": row["runs"], "short_by": 0, **{key: row.get(key) or 0 for key in keys}}
+        return as_told(told, reckoned, int(row.get("size") or 0), hw)
     if reckoned["fit"] != "no":
         return reckoned
-    if row.get("runs") != "yes":
-        return {"fit": "unknown", "fit_note": "Whether it fits is known once Magnitude has run it"}
-    if row.get("streamed"):
-        note = "Too large for this computer's memory, so part of it stays on the disk"
-        return {"fit": "slow", "fit_note": f"{note} and replies are slow"}
-    note = "Takes nearly all of this computer's memory, so replies are slow"
-    return {"fit": "slow", "fit_note": note}
+    return {"fit": "unknown", "fit_note": "Whether it fits is known once Magnitude has run it"}
 
 
 def fit_installed(row: dict, hw: hardware.Hardware, context: int) -> dict[str, str]:
@@ -399,10 +454,10 @@ def fit_installed(row: dict, hw: hardware.Hardware, context: int) -> dict[str, s
     # What was downloaded for Magnitude is a mixture of experts, though not every name says so
     # (Inkling 2 Mini, "Runs well" in the search and slow once it was here). Magnitude doesn't
     # say what kind it is. A file of another program's it only found can be of any kind.
-    kind = "" if row.get("external") else "moe"
+    kind = row.get("architecture") or "" if row.get("external") else "moe"
     room = its_context(context, row.get("context") or 0)
     about: dict[str, Any] = {"name": row.get("title") or row["name"], "architecture": kind}
-    return fit_here(row, hardware.verdict(hw, row["size"], context=room, **about))
+    return fit_here(row, hardware.verdict(hw, row["size"], context=room, **about), hw)
 
 
 def installed(ollama_names: set[str] | None, patience: float = 60.0) -> list[dict]:
@@ -411,11 +466,27 @@ def installed(ollama_names: set[str] | None, patience: float = 60.0) -> list[dic
 
     Magnitude also lists the models in Ollama's folder, which it can run in place. Those are
     left out while Ollama lists them itself, or each would be there twice, and until it has said
-    what it has (None): offered as Magnitude's own, they were gone again once it answered.
+    what it has (None): offered as Magnitude's own, they were gone again once it answered. One that
+    was handed to Magnitude (`take_over`) is listed, with Ollama's names for it under `shared`, and
+    the lists leave Ollama's row out.
     """
     listed = magnitude.engine.look(patience).value or []
     now = [m for m in listed if m["state"] in magnitude.HAVE]
     rows = now or magnitude.engine.known_models()
+    moved = _moved()
+    if now:
+        _gone.intersection_update(m["id"] for m in now)
+
+    def shown(m: dict) -> bool:
+        if m.get("found_in") != "Ollama":
+            return True
+        if m["id"] in _gone or picture_part.is_copy(m["name"]):
+            return False
+        names = {m["name"], *moved.get(m["id"], ())}
+        if m["id"] in moved:  # needs no Ollama, so it is there also while that is off
+            return ollama_names is None or not names.isdisjoint(ollama_names) or bool(now)
+        return ollama_names is not None and m["name"] not in ollama_names
+
     return [
         {
             **facts(m),
@@ -425,12 +496,10 @@ def installed(ollama_names: set[str] | None, patience: float = 60.0) -> list[dic
             # What it said last time refuses nothing: the computer may have more memory by now, and
             # choosing the model is what has Magnitude look again.
             "unsupported": _cannot_run(m) if now else "",
+            "shared": list(moved.get(m["id"], ())),
         }
         for m in rows
-        if m.get("found_in") != "Ollama"
-        or ollama_names is not None
-        and m["name"] not in ollama_names
-        and not picture_part.is_copy(m["name"])
+        if shown(m)
     ]
 
 
@@ -441,6 +510,128 @@ def _cannot_run(row: dict) -> str:
     if row.get("fit") == "unsupported":
         return "Magnitude can't run this kind of model yet."
     return ""
+
+
+# ----------------------------------------------- Ollama's files, run by Magnitude ----
+
+_MOVED = "magnitude_moved"  # by Magnitude's id: {"id", "names": Ollama's, "on"}
+# Deleted in Ollama a moment ago. Magnitude looks again every few seconds, and until it has, a model
+# that was just deleted stood in the list as one of Magnitude's own.
+_gone: set[str] = set()
+
+
+def _records() -> list[dict]:
+    return [r for r in storage.list_values(_MOVED) if isinstance(r, dict) and r.get("names")]
+
+
+def _moved() -> dict[str, list[str]]:
+    """Ollama's models that Magnitude runs for the person: its id, and Ollama's names for each."""
+    return {str(r["id"]): [str(n) for n in r["names"]] for r in _records() if r.get("on")}
+
+
+def names_in_ollama(spec: str) -> list[str]:
+    """Ollama's names for one of the models that it handed to Magnitude; [] for any other."""
+    return _moved().get(bare(spec), []) if is_big(spec) else []
+
+
+def as_run(spec: str) -> str:
+    """*spec* by the engine its model was given to. A chat or a setting can name the other one."""
+    if is_big(spec):
+        back = next((r for r in _records() if r["id"] == bare(spec) and not r.get("on")), None)
+        return str(back["names"][0]) if back else spec
+    if not spec or re.match(r"(?:openai|anthropic):", spec):
+        return spec
+    key = model_key(spec.removeprefix("ollama:"))
+    its = [model for model, names in _moved().items() if key in map(model_key, names)]
+    if not its:  # as nearly always: then Magnitude isn't even looked for
+        return spec
+    here = {m["id"] for m in magnitude.engine.known_models()}
+    return next((PREFIX + model for model in its if model in here), spec)
+
+
+def _found(names: Iterable[str], rows: Iterable[dict]) -> dict | None:
+    """Magnitude's row for the file that Ollama has under *names*."""
+    keys = {model_key(name) for name in names}
+    return next(
+        (m for m in rows if m.get("found_in") == "Ollama" and model_key(m["name"]) in keys), None
+    )
+
+
+def can_take(row: dict, names: list[str], hw: hardware.Hardware, context: int) -> str:
+    """Whether Magnitude could run this model of Ollama's: "", "yes", or "better" for one that is
+    what it is for, a mixture of experts larger than the graphics card.
+
+    Only where Magnitude is installed already. What works isn't a reason to ask for a second program.
+    """
+    if hw.elsewhere or magnitude.executable() is None or row.get("remote"):
+        return ""
+    listed = magnitude.engine.look(0).value or magnitude.engine.known_models()
+    its, size, kind = _found(names, listed), int(row.get("size") or 0), str(row.get("family") or "")
+    if its and its["fit"] in ("no", "unsupported"):
+        return ""
+    for name in names:
+        if magnitude.suits(kind, name):
+            if engine_for(kind, name, size, hw, installed=True, context=context) == "magnitude":
+                return "better"
+    return "yes" if its else ""
+
+
+TAKES_A_LOOK = 60.0  # seconds for Magnitude to find a file and try it out
+
+
+def take_over(names: list[str]) -> str:
+    """Have Magnitude run the model that Ollama has under *names*, from the same file. Returns its
+    spec from now on. Starts Magnitude, as only that can tell. Raises MagnitudeError."""
+    engine = magnitude.engine
+    if not engine.ensure():
+        raise magnitude.MagnitudeError(engine.trouble)
+    began = time.monotonic()
+    while True:
+        engine.changed()
+        listed = engine.rows()
+        its, waited = _found(names, listed), time.monotonic() - began
+        if its and its["fit"] != "checking" or waited > TAKES_A_LOOK:
+            break
+        if not its and waited > TAKES_A_LOOK / 4:  # it lists what it finds within a second or two
+            break
+        time.sleep(0.5)
+    if its is None:
+        raise magnitude.MagnitudeRefused("Magnitude can't run this model, so it stays with Ollama.")
+    if why := _cannot_run(its):
+        raise magnitude.MagnitudeRefused(f"{why} So it stays with Ollama.")
+    _gone.discard(its["id"])  # downloaded again
+    record = {"id": its["id"], "names": sorted({*names, its["name"]}), "on": True}
+    storage.put(_MOVED, its["id"], record)
+    return PREFIX + its["id"]
+
+
+def give_back(spec: str) -> str:
+    """Have Ollama run a model of its own again. Returns its name there, "" if it wasn't moved."""
+    names = _moved().get(bare(spec))
+    if not names:
+        return ""
+    # Kept, for the chats that name Magnitude's.
+    storage.put(_MOVED, bare(spec), {"id": bare(spec), "names": names, "on": False})
+    return names[0]
+
+
+def deleted_in_ollama(names: Iterable[str]) -> None:
+    """These are gone. Magnitude kept them in mind, and listed them as another program's."""
+    keys = {model_key(name) for name in names}
+    gone = [
+        m["id"]
+        for m in magnitude.engine.known_models()
+        if m.get("found_in") == "Ollama" and model_key(m["name"]) in keys
+    ]
+    if gone:
+        _gone.update(gone)
+        magnitude.engine.forget_found(gone)
+    for record in _records():
+        left = [name for name in record["names"] if model_key(name) not in keys]
+        if not left:
+            storage.delete(_MOVED, record["id"])
+        elif left != record["names"]:
+            storage.put(_MOVED, record["id"], {**record, "names": left})
 
 
 # --------------------------------------------------------------- downloads ----
