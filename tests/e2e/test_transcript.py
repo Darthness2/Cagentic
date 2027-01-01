@@ -1176,11 +1176,9 @@ def test_a_document_it_made_opens_and_is_shown_as_what_it_says(app, page, monkey
         page.locator(".made-files .made-file button").nth(0).click()
         until(lambda: opened == ["budget.xlsx"])
         opened.clear()
-        page.evaluate("document.querySelector('.tool-activity').open = true")
-        line = page.locator("button.tool-line")
-        if line.get_attribute("aria-expanded") != "true":
-            line.click()
-        assert "3 rows" in line.inner_text()
+        assert "3 rows" in page.text_content(".tool-activity > summary")
+        page.click(".tool-activity > summary")  # with one step, that opens the step itself
+        page.wait_for_selector(".tool-view table td")
         assert page.locator(".tool-view table td").first.inner_text() == "Rent"
     page.get_by_role("button", name="Undo", exact=True).click()
     until(lambda: not (app[0].agent.state.workspace / "budget.xlsx").exists())
