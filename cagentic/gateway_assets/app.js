@@ -7,6 +7,18 @@ for(const kind of [Array,String]) if(!kind.prototype.at) kind.prototype.at=funct
 if(!Object.hasOwn) Object.hasOwn=(thing,key)=>Object.prototype.hasOwnProperty.call(thing,key);
 const $ = s => document.querySelector(s);
 const log = $('#log'), input = $('#input'), sendBtn = $('#send');
+// Used with a finger: no mouse that can rest on something, and a keyboard that covers half the page.
+const TOUCHED = matchMedia('(hover: none) and (pointer: coarse)').matches;
+// There the keyboard comes when somebody taps the box, and not because a reply ended or a menu closed.
+if(TOUCHED) input.focus = opts => { if(opts&&opts.keyboard) HTMLElement.prototype.focus.call(input,opts); };
+// A phone goes on "hovering" over what was tapped last, so a copy button stayed lit for the rest of the
+// chat. No rule for a mouse means anything there.
+if(TOUCHED) (function unhover(rules){
+  for(const rule of rules){
+    if(rule.selectorText&&rule.selectorText.includes(':hover')) rule.selectorText=rule.selectorText.replace(/:hover/g,':not(*)');
+    else if(rule.cssRules&&!rule.selectorText) unhover(rule.cssRules);
+  }
+})([...document.styleSheets].flatMap(sheet=>[...sheet.cssRules]));
 const _nativeFetch = window.fetch.bind(window);
 // A phone that came in over Tailscale, and not the window or a browser on the computer itself.
 const IS_REMOTE = !['localhost','127.0.0.1','[::1]'].includes(location.hostname);
@@ -864,8 +876,8 @@ function _focusableIn(el){
 // The ring is for finding your way with the keys. To the browser Esc is one of them, so "Models",
 // opened with a click, had a thick ring around it once its window was closed again.
 let _withKeys=false;
-document.addEventListener('pointerdown',()=>{ _withKeys=false; },true);
-document.addEventListener('keydown',e=>{ if(e.key==='Tab'||e.key.startsWith('Arrow')) _withKeys=true; },true);
+document.addEventListener('pointerdown',()=>{ _withKeys=false; if(TOUCHED) document.documentElement.classList.remove('keyed'); },true);
+document.addEventListener('keydown',e=>{ if(e.key==='Tab'||e.key.startsWith('Arrow')){ _withKeys=true; if(TOUCHED) document.documentElement.classList.add('keyed'); } },true);
 function refocus(el){ el.focus(_withKeys||el===input?{}:{focusVisible:false}); }
 function openDialog(target, initialSelector, returnFocus){
   const modal=typeof target==='string'?$(target):target; if(!modal) return;
@@ -1764,7 +1776,7 @@ const NO_MODEL=[
   {icon:'i-plus',title:'Use ChatGPT or Claude',sub:'With your own OpenAI or Anthropic key',run:()=>openSettings('models',{focus:'#setOpenaiKey'})},
 ];
 let _fileQuestion=false;
-function startWith(text){ input.value=text; autoGrow(); syncComposerState(); input.focus(); input.setSelectionRange(text.length,text.length); }
+function startWith(text){ input.value=text; autoGrow(); syncComposerState(); input.focus({keyboard:true}); input.setSelectionRange(text.length,text.length); }
 // The project of the open chat. A new chat isn't in the list yet, so the gateway says where it was
 // started.
 function projectHere(){
@@ -6038,6 +6050,8 @@ $('#besideList').addEventListener('click',e=>{
 window.addEventListener('focus',()=>{ if(state.bootReady) lookBeside(); });
 
 // ---- DRAWER / MODAL ---------------------------------------------------------
+// A phone: small, and touched. The same question as the last part of app.css asks.
+const PHONE_MEDIA=window.matchMedia('(max-width: 640px) and (pointer: coarse)');
 const SIDEBAR_MEDIA=window.matchMedia('(min-width: 901px)');
 let _sidebarCollapsed=false;
 let _sidebarReturnFocus=null;
@@ -6092,6 +6106,81 @@ function toggleSessions(){
 }
 if(SIDEBAR_MEDIA.addEventListener) SIDEBAR_MEDIA.addEventListener('change',syncSidebarUI);
 else SIDEBAR_MEDIA.addListener(syncSidebarUI);
+// ---- A PHONE ----------------------------------------------------------------
+// The keyboard lies over the page there, and the page kept its height: the message box was under it, or
+// the phone pushed everything up and the top row was gone. So the page gets as high as what is seen.
+(function(){
+  const seen=window.visualViewport, root=document.documentElement;
+  if(!TOUCHED||!seen) return;
+  const fit=()=>{
+    const away=innerHeight-seen.height*seen.scale, typing=away>120&&seen.scale<1.05, was=root.classList.contains('typing');
+    if(!typing&&!was) return;
+    root.classList.toggle('typing',typing);
+    if(typing){
+      root.style.setProperty('--page-h',seen.height+'px'); root.style.setProperty('--seen-h',seen.height+'px');
+      if(scrollY||seen.offsetTop) scrollTo(0,0);
+    } else { root.style.removeProperty('--page-h'); root.style.removeProperty('--seen-h'); }
+    if(_stick) requestAnimationFrame(()=>scrollDown());
+  };
+  seen.addEventListener('resize',fit); seen.addEventListener('scroll',fit);
+})();
+// The chats come out from the left with the finger, and go back the same way.
+(function(){
+  const panel=$('#sessionsPanel'), backdrop=$('#backdrop');
+  let drag=null;
+  const sideways=el=>{
+    for(;el&&el!==document.body;el=el.parentElement){
+      if(el.matches('input,textarea,select,.seg,.pn-area')) return true;
+      if(el.scrollWidth>el.clientWidth+1&&/auto|scroll/.test(getComputedStyle(el).overflowX)) return true;
+    }
+    return false;
+  };
+  const paint=()=>{
+    panel.style.transform='translateX('+(drag.shown-drag.width)+'px)'; backdrop.style.opacity=String(drag.shown/drag.width);
+  };
+  function move(e){
+    if(e.touches.length>1){ end(); return; }
+    const t=e.touches[0], dx=t.clientX-drag.x, dy=t.clientY-drag.y;
+    if(!drag.on){
+      if(Math.abs(dx)<6&&Math.abs(dy)<6) return;
+      if(Math.abs(dx)<Math.abs(dy)*1.4||(dx>0)===drag.open||!getSelection().isCollapsed){ drop(); return; }
+      // At once: a browser that has begun to scroll, or to go back a page, isn't stopped any more.
+      if(e.cancelable) e.preventDefault();
+      drag.on=true; drag.x=t.clientX; [panel,backdrop].forEach(el=>el.classList.add('dragged')); backdrop.classList.remove('hidden');
+      if(!drag.open&&TOUCHED) input.blur();
+      return;
+    }
+    if(e.cancelable) e.preventDefault();
+    const shown=Math.min(drag.width,Math.max(0,(drag.open?drag.width:0)+dx));
+    drag.speed=(shown-drag.shown)/Math.max(1,e.timeStamp-drag.at); drag.at=e.timeStamp; drag.shown=shown; paint();
+  }
+  function drop(){
+    document.removeEventListener('touchmove',move); document.removeEventListener('touchend',end); document.removeEventListener('touchcancel',end); drag=null;
+  }
+  function end(){
+    const d=drag; drop();
+    if(!d||!d.on) return;
+    const open=Math.abs(d.speed)>.35?d.speed>0:d.shown>d.width/2;
+    [panel,backdrop].forEach(el=>el.classList.remove('dragged')); panel.style.transform=''; backdrop.style.opacity='';
+    if(open===d.open) syncSidebarUI(); else if(open) openSessions(); else closeSessions();
+  }
+  document.addEventListener('touchstart',e=>{
+    if(drag) end();
+    if(SIDEBAR_MEDIA.matches||e.touches.length>1||_visibleDialog()||menuOpen()||!state.bootReady) return;
+    const open=panel.classList.contains('open'), t=e.touches[0];
+    // The edge of the screen is the phone's own, for going back.
+    if(sideways(e.target)||(!open&&t.clientX<16)) return;
+    drag={x:t.clientX,y:t.clientY,open,width:panel.offsetWidth,shown:open?panel.offsetWidth:0,speed:0,at:e.timeStamp,on:false};
+    document.addEventListener('touchmove',move,{passive:false}); document.addEventListener('touchend',end); document.addEventListener('touchcancel',end);
+  },{passive:true});
+})();
+// Copy and edit of an older message of yours come with a tap on it.
+log.addEventListener('click',e=>{
+  if(!PHONE_MEDIA.matches||e.target.closest('button,a,textarea,img')||!getSelection().isCollapsed) return;
+  const row=e.target.closest('.msg-row.user'), had=log.querySelector('.msg-row.tapped');
+  if(had) had.classList.remove('tapped');
+  if(row&&row!==had&&e.target.closest('.bubble')) row.classList.add('tapped');
+});
 // ---- VOICE OUT TOGGLE -------------------------------------------------------
 function toggleVoiceOut(){
   state.voiceOut=!state.voiceOut;
@@ -6732,6 +6821,8 @@ input.addEventListener('blur',()=>syncHint());
 // Settings > General > Send messages with: Enter, or Ctrl/Cmd+Enter for people who write long.
 // Enter that picks a word in an input method (Japanese, Chinese, an accent) never sends.
 function sendsMessage(e){
+  // A phone's keyboard has no Shift+Enter, so Return is a new line there, and the button sends.
+  if(TOUCHED) return e.key==='Enter'&&!e.isComposing&&(e.ctrlKey||e.metaKey);
   return e.key==='Enter'&&!e.isComposing&&(prefs.sendKey==='mod'?(e.ctrlKey||e.metaKey):!e.shiftKey);
 }
 // Held down since it chose a model in the menu, it sent what stood here, half written.
@@ -6749,7 +6840,8 @@ function copyLastReply(){
   if(btn){ btn.click(); toast('Reply copied'); } else toast('There is no reply to copy yet.',true);
 }
 // Back to the box: Send hides while a reply is written, and what was typed next went nowhere.
-sendBtn.onclick=()=>{ submit(); if(!_visibleDialog()) input.focus({preventScroll:true}); };
+// On a phone the keyboard goes instead: it hid the answer.
+sendBtn.onclick=()=>{ submit(); if(TOUCHED) input.blur(); else if(!_visibleDialog()) input.focus({preventScroll:true}); };
 // Stop takes the place of Send, so a double click on Send stopped the reply it had just asked for.
 $('#stopBtn').onclick=e=>{ if(e.detail<2) abortGeneration(); };
 $('#micBtn').onclick=toggleMic;
@@ -6766,6 +6858,9 @@ function syncHeaderMenu(){
   $('#hmCopy').disabled=!has;
   $('#hmProjectLabel').textContent=filed?'Move to another project':'Add to project';
   $('#hmUnfile').hidden=!filed;
+  // Under the box the meter shows only once it matters on a phone.
+  const meter=$('#tokenStats'); $('#hmContext').hidden=!PHONE_MEDIA.matches||meter.classList.contains('hidden');
+  $('#hmContext span').textContent=$('#ctxText').textContent;
 }
 // The whole chat, also what was trimmed from the top of a long one: once as text, once formatted.
 function wholeChat(){
@@ -6927,9 +7022,17 @@ function stStatus(text,isErr){
   el.textContent=text||''; el.classList.toggle('error',!!isErr);
   if(text&&!isErr&&!/…$/.test(text)) _stStatusTimer=setTimeout(()=>{ el.textContent=''; },1800);
 }
+// On a phone the sections are a page of their own, and a section has a way back to it.
+function stShowAll(all){
+  const on=all&&PHONE_MEDIA.matches;
+  $('.st-card').classList.toggle('all',on); $('#stBack').hidden=!!all||!PHONE_MEDIA.matches;
+  $('#stPaneTitle').textContent=on?'Settings':ST_PANES[_stPane];
+}
+$('#stBack').onclick=()=>{ stShowAll(true); refocus($('.st-tab.active')); };
+PHONE_MEDIA.addEventListener('change',()=>stShowAll(false));
 function stSelectPane(name,{focus=false}={}){
   if(!ST_PANES[name]||$('#stTab-'+name).hidden) name='general';
-  _stPane=name;
+  _stPane=name; stShowAll(false);
   document.querySelectorAll('.st-tab').forEach(t=>{
     const on=t.dataset.pane===name;
     t.classList.toggle('active',on); t.setAttribute('aria-selected',on?'true':'false'); t.tabIndex=on?0:-1;
@@ -7527,7 +7630,8 @@ function openSettings(pane,opts={}){
   _stTyped.clear(); _stRefused.clear(); tnForget();
   stStatus(''); stFill(); stRenderKeys(); populateVoiceSelect(); stDesktopFill(); stLoadMemory();
   stSelectPane(typeof pane==='string'?pane:remembered);
-  openDialog('#settingsModal','.st-tab.active',returnFocus);
+  if(typeof pane!=='string') stShowAll(true);
+  openDialog('#settingsModal',$('#stBack').hidden?'.st-tab.active':'#stBack',returnFocus);
   // A link to one part of a pane ("Manage" on a memory chip) lands on it
   // rather than at the top of a long page.
   const target=opts&&opts.focus&&$(opts.focus), fold=target&&target.closest('details');
@@ -8026,6 +8130,7 @@ $('#tnReset').onclick=()=>showConfirm('Everything on this page goes back to its 
     if(kept&&usual&&usual!==_tuneStatus.context) tnSetBig(usual);
   },{title:'Reset this page?',ok:'Reset'});
 $('#tokenStats').onclick=toggleContextPanel;
+$('#hmContext').onclick=e=>{ e.stopPropagation(); toggleContextPanel(); };
 $('#ctxLength').onclick=()=>{ closeContextPanel(true); openSettingsAt('tuning',()=>$(isBig(state.settings.model)?'#tnBigRange':'#tn-num_ctx')); };
 $('#ctxTools').onclick=()=>{ closeContextPanel(true); openSettings('tools'); };
 document.addEventListener('click',e=>{ if(!e.target.closest('#ctxPanel,#tokenStats')) closeContextPanel(); });
@@ -8548,6 +8653,7 @@ function openPalette(){
   openDialog('#paletteModal','#paletteInput');
   paletteUpdate();
 }
+$('#palClose').onclick=()=>closePalette();
 function closePalette(){ clearTimeout(pal.timer); pal.seq++; closeDialog('#paletteModal'); }
 function paletteRun(i){
   const it=pal.items[i]; if(!it) return;

@@ -2,9 +2,9 @@
 
 For an agent (or a person) who has never seen this project and should start working now.
 
-**Current as of 0.8.1** (2027-01-01). Everything under [Where it stands](#where-it-stands) is
+**Current as of 0.8.1.1** (2027-01-01). Everything under [Where it stands](#where-it-stands) is
 rewritten with every release; a test fails when the version here isn't the one being released.
-What changed after that is in `git log v0.8.1..origin/main` and the open pull requests.
+What changed after that is in `git log v0.8.1.1..origin/main` and the open pull requests.
 
 ## Start here
 
@@ -77,10 +77,19 @@ Mete owns the project. These are settled; don't reopen or work around them witho
 
 ## Where it stands
 
-### What 0.8.1 changed
+### What 0.8.1.1 changed
 
-Mete asked to open Cagentic in a phone's browser over Tailscale, to switch between computers there,
-and that reasoning stays folded the way it was left. What changes how you should work here:
+Mete opened 0.8.1 on an iPhone and asked for the page to be made for a phone, as a web app. How it looks
+and behaves there is the agent's choice; Mete asked for the goal. What changes how you should work here:
+
+- "A phone" is one question, asked in two places that have to stay the same: `PHONE_MEDIA` in `app.js`
+  and the block "A phone" near the end of `app.css` (small *and* touched). A narrow window on a computer
+  and Chrome's side panel have a mouse and are not one. `TOUCHED` is any touch screen.
+- On a touch screen `input.focus()` does nothing unless it gets `{keyboard:true}`, because it would
+  raise the keyboard, and every `:hover` rule is taken out when the page starts.
+- Look at a change to the page at the size of a phone as well, with the keyboard open.
+
+From 0.8.1:
 
 - The page also runs on a phone (`IS_REMOTE` in `app.js`), signed in with a key of its own. Anything that
   opens a window or a file, starts a program or takes a password works on the computer only
@@ -121,8 +130,9 @@ unasked.
 
 The tests can't show these, so don't call them working, and say so if you get to try one:
 
-- The phone page with a real Tailscale, a real phone, and Windows' question about the firewall.
-  A second computer in the switcher was a stand-in, too.
+- What 0.8.1.1 made of the phone page, on a real phone: the swipe and the room for the keyboard were
+  tried in Chromium with a stand-in for the keyboard. (Pairing and chatting over a real Tailscale
+  work on Mete's iPhone.) A second computer in the switcher, and Windows' question about the firewall.
 - Signing in at a real service (Notion and the others). What each says about its sign-in was read,
   except for Jira's, and a stand-in does the rest. Taking GitHub's account from Git on Windows.
 - Speeds and "Runs well" on a real graphics card: checked against made-up hardware. Mete uses the
