@@ -424,7 +424,7 @@ def test_thinking_off_means_off_or_as_short_as_the_model_can(cloud, agent, model
         assert body["output_config"] == {"effort": "low"}
     else:
         assert "thinking" not in body
-        assert body.get("temperature") == (0.4 if CLAUDE[model].sampling else None)
+        assert "temperature" not in body  # nobody chose one
 
 
 @pytest.mark.parametrize("level", ["low", "medium", "high"])

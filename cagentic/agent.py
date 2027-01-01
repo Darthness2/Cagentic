@@ -44,7 +44,7 @@ class Agent:
         model: str,
         root: Path,
         yolo: bool = False,
-        temperature: float = 0.4,
+        temperature: float | None = None,
         on_turn_complete: Optional[Callable] = None,
         tools_enabled: bool = True,
         on_tools_disabled: Optional[Callable] = None,

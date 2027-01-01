@@ -85,9 +85,9 @@ def validate_config_value(key: str, value: Any, cfg: dict | None = None) -> str 
     in *cfg*."""
     if key in _BOOLEAN_SETTINGS and not isinstance(value, bool):
         return f"{key} must be true or false"
-    if key == "temperature":
+    if key == "temperature" and value is not None:
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 2:
-            return "temperature must be a number between 0 and 2"
+            return "temperature must be a number between 0 and 2, or null for the model's own"
     if key in _PORT_SETTINGS:
         if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65535:
             return f"{key} must be an integer between 1 and 65535"
@@ -181,7 +181,7 @@ def put_right(cfg: dict) -> list[str]:
 def apply_runtime_setting(state: Any, engine: Any, key: str, value: Any) -> bool:
     """Apply a validated setting to one live engine when possible."""
     if key == "temperature":
-        engine.temperature = float(value)
+        engine.temperature = None if value is None else float(value)
         return True
     if key == "ollama.num_ctx" and hasattr(engine.client, "num_ctx"):
         engine.client.num_ctx = int(value or tuning.AUTO_CONTEXT)

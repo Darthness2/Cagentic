@@ -53,7 +53,7 @@ def backup_path() -> Path:
 _DEFAULTS: dict[str, Any] = {
     "model": None,
     "host": "http://localhost:11434",
-    "temperature": 0.4,  # personal-assistant chat reads better with a little warmth
+    "temperature": None,  # automatic: the model's own, see OllamaClient._as_asked
     "yolo": False,
     "user_name": None,  # how the assistant addresses you
     "tool_groups": None,  # None = cagentic.tools.DEFAULT_GROUPS
@@ -155,6 +155,10 @@ class Config(dict):
         self.mistake = ""  # what it said about the file then
 
 
+# What every model got up to 0.7.1.2, whatever its makers say. It was saved into most files without
+# anybody having chosen it, so it only counts where `save` noted that somebody did.
+_OLD_TEMPERATURE = 0.4
+
 _problem = ""
 
 
@@ -245,6 +249,8 @@ def load() -> Config:
             stored = _parse(raw)
         except ValueError as exc:
             stored = _recover(raw, str(exc))
+    if stored.get("temperature") == _OLD_TEMPERATURE and not stored.get("temperature_chosen"):
+        stored["temperature"] = None
     ignored: list[str] = []
     usable = _usable(stored, _DEFAULTS, ignored)
     if ignored:
@@ -421,6 +427,8 @@ def save(cfg: dict) -> None:
         # that change must still count as unsaved afterwards.
         now = copy.deepcopy(dict(cfg))
         stored = _map_secrets(_to_store(cfg, now), secret_store.protect)
+        if stored.get("temperature") == _OLD_TEMPERATURE == now.get("temperature"):
+            stored["temperature_chosen"] = True
         data = json.dumps(stored, indent=2)
         _write(config_path(), data)
         if isinstance(cfg, Config):

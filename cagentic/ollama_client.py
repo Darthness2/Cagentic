@@ -204,6 +204,13 @@ _NO_THOUGHTS = {"role": "assistant", "content": "", "thinking": "\n\n"}
 # took it more than 240 tokens like that and 80 with this line, the least it knows (Dec 2026).
 _STRENGTH = re.compile(r"""['"]reasoning strength:['"] not in""", re.IGNORECASE)
 _FEW_THOUGHTS = "Reasoning strength: 8."
+# What its own template makes of the three efforts. Nobody said it in a chat, so "how are you" was
+# thought about with 512 (Jan 2027).
+_STRENGTHS = {"low": 8, "medium": 32, "high": 256}
+_LEVELS = re.compile(r"\.ThinkLevel|\breasoning_effort\b")
+# For a model that says nothing about its temperature. Ollama would take 0.8, which is a lot for a
+# small one that has to write a tool call. 0.6 is what Qwen and DeepSeek name for thinking models.
+USUAL_TEMPERATURE = 0.6
 # What that template makes of one question, with the answer begun.
 _SPEAKS_AT_ONCE = (
     "<|start|>system<|message|>You are an open source large language model trained by Meta "
@@ -216,12 +223,27 @@ _TEMPLATE_CODE = re.compile(r"\{\{.*?\}\}|\{%.*?%\}", re.DOTALL)
 _TEMPLATE_TEXT = re.compile(r"""'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*\"""", re.DOTALL)
 
 
+def _say_strength(payload: dict, strength: int) -> None:
+    """Say in the instructions how much to think, unless they do already."""
+    messages = payload["messages"]
+    told, rest = "", messages
+    if messages and messages[0].get("role") == "system":
+        told, rest = str(messages[0].get("content") or ""), messages[1:]
+    if "reasoning strength:" in told.lower():
+        return
+    told = f"{told}\n\n" if told else ""
+    line = {"role": "system", "content": f"{told}Reasoning strength: {strength}."}
+    payload["messages"] = [line, *rest]
+
+
 class _Template(NamedTuple):
     """What a model's chat template makes of a request, which Ollama doesn't say."""
 
     skips_thoughts: bool | None
     shows_tools: bool
     goes_by_strength: bool = False  # see `_FEW_THOUGHTS`
+    takes_levels: bool = False  # "think" may be "low", "medium" or "high" (gpt-oss)
+    warmth: float | None = None  # the temperature it brings along itself
 
 
 # By server and file.
@@ -240,6 +262,34 @@ def _skips_thoughts(shown: dict) -> bool | None:
     if not _OPENS_THOUGHTS.search(template) or _LEAVES_THE_CHOICE.search(end):
         return None
     return bool(_WRITES_THOUGHTS.search(template))
+
+
+# How a GGUF file names them (llama.cpp), and how Ollama does.
+_SAMPLING = {
+    "temp": "temperature",
+    "top_k": "top_k",
+    "top_p": "top_p",
+    "min_p": "min_p",
+    "penalty_repeat": "repeat_penalty",
+    "penalty_last_n": "repeat_last_n",
+}
+
+
+def _own_sampling(shown: dict) -> dict[str, float]:
+    """The sampling a model (from `/api/show`) brings along: in its file, where its makers put it,
+    or in its Modelfile, which wins. Ollama goes by both, for whatever a request leaves out."""
+    info = shown.get("model_info") or {}
+    out = {}
+    for theirs, ours in _SAMPLING.items():
+        value = info.get(f"general.sampling.{theirs}")
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            out[ours] = round(value, 4)  # 0.95 is stored as 0.949999988079071
+    for line in str(shown.get("parameters") or "").splitlines():
+        name, _, raw = line.strip().partition(" ")
+        if name in _SAMPLING.values():
+            with contextlib.suppress(ValueError):
+                out[name] = float(raw.strip().strip('"'))
+    return out
 
 
 def _shows_tools(shown: dict) -> bool:
@@ -828,6 +878,14 @@ def _chain(first, rest):
     yield from rest
 
 
+def _effort(options: dict | None) -> tuple[dict | None, str | None]:
+    """The options for Ollama, and the effort a reply was asked for. Only a reply names one: what
+    Cagentic asks for itself, such as a summary, has settings of its own."""
+    if options and "effort" in options:
+        return {k: v for k, v in options.items() if k != "effort"}, options["effort"]
+    return options, None
+
+
 def _thoughts(options: dict | None, usual: bool | None) -> tuple[dict | None, bool | None]:
     """The options for Ollama, and whether this request asks for thoughts: `think` among the options
     is for this one request, whatever the setting says."""
@@ -939,6 +997,7 @@ class OllamaClient:
     # Ollama reads a model's tool calls for us and hands on each as a whole. While one is written,
     # for a file that is a minute or more, nothing arrives. The other services say what is coming.
     silent_calls = True
+    passes_effort = True  # "effort" among the options of a request, see `_as_asked`
 
     def __init__(
         self,
@@ -1147,10 +1206,22 @@ class OllamaClient:
         elif template.skips_thoughts and messages and messages[-1].get("role") != "assistant":
             payload["messages"] = [*messages, _NO_THOUGHTS]
         if template.goes_by_strength:
-            told, rest = "", messages
-            if messages and messages[0].get("role") == "system":
-                told, rest = f"{messages[0].get('content') or ''}\n\n", messages[1:]
-            payload["messages"] = [{"role": "system", "content": told + _FEW_THOUGHTS}, *rest]
+            _say_strength(payload, _STRENGTHS["low"])
+
+    def _as_asked(self, payload: dict, effort: str | None) -> None:
+        """What a reply goes by besides the chat: how much to think, and the temperature."""
+        if passes_on(str(payload.get("model"))):
+            return  # the other side knows its models better
+        template = self._template(str(payload.get("model")))
+        options = payload.get("options") or {}
+        if "temperature" not in options and (template is None or template.warmth is None):
+            payload["options"] = {**options, "temperature": USUAL_TEMPERATURE}
+        if template is None or effort not in _STRENGTHS or payload.get("think") is False:
+            return
+        if template.goes_by_strength:
+            _say_strength(payload, _STRENGTHS[effort])
+        elif template.takes_levels and payload.get("think") is True:
+            payload["think"] = effort
 
     def _template(self, model: str) -> _Template | None:
         """Asked for once. None while Ollama says nothing about the model."""
@@ -1162,6 +1233,8 @@ class OllamaClient:
                 _skips_thoughts(shown),
                 _shows_tools(shown),
                 bool(_STRENGTH.search(str(shown.get("template") or ""))),
+                bool(_LEVELS.search(str(shown.get("template") or ""))),
+                _own_sampling(shown).get("temperature"),
             )
         return _TEMPLATES[file]
 
@@ -1803,6 +1876,7 @@ class OllamaClient:
                 out["thinks"] = "always"
             elif not _KNOWS_THOUGHTS.search(f"{data['capabilities']} {data.get('template')}"):
                 out["thinks"] = "never"
+        out["parameters"] = {name: f"{value:g}" for name, value in _own_sampling(data).items()}
         for line in str(data.get("parameters") or "").splitlines():
             name, _, raw = line.strip().partition(" ")
             if name and name != "stop":
@@ -1880,6 +1954,7 @@ class OllamaClient:
 
         `think=False` asks a reasoning model to answer straight away (the chat
         title uses it); None leaves the model's own default."""
+        options, effort = _effort(options)
         options, think = _thoughts(options, think)
         payload: dict[str, Any] = {
             "model": model,
@@ -1896,6 +1971,8 @@ class OllamaClient:
         if think is not None:
             payload["think"] = think
         self._apply_keep_alive(payload)
+        if effort:
+            self._as_asked(payload, effort)
         try:
             with self._noted(payload) as answered:
                 r = hang_up.post(
@@ -1918,7 +1995,8 @@ class OllamaClient:
                 # A model with no reasoning switch can refuse the field itself.
                 # Remembered, or a saved "thinking off" would be added right back.
                 self._refused_think.add((model, think))
-                return self.chat(model, messages, tools, options)
+                again = {**(options or {}), "effort": effort} if effort else options
+                return self.chat(model, messages, tools, again)
             raise self._failed(r.status_code, body, model)
         try:
             data = r.json()
@@ -2023,6 +2101,7 @@ class OllamaClient:
         think: bool | None = None,
     ) -> Iterator[dict]:
         """Streaming chat. Yields raw chunks (each has a 'message' delta)."""
+        options, effort = _effort(options)
         options, wanted = _thoughts(options, self.think)
         payload: dict[str, Any] = {
             "model": model,
@@ -2047,6 +2126,8 @@ class OllamaClient:
         if asks:
             payload["think"] = wanted
         self._apply_keep_alive(payload)
+        if effort:
+            self._as_asked(payload, effort)
         began = answering = False
         signs = _Signs()
         try:

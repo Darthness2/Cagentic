@@ -551,8 +551,8 @@
               <label class="toggle"><input id="tn-think" type="checkbox" data-tune="think" /><span></span></label>
             </div>
             <div class="st-row">
-              <div class="st-label"><label for="setTemp">Temperature</label><small>Lower is more predictable, higher is more varied.</small></div>
-              <div class="st-range"><input id="setTemp" type="range" min="0" max="2" step="0.05" data-setting="temperature" /><output id="tempVal" for="setTemp">0.40</output></div>
+              <div class="st-label"><label for="setTemp">Temperature</label><small>Lower is more predictable, higher is more varied. Automatic is what the model's makers recommend. <button type="button" class="mm-link" id="tempAuto" hidden>Back to automatic</button></small></div>
+              <div class="st-range"><input id="setTemp" type="range" min="0" max="2" step="0.05" data-setting="temperature" /><output id="tempVal" for="setTemp">Auto</output></div>
             </div>
             <div class="st-row">
               <div class="st-label"><label for="tn-keep_alive">Keep the model loaded</label><small><span data-runs="ollama">A loaded model answers right away but holds on to its memory.</span><span data-runs="other" hidden>Only for models that run with Ollama.</span></small></div>
@@ -568,8 +568,8 @@
               <div class="st-section-head"><h4>Long chats</h4></div>
               <div class="st-group">
                 <div class="st-row">
-                  <div class="st-label"><label for="tn-compact_at">Shorten older messages at</label><small>How full the context gets before the model gets a summary of the oldest messages. You still see all of them. Cloud models count as reading 250,000 tokens at most, because each message is paid for by its length.</small></div>
-                  <div class="st-range"><input id="tn-compact_at" type="range" min="20" max="95" step="5" data-tune="compact_at" /><output id="tnCompactVal" for="tn-compact_at">60%</output></div>
+                  <div class="st-label"><label for="tn-compact_at">Shorten older messages at</label><small>How full the context gets before the model gets a summary of the oldest messages. You still see all of them. Cloud models count as reading 200,000 tokens at most, because each message is paid for by its length.</small></div>
+                  <div class="st-range"><input id="tn-compact_at" type="range" min="20" max="95" step="5" data-tune="compact_at" /><output id="tnCompactVal" for="tn-compact_at">75%</output></div>
                 </div>
                 <div class="st-row">
                   <div class="st-label"><label for="tn-keep_recent">Recent messages kept whole</label><small>At most this many of your newest messages, with their replies, reach the model word for word. Fewer when they don't fit.</small></div>
