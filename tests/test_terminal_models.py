@@ -1367,7 +1367,7 @@ def test_no_failure_sends_somebody_in_a_terminal_to_a_page_of_the_app(capsys) ->
             "model.",
         ),
         (
-            "notes is switched off. Settings > Tools > MCP servers has its switch.",
+            "notes is switched off. Settings > Connections has its switch.",
             'notes is switched off. To use it, take "enabled": false or "disabled": true out of '
             "the file that /config names.",
         ),

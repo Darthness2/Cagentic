@@ -62,6 +62,7 @@
   <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h.01M11 10h.01M15 10h.01M7 14h10"/></symbol>
   <symbol id="i-database" viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="7" ry="2.5"/><path d="M5 6v6c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5V6M5 12v6c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5v-6"/></symbol>
   <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8v.01"/></symbol>
+  <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4"/></symbol>
   <symbol id="i-chat" viewBox="0 0 24 24"><path d="M5 5h14v10H10l-5 4z"/></symbol>
   <symbol id="i-mark" viewBox="0 0 24 24"><path d="M20.36 12.36A8.37 8.37 0 0 0 15.86 4.58M12.36 3.64A8.37 8.37 0 0 0 4.58 8.14M3.64 11.64A8.37 8.37 0 0 0 8.14 19.42M11.64 20.36A8.37 8.37 0 0 0 19.42 15.86"/></symbol>
 </defs></svg>
@@ -98,6 +99,10 @@
       <svg class="ico" aria-hidden="true"><use href="#i-cube"/></svg>
       <span>Models</span>
       <span id="sidebarPullBadge" class="sidebar-pull-badge hidden" aria-hidden="true"></span>
+    </button>
+    <button id="sidebarConnectionsBtn" class="sidebar-utility" type="button">
+      <svg class="ico" aria-hidden="true"><use href="#i-plug"/></svg>
+      <span>Connections</span>
     </button>
     <button id="sidebarSettingsBtn" class="sidebar-utility" type="button">
       <svg class="ico" aria-hidden="true"><use href="#i-settings"/></svg>
@@ -297,6 +302,7 @@
         <button class="st-tab" type="button" role="tab" id="stTab-models" data-pane="models" aria-controls="stPane-models"><svg class="ico" aria-hidden="true"><use href="#i-cube"/></svg><span>Models</span></button>
         <button class="st-tab" type="button" role="tab" id="stTab-tuning" data-pane="tuning" aria-controls="stPane-tuning"><svg class="ico" aria-hidden="true"><use href="#i-gauge"/></svg><span>Tuning</span></button>
         <button class="st-tab" type="button" role="tab" id="stTab-tools" data-pane="tools" aria-controls="stPane-tools"><svg class="ico" aria-hidden="true"><use href="#i-tool"/></svg><span>Tools</span></button>
+        <button class="st-tab" type="button" role="tab" id="stTab-connections" data-pane="connections" aria-controls="stPane-connections"><svg class="ico" aria-hidden="true"><use href="#i-plug"/></svg><span>Connections</span></button>
         <button class="st-tab" type="button" role="tab" id="stTab-voice" data-pane="voice" aria-controls="stPane-voice"><svg class="ico" aria-hidden="true"><use href="#i-volume"/></svg><span>Voice</span></button>
         <button class="st-tab" type="button" role="tab" id="stTab-notifications" data-pane="notifications" aria-controls="stPane-notifications"><svg class="ico" aria-hidden="true"><use href="#i-bell"/></svg><span>Notifications</span></button>
         <button class="st-tab" type="button" role="tab" id="stTab-devices" data-pane="devices" aria-controls="stPane-devices"><svg class="ico" aria-hidden="true"><use href="#i-devices"/></svg><span>Devices</span></button>
@@ -678,6 +684,19 @@
             <div class="st-fold-in"><div class="st-group" id="stToolGroupsMore" role="group" aria-labelledby="stToolsTitle"></div></div>
           </details>
           <p class="st-note">Fewer tools leave more room for the chat, which matters most with small local models.</p>
+        </section>
+
+        <section class="st-pane" id="stPane-connections" role="tabpanel" aria-labelledby="stTab-connections" data-pane="connections" hidden>
+          <p class="st-note" id="svNote">Connect a service once, then ask for what is in it: “What does my Notion say about the trip?” Cagentic looks things up there by itself, and asks you before it changes anything.</p>
+          <div class="sv-grid" id="svGrid" role="list" aria-label="Services"></div>
+          <details class="st-fold" id="svTokenFold">
+            <summary><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg>GitHub with an access token</summary>
+            <div class="st-fold-in"><div class="st-group"><div class="st-needs sv-box" id="svGithub"></div></div></div>
+          </details>
+          <details class="st-fold" id="svOwnFold">
+            <summary><svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg>Another MCP server</summary>
+            <div class="st-fold-in"><div class="st-group"><div class="st-needs sv-box" id="svOwn"></div></div></div>
+          </details>
         </section>
 
         <section class="st-pane" id="stPane-voice" role="tabpanel" aria-labelledby="stTab-voice" data-pane="voice" hidden>

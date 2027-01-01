@@ -24,10 +24,12 @@ from typing import Any, Callable, Generator, Iterable, Iterator, Literal, NamedT
 
 from . import (
     calls_in_words,
+    connected_tools,
     hang_up,
     hooks,
     known_folders,
     learn,
+    mcp_catalog,
     mcp_config,
     permissions,
     reasoning,
@@ -41,8 +43,9 @@ from . import (
 )
 from .background import BackgroundExecutor
 from .background import message as background_message
-from .calls_in_words import in_code, is_tool
+from .calls_in_words import in_code
 from .config import set_model_capability
+from .mcp_text import tool_in_words
 from .ollama_client import (
     OllamaClient,
     OllamaError,
@@ -94,6 +97,7 @@ from .tools import (
     call_problem,
     canonical_name,
     dispatch,
+    is_builtin,
     shell_goes_on,
     tidy_arguments,
 )
@@ -559,7 +563,7 @@ def _tidy_calls(message: dict) -> dict:
 
 def _cannot_run(name: str, args: dict) -> str:
     """Why this call can't be run whatever the permissions say, or ""."""
-    if not is_tool(name):
+    if not is_builtin(name):
         # Said as what it is. It used to come back as "permission denied", which reads as if
         # the person had refused a tool that doesn't exist.
         return dispatch(name, {}, None)  # type: ignore[arg-type]
@@ -600,7 +604,9 @@ def _summarize_args(name: str, args: dict) -> str:
         # Without its time: the approval shows that in full, and the result as it was understood.
         return str(args.get("text", ""))[:60]
     if name == "mcp_call":
-        return f"{args.get('server', '?')}/{args.get('tool', '?')}"
+        return tool_in_words(str(args.get("server") or "?"), str(args.get("tool") or "?"))
+    if name == "mcp_connect":
+        return mcp_catalog.named(str(args.get("service") or ""))
     if name in ("web_fetch", "web_search"):
         part = args.get("part")
         return str(args.get("url") or args.get("query") or "") + (
@@ -804,7 +810,7 @@ _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
     # MCP
     (
         "mcp",
-        "- **MCP**{servers}",
+        "- **Other services**{servers}",
     ),
     # Browser
     (
@@ -949,20 +955,32 @@ def _coding_section(groups: set[str]) -> str:
     return _CODING_WORKFLOW if {"files", "coding"} & groups else ""
 
 
-def _about_servers(names: list[str], user_name: str) -> str:
-    """What the prompt says about MCP. It named Notion and Slack to everybody, and a model that
-    believed it went looking for them, or promised them."""
-    if names:
+def _about_servers(names: list[str], user_name: str, offered: connected_tools.Offer) -> str:
+    """What the prompt says about other services. It named Notion and Slack to everybody, and a
+    model that believed it went looking for them, or promised them."""
+    if not names:
         return (
-            " (mcp_list_tools, mcp_call, mcp_list_resources, mcp_read_resource): other\n"
-            f"  services, each behind a server. Set up: {', '.join(names)}. For something\n"
-            "  one of them can do, see with mcp_list_tools what it takes, then use mcp_call."
+            f" (mcp_connect): Notion, Linear and the like. None is set up. When {user_name}\n"
+            "  wants something from one, call mcp_connect: it opens the page to sign in on. What\n"
+            "  it doesn't know can be added in Settings > Connections (/mcp in the terminal).\n"
+            "  Until a service is connected, never say that you can reach it or have looked there."
         )
-    return (
-        f": other services, each behind a server. None is set up. If {user_name}\n  asks for one, "
-        "such as Notion or Slack, say that it can be added (Settings >\n  Tools > MCP servers in "
-        "the app, /mcp in the terminal)."
-    )
+    told = {server for server, _ in offered.names.values()}
+    out = f": what {user_name} has in other services. Set up: {', '.join(names)}."
+    if told:
+        first = next(iter(offered.names))
+        out += (
+            f"\n  Their tools begin with the name of the service ({first}). Use them on your own"
+            f"\n  when {user_name} asks about something that is kept there, one after the other until"
+            "\n  you have what it takes: search, open what you found, then answer or change it."
+        )
+    if not offered.complete:
+        more = f"More than you see: {', '.join(sorted(told))}. " if told else ""
+        out += (
+            f"\n  {more}For something one of them can do, see with mcp_list_tools what it takes,"
+            "\n  then use mcp_call."
+        )
+    return f"{out}\n  mcp_connect connects another one."
 
 
 def _about_accounts() -> str:
@@ -1021,7 +1039,7 @@ _ABILITIES: tuple[tuple[str, str], ...] = (
     ("browser", "using their Chrome browser"),
     ("git", "working with Git"),
     ("github", "reading and opening issues, pull requests and files on GitHub"),
-    ("mcp", "reaching other services (Notion, Google Drive, Slack, …) through MCP"),
+    ("mcp", "connecting other services (Notion, GitHub, Linear, …)"),
 )
 
 
@@ -1032,7 +1050,9 @@ def _not_available(groups: set[str], chosen: set[str], window: int, user_name: s
     so "remind me at five" got a cheerful yes and no reminder.
     """
     out = ""
-    if off := [what for group, what in _ABILITIES if group not in chosen]:
+    # GitHub is switched on by connecting it, and the model can offer that by itself.
+    by_itself = {"github"} if "mcp" in groups else set()
+    if off := [what for group, what in _ABILITIES if group not in chosen | by_itself]:
         out += (
             f"\n- Switched off right now: {', '.join(off)}. If {user_name} asks for\n"
             "  one of these, say that it can be switched on (Settings > Tools in the app,\n"
@@ -1082,7 +1102,10 @@ def idle_tools(state: AppState, config: dict | None) -> set[str]:
     """
     idle: set[str] = set()
     if not _servers(state, config):
-        idle.update(TOOL_GROUPS["mcp"])
+        idle.update(set(TOOL_GROUPS["mcp"]) - {"mcp_connect"})
+    elif have := getattr(state.mcp, "have", None):
+        idle.update(() if have("prompts") else connected_tools.PROMPTS)
+        idle.update(() if have("resources") else connected_tools.RESOURCES)
     folder = state.workspace
     if not any((place / ".git").exists() for place in (folder, *folder.parents)):
         idle.update(TOOL_GROUPS["git"])
@@ -1234,12 +1257,14 @@ def fetch_system_prompt_parts(
     groups: set[str] | None = None,
     window: int = 0,
     settle: Callable[[str, dict[str, str], str], str] = lambda _what, _items, text: text,
+    offered: connected_tools.Offer = connected_tools.NOTHING,
 ) -> str:
     """Assemble the personal-assistant system prompt.
 
     `groups` are the tool groups the model is given, when its *window* is too small for all
     of the chosen ones. `settle` decides whether a section that grows in the background is
-    written anew; see `QueryEngine._as_the_chat_began`.
+    written anew; see `QueryEngine._as_the_chat_began`. `offered` are the tools of connected
+    services that the model is given.
     """
     from .providers import parse_model
     from .tools import shell_description
@@ -1264,7 +1289,9 @@ def fetch_system_prompt_parts(
     named = _model_in_words(model_name)
     servers, idle = _servers(state, config), idle_tools(state, config)
     can = [
-        what
+        f"working in the services {user_name} has connected ({', '.join(servers)})"
+        if group == "mcp" and servers
+        else what
         for group, what in _ABILITIES
         if group in groups and not idle.issuperset(TOOL_GROUPS[group])
     ]
@@ -1272,7 +1299,8 @@ def fetch_system_prompt_parts(
     abilities = ", ".join(can[:-1]) + (", and " if can[1:] else "") + can[-1]
     tool_sections = ""
     if groups and state.tools_enabled:
-        sections = _tool_sections(groups, user_name, _about_servers(servers, user_name), idle)
+        services = _about_servers(servers, user_name, offered)
+        sections = _tool_sections(groups, user_name, services, idle)
         tool_sections = f"Tools you have:\n{sections}\n"
     look_up = ""
     if "web" in groups and state.tools_enabled:
@@ -2248,10 +2276,37 @@ class QueryEngine:
         allowlist = getattr(self.state, "tool_allowlist", None)
         if allowlist is not None:
             schemas = [s for s in schemas if ((s.get("function") or {}).get("name")) in allowlist]
+        connected = self._connected()
         unused = idle_tools(self.state, self.config)
         if not getattr(self.state, "panels_enabled", True):
             unused |= _PANEL_TOOLS
-        return [s for s in schemas if ((s.get("function") or {}).get("name")) not in unused]
+        if connected.complete:
+            unused |= connected_tools.GENERAL
+        schemas = [s for s in schemas if ((s.get("function") or {}).get("name")) not in unused]
+        return schemas + connected.schemas
+
+    def _connected(self) -> connected_tools.Offer:
+        """The tools of connected services that the model gets as its own."""
+        from .providers import parse_model
+
+        allowlist = getattr(self.state, "tool_allowlist", None)
+        servers = _servers(self.state, self.config)
+        if (
+            not servers
+            or "mcp" not in self.tool_groups()
+            or (allowlist is not None and "mcp_call" not in allowlist)
+        ):
+            return connected_tools.NOTHING
+        if self.state.mcp is None:
+            from .mcp_client import MCPManager
+
+            self.state.update(mcp=MCPManager(self.config or {}))
+        provider, name = parse_model(self._spec)
+        local = self.own_server() or (provider in ("ollama", "magnitude") and not passes_on(name))
+        room = connected_tools.room(self.context_window(ask=False), local)
+        offer = connected_tools.offer(self.state.mcp, servers, room)
+        calls_in_words.CONNECTED.update(offer.names)
+        return offer
 
     def _tool_schema_tokens(self) -> int:
         """What the enabled tool definitions add to every request.
@@ -2519,8 +2574,10 @@ class QueryEngine:
             with contextlib.suppress(OSError):
                 stat = path.stat()
                 files.append((path, stat.st_mtime_ns, stat.st_size))
+        groups, connected = self.tool_groups(), self._connected()
         usable = _servers(self.state, self.config), idle_tools(self.state, self.config)
-        return _today(), self._spec, self.state.tools_enabled, self.tool_groups(), usable, files
+        told = list(connected.names), connected.complete
+        return _today(), self._spec, self.state.tools_enabled, groups, usable, told, files
 
     def instructions(self) -> list[Instructions]:
         """The files of instructions this chat goes by, as far as the model has room for them."""
@@ -2555,6 +2612,7 @@ class QueryEngine:
                 groups=self.tool_groups(),
                 window=window,
                 settle=self._as_the_chat_began,
+                offered=self._connected(),
             )
         if self.project_system_prompt:
             prompt += "\n\n=== PROJECT INSTRUCTIONS ===\n" + self.project_system_prompt
@@ -3481,6 +3539,7 @@ class QueryEngine:
         insists = getattr(self.client, "wants_old_thoughts", None)
         old = insists is not None and insists(self.model)
         messages = normalize_messages_for_api(messages, self.model, old_thoughts=old)
+        messages = connected_tools.as_called(messages, self._connected().names)
         if any(m.get("images") for m in messages) and self.sees_pictures() is False:
             # Ollama drops the picture without a word, and the model describes one it never saw.
             for m in messages:
@@ -3617,11 +3676,12 @@ class QueryEngine:
         """
         name, args = function["name"], function["arguments"]
         find = getattr(self.state.mcp, "find_tool", None)
-        if find is None or is_tool(name) or isinstance(args, written_calls.Unreadable):
+        if find is None or is_builtin(name):
             return
-        if found := find(name):
+        if found := self._connected().names.get(name) or find(name):
             function["name"] = "mcp_call"
-            function["arguments"] = {"server": found[0], "tool": found[1], "arguments": args}
+            if not isinstance(args, written_calls.Unreadable):
+                function["arguments"] = {"server": found[0], "tool": found[1], "arguments": args}
 
     def _check_loop(self, name: str, args: dict) -> bool:
         key = (name, json.dumps(args, sort_keys=True, default=str))

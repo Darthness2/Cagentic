@@ -1185,7 +1185,7 @@ def test_malformed_nested_config_does_not_break_command_surfaces(tmp_path, monke
     assert client.num_ctx == 32768  # automatic, as in a new install
     gateway = _gateway(tmp_path, monkeypatch, client=_CommandClient(), cfg=cfg)
     assert gateway.handle_cmd("diag")["ok"] is True
-    assert gateway.handle_cmd("mcp") == {"ok": True, "text": "no MCP servers configured"}
+    assert "Settings > Connections" in gateway.handle_cmd("mcp")["text"]
 
 
 def test_failed_browser_command_can_be_retried(tmp_path, monkeypatch):

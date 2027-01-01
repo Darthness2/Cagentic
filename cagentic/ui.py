@@ -1002,7 +1002,7 @@ _HERE: list[tuple[str, str]] = [
     ("Another Cagentic, such as one in a terminal,", "The app, or another terminal,"),
     ("Delete it under Installed", "The app deletes it, under Models"),
     (
-        "Settings > Tools > MCP servers has its switch",
+        "Settings > Connections has its switch",
         'To use it, take "enabled": false or "disabled": true out of the file that /config names',
     ),
 ]

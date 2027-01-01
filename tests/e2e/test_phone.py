@@ -53,6 +53,11 @@ def test_a_phone_pairs_chats_and_is_removed(gw, pg, monkeypatch):  # noqa: F811
     phone.evaluate("api('/api/accounts',{}).catch(()=>{})")
     phone.wait_for_timeout(500)
     assert not phone.is_visible("text=isn’t paired with your computer")
+    # Signing in to a service opens a page on the computer, so a phone isn't offered what is refused.
+    phone.evaluate("stSelectPane('connections')")
+    phone.wait_for_selector("#svNote:has-text('on the computer itself')")
+    phone.wait_for_selector(".sv-card:has-text('Notion')")
+    assert phone.locator("#stPane-connections .sv-acts button:visible").count() == 0
     phone.reload()  # it stays signed in
     phone.wait_for_selector("#input:enabled")
 

@@ -2,9 +2,9 @@
 
 For an agent (or a person) who has never seen this project and should start working now.
 
-**Current as of 0.7.1.2** (2026-12-31). Everything under [Where it stands](#where-it-stands) is
+**Current as of 0.8.1** (2027-01-01). Everything under [Where it stands](#where-it-stands) is
 rewritten with every release; a test fails when the version here isn't the one being released.
-What changed after that is in `git log v0.7.1.2..origin/main` and the open pull requests.
+What changed after that is in `git log v0.8.1..origin/main` and the open pull requests.
 
 ## Start here
 
@@ -77,25 +77,36 @@ Mete owns the project. These are settled; don't reopen or work around them witho
 
 ## Where it stands
 
-### What 0.7.1.2 changed
+### What 0.8.1 changed
 
-What Mete ran into on the day of 0.7.1.1. What changes how you should work here:
+Mete asked to open Cagentic in a phone's browser over Tailscale, to switch between computers there,
+and that reasoning stays folded the way it was left. What changes how you should work here:
 
-- The arrows between versions of a reply stand under its words, or under the line that says how it
-  ended when it has none (`versionsOfReply` in `app.js`).
-- Whether a chat still needs a name is read from its title (`Gateway._still_unnamed`), and it is
-  asked for after up to `NAME_TRIES` replies. In a prompt for a name, what to do comes last.
-- Some models answer inside their thoughts and stop there (Marlin 9B): `reasoning.answer_in`. Muse
-  Glimmer 1.5 can't be kept from thinking, only told to think little (`goes_by_strength` in
-  `ollama_client.py`).
-- The context length on the Tuning page is the chosen model's own. Magnitude's models take only the
-  sizes Magnitude offers (`Engine.context_sizes`, `set_context`), one kept for each model.
+- The page also runs on a phone (`IS_REMOTE` in `app.js`), signed in with a key of its own. Anything that
+  opens a window or a file, starts a program or takes a password works on the computer only
+  (`_from_this_screen`), so the page has to say that on a phone and not offer a button that is refused.
+- There is a second listener, on the Tailscale address (`tailnet.py`). Who may come in there is
+  decided by the address that was called, never by the caller's word: read the paragraph on it in
+  [CLAUDE.md](CLAUDE.md) before you touch a check on Host or Origin.
+- `tests/e2e/test_phone.py` goes the whole way at the size of a phone. 127.0.0.2 stands in for the
+  Tailscale address; a Mac has it only after `sudo ifconfig lo0 alias 127.0.0.2`.
+
+From 0.8.0, and still good to know:
+
+- Services are connected on Settings > Connections. Read "Connected services (MCP)" in CLAUDE.md
+  first. One goes into `mcp_catalog.py` only when a program nobody registered can sign in there.
+  Lookups run without asking and changes ask every time; the agent chose that, not Mete.
+- With an 8K context, instructions and tools together have to stay under 4,096 tokens, and two tests are
+  close to that. GitHub's Linux machines count about 110 more than others do.
+- A small model follows a hint at the end of a tool's answer, not the same words in the
+  instructions (`mcp_text.next_step`).
 
 The whole list is in [CHANGELOG.md](CHANGELOG.md).
 
 ### Under way
 
-Nothing. The hunts are over, and Mete asked to stop there: don't start another round unasked.
+Nothing. The bug hunts of December are over, and Mete asked to stop there: don't start another round
+unasked.
 
 ### Next
 
@@ -103,11 +114,17 @@ Nothing. The hunts are over, and Mete asked to stop there: don't start another r
   old app is in the history (`git checkout 2378967 -- iOS`).
 - With it comes TLS for phones on the same network; until then the app doesn't offer LAN access
   (`gateway.LAN_PAUSED`). A phone's browser gets in over Tailscale (`tailnet.py`).
+- Google Drive, Gmail, Slack and Figma can't be connected with one click, and GitHub not through its
+  own sign-in page: each wants Cagentic registered with them, which only Mete can do.
 
 ### Never tried for real
 
 The tests can't show these, so don't call them working, and say so if you get to try one:
 
+- The phone page with a real Tailscale, a real phone, and Windows' question about the firewall.
+  A second computer in the switcher was a stand-in, too.
+- Signing in at a real service (Notion and the others). What each says about its sign-in was read,
+  except for Jira's, and a stand-in does the rest. Taking GitHub's account from Git on Windows.
 - Speeds and "Runs well" on a real graphics card: checked against made-up hardware. Mete uses the
   app on one, and what is known from there is what Mete reported.
 - Magnitude's own versions on a graphics card, and whether they are faster. An EQ2 file has
@@ -115,8 +132,8 @@ The tests can't show these, so don't call them working, and say so if you get to
 - Voice input inside the app's own window on Windows, and most of the app on a real Mac.
 - Real OpenAI and Anthropic keys, mailboxes and calendars; Excel; a real OneDrive.
 - Changing the context length of a large Magnitude model: tried with a 350M model on a processor.
-- The in-app update from one four-part version to the next (0.7.1.1 to 0.7.1.2). The comparison of
-  versions is tested; pressing the button isn't.
+- The in-app update from a four-part version (0.7.1.2) to this one. The comparison of versions is
+  tested; pressing the button isn't.
 
 ### Known and not fixed
 

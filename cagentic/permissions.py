@@ -751,7 +751,7 @@ def asks_every_time(name: str, args: dict, state: AppState) -> bool:
     hook to git's own config, and never having to ask again. The same goes for
     approving a plan: the next plan is a different one.
     """
-    if name == "exit_plan_mode":
+    if name in ("exit_plan_mode", "mcp_connect"):  # each service is another question
         return True
     if name == "config_set":
         return str(args.get("key") or "").strip() == "yolo"
@@ -919,7 +919,8 @@ def can_use_tool(
     # neither a project's allow rule nor an "always" from earlier in the session
     # may quietly override it.
     if getattr(state, "plan_mode", False) and name != "exit_plan_mode":
-        if name not in READ_ONLY and name not in PLAN_MODE_EXTRAS:
+        looks = name == "mcp_call" and _only_looks(args, state, messages)
+        if name not in READ_ONLY and name not in PLAN_MODE_EXTRAS and not looks:
             return False, PLAN_MODE
     # exit_plan_mode deliberately falls through to the resolver rather than
     # being waved past here. Leaving plan mode is the moment the agent stops
@@ -946,6 +947,8 @@ def can_use_tool(
         return True, "read-only tool"
     # With "ask for everything" a helper says itself that it can't be sent (`why_no_helper`). A
     # question came first, and a yes to it changed nothing.
+    if name == "mcp_call" and not ask_all and _only_looks(args, state, messages):
+        return True, "looks something up in a connected service"
     if name in OWN_BOOKKEEPING and (not ask_all or name in HELPERS):
         return True, "the model's own bookkeeping"
 
@@ -995,6 +998,26 @@ def can_use_tool(
     if answer == "unanswered":
         return False, NOBODY_TO_ASK if state.unattended else NOT_ANSWERED
     return False, USER_DENIED
+
+
+_ADDRESS_IN_IT = re.compile(r"https?://[^\s\"'<>]+", re.I)
+
+
+def _only_looks(args: dict, state: AppState, messages: list | None) -> bool:
+    """Whether a call to a connected service only looks something up there, and so isn't asked.
+
+    Every search in one's own Notion was a question, five of them for one answer, and "always" for
+    all of Notion was the way out, deleting included. The service itself says which of its tools
+    change nothing. That is believed of those we know, at their own address (see `mcp_catalog`).
+
+    Not when there is a web address in it that the model made up: a tool that opens pages would
+    carry what was read out of the computer, as web_fetch would.
+    """
+    looks = getattr(state.mcp, "only_looks", None)
+    if looks is None or not looks(str(args.get("server") or ""), str(args.get("tool") or "")):
+        return False
+    said = json.dumps(args.get("arguments") or {}, ensure_ascii=False, default=str)
+    return not any(fetch_is_novel({"url": url}, messages) for url in _ADDRESS_IN_IT.findall(said))
 
 
 def runs_unasked(name: str, state: AppState) -> bool:
@@ -1206,6 +1229,19 @@ def _mcp_request(args: dict, state: AppState | None) -> str:
     return "\n".join(lines)
 
 
+def _connect_request(args: dict) -> str:
+    from . import mcp_catalog
+
+    service = mcp_catalog.find(str(args.get("service") or ""))
+    if service is None:
+        return str(args.get("service") or "")
+    if service.id == "github":
+        return "GitHub\nCagentic will use the account that Git on this computer is signed in to."
+    return (
+        f"{service.name}\nIts sign-in page opens in your browser. You decide there what to allow."
+    )
+
+
 def _lines(items: Iterable[tuple[str, Any]]) -> list[str]:
     lines = []
     for key, value in items:
@@ -1237,6 +1273,8 @@ def describe_request(name: str, args: dict, state: AppState | None = None) -> st
         text = str(args.get("plan") or "")
     elif name == "mcp_call":
         text = _mcp_request(args, state)
+    elif name == "mcp_connect":
+        text = _connect_request(args)
     elif name == "github_api":
         from .github import in_words
 
