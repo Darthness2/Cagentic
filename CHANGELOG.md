@@ -54,6 +54,13 @@ publishes a release.
   with some, very little with others. Windows and Mac, with Ollama's own app.
 - **The model gets its head start on your next message more reliably.** A local model reads the chat while
   you type. On a busy computer that was sometimes skipped right after a reply, and the next answer began later.
+- **A phone no longer calls your PC a Mac.** "For this Mac" in the Models window came from the iPhone
+  itself, whichever computer it was connected to. It now comes from the computer.
+- **The phone names the computer you are on**: under the model at the top once you have more than one,
+  in Models and Settings, and when it asks before something is deleted.
+- Switching says that the other computer is being opened, and that you are still on this one until then.
+- A Mac goes by the name in its settings. It used the one the network gave it, which can be another
+  computer's.
 
 ## 0.8.1.2 — 2027-01-01
 

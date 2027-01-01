@@ -361,6 +361,7 @@ input[type=search], ::-webkit-search-decoration { -webkit-appearance: none; appe
 .model-control { position: relative; min-width: 0; }
 .model-switch:hover { background: var(--surface-2); color: var(--text); }
 .ms-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: min(34ch, 26vw); }
+.ms-where { display: none; }
 .ms-dot {
   width: 6px; height: 6px; border-radius: var(--r-pill);
   background: var(--ok); flex: none;
@@ -3658,6 +3659,13 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
   }
   .model-switch { padding-inline: var(--s-1); }
   .ms-name { font-size: 16px; font-weight: 600; }
+  /* Which computer this is, under the model, for somebody who has more than one. */
+  .ms-where:not(:empty) {
+    display: block; position: absolute; left: var(--s-1); right: 0; bottom: 3px; overflow: hidden;
+    color: var(--text-dim); font-size: 12px; font-weight: 400; line-height: 14px; text-align: left;
+    text-overflow: ellipsis; white-space: nowrap;
+  }
+  .model-switch:has(.ms-where:not(:empty)) { padding-bottom: 14px; }
   .ms-state { font-size: 13px; }
   #app:not(.empty-chat) .hdr-right #newMissionBtn { display: inline-flex; }
 

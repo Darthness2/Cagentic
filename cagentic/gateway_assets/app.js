@@ -63,6 +63,7 @@ let state = {
 // ---- KEYS ---------------------------------------------------------------------
 // One way to write a shortcut, wherever it stands: "Ctrl Shift O", and "⌘ ⇧ O" on a Mac. The
 // sidebar said "Ctrl Shift O", its tooltip "Ctrl+Shift+O", and a menu on a Mac had a third order.
+// The device this page is on, for its keys. What the computer is that answers says `theComputer`.
 const IS_MAC=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent||'');
 const KEY_NAMES=IS_MAC?{Mod:'\u2318',Shift:'\u21e7',Alt:'\u2325',Ctrl:'\u2303'}:{Mod:'Ctrl'};
 function keyList(combo){ return combo.split(' ').map(k=>KEY_NAMES[k]||k); }
@@ -2083,7 +2084,7 @@ async function reconcileCurrent(message){
   try{
     const b=await api(forChat('/api/bootstrap',shown)), current=requireCurrent(b);
     if(shown.chat!==state.currentId) return false;   // left meanwhile
-    state.chats=b.chats||[]; state.projects=b.projects||[];
+    state.chats=b.chats||[]; state.projects=b.projects||[]; setComputer(b.computer);
     if(_saidGone){ _saidGone=null; setBootReady(true); }
     hush(); setCurrent(current); renderSessions(); setConnectionState('online');
     const last=(current.messages||[]).at(-1);
@@ -2094,7 +2095,7 @@ async function reconcileCurrent(message){
     // "Cagentic was restarted" and, below it, "Cagentic isn't responding".
     if(_saidRestarted) return false;
     if(!_saidGone?.isConnected) _saidGone=addNote(IS_REMOTE?'Your computer isn\u2019t answering. Check that it is awake with Cagentic open, and that Tailscale is on here.':'Cagentic isn\u2019t responding. Open the app again, then reload this page.',{bad:true,
-      actions:[{label:'Reload',run:()=>location.reload()},...otherComputers().map(c=>({label:'Open '+c.name,keep:true,run:()=>{ location.href=c.url; }}))]});
+      actions:[{label:'Reload',run:()=>location.reload()},...otherComputers().map(c=>({label:'Open '+c.name,keep:true,run:()=>goToComputer(c.url,c.name)}))]});
     if(!mem.failed) mem.failed=1;   // from now on it is asked every few seconds
     clearTimeout(mem.timer); mem.timer=setTimeout(memPoll,memEvery());
     return false;
@@ -3884,7 +3885,8 @@ let _confirmCb=null;
 // "Delete chat?" / "Delete chat", not "Confirm" / "Delete".
 function showConfirm(msg,cb,opts={}){
   _confirmCb=cb;
-  $('#confirmMsg').textContent=msg;
+  // "This computer" is the phone to somebody who holds one.
+  $('#confirmMsg').textContent=IS_REMOTE&&theComputer.name?msg.replace(/\bthis computer\b/g,()=>theComputer.name):msg;
   $('#confirmTitle').textContent=opts.title||'Are you sure?';
   const ok=$('#confirmOk'); ok.textContent=opts.ok||'Delete';
   ok.className=opts.danger===false?'btn-primary':'btn-danger';
@@ -3945,7 +3947,22 @@ function showCtx(e,chatId){
    address, so nothing of one (a chat, a draft, a reply on its way) can end up in the other. The list
    is the computer's; the last one is kept here for when this computer doesn't answer. */
 const COMPUTERS_KEY='cagentic_computers';
-let _computers=null;
+let _computers=null, theComputer={name:'',system:''};
+// The computer that answers, as it says itself. Everything that names it goes by this.
+function setComputer(computer){
+  if(!computer||!computer.name) return;
+  theComputer=computer;
+  $('#mbTabRec').textContent=computer.system==='mac'?'For this Mac':'For this PC';
+  if(!IS_REMOTE) return;
+  $('#modelsTitle').textContent='Models on '+computer.name;
+  drawComputers();
+}
+function goToComputer(url,name){
+  // Until the other one answers, this page stays as it is, and looked as if nothing had been tapped.
+  toast('Opening '+name+'\u2026 Until then you are still on '+(theComputer.name||'this one')+'.');
+  location.href=url;
+}
+function computerNow(){ return theComputer.name||(_computers&&_computers.name)||''; }
 function otherComputers(){
   if(!IS_REMOTE) return [];
   if(!_computers) try{ _computers=JSON.parse(localStorage.getItem(COMPUTERS_KEY)||'null'); }catch(e){}
@@ -3954,7 +3971,9 @@ function otherComputers(){
 function drawComputers(){
   const others=otherComputers();
   $('#computerBtn').hidden=!others.length;
-  if(others.length) $('#computerName').textContent=_computers.name;
+  $('#computerName').textContent=computerNow();
+  // In sight while you write, or a message goes to the PC that was meant for the Mac.
+  $('#msWhere').textContent=others.length?computerNow():'';
 }
 async function loadComputers(){
   if(!IS_REMOTE) return;
@@ -3970,9 +3989,11 @@ async function loadComputers(){
 function showComputers(e){
   if(_ctxToggles(e)) return;
   _ctxMode='computer'; _ctxOpen(e.currentTarget);
+  const others=otherComputers(), twice=c=>c.name===computerNow()||others.some(o=>o!==c&&o.name===c.name);
   const m=$('#ctxMenu'), tick='<svg class="ico sm ctx-tick" aria-hidden="true"><use href="#i-check"/></svg>';
-  m.innerHTML='<button class="ctx-item" type="button" role="menuitemradio" aria-checked="true" data-action="here"><span>'+esc(_computers.name)+'</span>'+tick+'</button>'+
-    otherComputers().map(c=>'<button class="ctx-item" type="button" role="menuitemradio" aria-checked="false" data-action="computer" data-url="'+esc(c.url)+'"><span>'+esc(c.name)+
+  m.innerHTML='<button class="ctx-item" type="button" role="menuitemradio" aria-checked="true" data-action="here"><span>'+esc(computerNow())+'</span>'+tick+'</button>'+
+    others.map(c=>'<button class="ctx-item" type="button" role="menuitemradio" aria-checked="false" data-action="computer" data-url="'+esc(c.url)+'" data-name="'+esc(c.name)+'"><span>'+esc(c.name)+
+      (twice(c)?' <small>'+esc(c.url.replace(/^http:\/\/|:\d+$/g,''))+'</small>':'')+
       (c.away?' <small>not answering</small>':'')+'</span>'+tick+'</button>').join('');
   m.classList.remove('hidden');
   positionCtxMenu(m,e);
@@ -4023,7 +4044,7 @@ document.addEventListener('click',e=>{
     const action=item&&item.dataset.action; if(!action) return;
     const chatId=_ctxChatId, projId=_projCtxId;
     hideCtx(true);
-    if(action==='computer'){ location.href=item.dataset.url; }
+    if(action==='computer'){ goToComputer(item.dataset.url,item.dataset.name); }
     if(action==='delete'){ confirmDeleteChat(chatId); }
     else if(action==='rename'){ startNaming('chat',chatId); }
     else if(action==='project'){ showProjectPicker(chatId); }
@@ -4994,7 +5015,7 @@ async function boot(){
     const b=await api(forChat('/api/bootstrap',shownBefore()));
     if(!b||!b.current||b.current.error||!b.settings) throw new Error((b&&b.current&&b.current.error)||'The answer from Cagentic was incomplete.');
     state.chats=b.chats||[]; state.settings=b.settings; state.projects=b.projects||[];
-    state.userName=b.user_name||''; state.commands=b.commands||[]; paintFree();
+    state.userName=b.user_name||''; state.commands=b.commands||[]; paintFree(); setComputer(b.computer);
     const vs=$('#versionSpan'); if(vs) vs.textContent=b.version||'--';
     setBootReady(true); loadComputers();
     setCurrent(b.current); takeBackUnsent(b.current); noteStandIn(b.current); renderSessions(); setConnectionState('online');
@@ -7063,7 +7084,7 @@ function stStatus(text,isErr){
 function stShowAll(all){
   const on=all&&PHONE_MEDIA.matches;
   $('.st-card').classList.toggle('all',on); $('#stBack').hidden=!!all||!PHONE_MEDIA.matches;
-  $('#stPaneTitle').textContent=on?'Settings':ST_PANES[_stPane];
+  $('#stPaneTitle').textContent=on?'Settings'+(IS_REMOTE&&theComputer.name?' on '+theComputer.name:''):ST_PANES[_stPane];
 }
 $('#stBack').onclick=()=>{ stShowAll(true); refocus($('.st-tab.active')); };
 PHONE_MEDIA.addEventListener('change',()=>stShowAll(false));
@@ -7424,7 +7445,7 @@ function stNeedsChrome(has){
   return line('Chrome isn\u2019t connected yet.')+note(has.note||'It takes an extension, which comes with Cagentic. Add it once, and it connects by itself:')+'<ol class="st-steps">'+
     '<li>Open <code>chrome://extensions</code> in Chrome, or <code>edge://extensions</code> in Edge. '+stDo('copy-page','Copy address')+'</li>'+
     '<li>Switch on \u201cDeveloper mode\u201d, and leave it on.</li>'+
-    '<li>Press \u201cLoad unpacked\u201d, '+(IS_MAC?'then \u2318 Shift G, and paste':'paste')+' this folder there, and choose it. '+stDo('copy-extension','Copy path')+'<code class="st-path">'+esc(has.folder)+'</code></li></ol>';
+    '<li>Press \u201cLoad unpacked\u201d, '+(theComputer.system==='mac'?'then \u2318 Shift G, and paste':'paste')+' this folder there, and choose it. '+stDo('copy-extension','Copy path')+'<code class="st-path">'+esc(has.folder)+'</code></li></ol>';
 }
 // Who is asked when the web is searched. What is chosen is tried at once, and what came of it
 // stands here: a key with a letter missing only showed as searches that found as little as before.
@@ -10103,7 +10124,6 @@ $('#modelsModal').addEventListener('click',e=>{ if(e.target.id==='modelsModal') 
 
 $('#sidebarModelsBtn').onclick=()=>openModels();
 $('#mmPulls').onclick=()=>openModels();
-if(IS_MAC) $('#mbTabRec').textContent='For this Mac';
 document.querySelectorAll('.mb-tab').forEach(b=>b.onclick=()=>mbSelectTab(b.dataset.tab));
 $('.mb-tabs').addEventListener('keydown',e=>{
   const tabs=[...document.querySelectorAll('.mb-tab')], at=tabs.findIndex(t=>t.dataset.tab===mb.tab);

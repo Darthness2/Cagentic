@@ -16,10 +16,13 @@ client can tell gateways apart before connecting.
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import socket
 import struct
+import subprocess
+import sys
 import threading
 
 _log = logging.getLogger("cagentic.discovery")
@@ -70,8 +73,36 @@ def _sanitize_label(value: str, fallback: str) -> str:
     return cleaned[:63] or fallback
 
 
+def system() -> str:
+    """Which kind of computer this is: "mac", "windows" or "linux"."""
+    return {"darwin": "mac", "win32": "windows"}.get(sys.platform, "linux")
+
+
+@functools.lru_cache(maxsize=1)
+def _name_of_this_mac() -> str:
+    """The name in System Settings > General > About, or "".
+
+    A Mac's host name is whatever the network it is in calls it. A router that gave it an address
+    some other computer had before can hand on that one's name, and a phone then showed the Mac
+    under the name of the PC.
+    """
+    try:
+        said = subprocess.run(
+            ["/usr/sbin/scutil", "--get", "ComputerName"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return said.stdout.decode("utf-8", "replace").strip()[:64]
+
+
 def machine_name() -> str:
     """A human-facing name for this computer, shown in the phone's list."""
+    if system() == "mac" and (name := _name_of_this_mac()):
+        return name
     # os.uname exists only on posix. Looking it up instead of calling it
     # directly keeps one spelling correct on both platforms: a bare os.uname()
     # is an attr-defined error when mypy targets Windows, and the `type: ignore`

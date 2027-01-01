@@ -636,6 +636,8 @@ cookie from `/api/pair`, then the page with the phone's own key in it; the cooki
 Where `tailscale serve --tcp` holds the port already, calls come in on 127.0.0.1 with that address as Host: that counts too.
 Another computer is another address (`/api/computers`, the sidebar's `#computerBtn`, on a phone only): it asks the
 person's own Tailscale devices for `/api/presence`, which tells the network a name and nothing more.
+What the page says about the computer comes from it (`computer` in the bootstrap, `theComputer` in `app.js`),
+never from `navigator`: that is the phone.
 `discovery.py` is a hand-rolled mDNS *responder* only (IPv4, `_cagentic._tcp.local.`)
 so a LAN client can find the gateway (it was built for the shelved iOS app, and runs only
 in LAN mode); it never browses.

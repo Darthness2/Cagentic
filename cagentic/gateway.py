@@ -5533,6 +5533,11 @@ class Gateway:
 
         return machine_name()
 
+    def this_computer(self) -> dict:
+        from .discovery import system
+
+        return {"name": self.advertised_name(), "system": system()}
+
     def lan_url(self) -> str:
         """The address a phone should use, rather than the loopback one."""
         from .discovery import local_ipv4
@@ -6565,6 +6570,9 @@ class Gateway:
         return {
             "version": __import__("cagentic").__version__,
             "user_name": self.agent.state.user_name,
+            # Which computer this is. A phone can't know: it went by its own make, and called every
+            # computer a Mac.
+            "computer": self.this_computer(),
             "model": chat.spec,
             "chats": chats,
             "current": self.current_chat(chat),
