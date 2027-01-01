@@ -823,7 +823,7 @@ _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
     # Files
     (
         "files",
-        '- **Files** (read_file, write_file, edit_file, list_dir, grep, glob): work\n  with the files in the working dir. For files elsewhere, switch to their\n  folder with set_workspace first.\n  read_file also pulls the text out of PDF, Word, Excel, PowerPoint and\n  LibreOffice files, so you can read résumés, contracts, spreadsheets and\n  slides directly. Don\'t ask the user to convert them.\n  write_file makes Word, Excel, PowerPoint and PDF files from Markdown:\n  write_file("plan.docx", "# Plan\\n…"). Needs no script or package.',
+        '- **Files** (read_file, write_file, edit_file, list_dir, grep, glob): work\n  with the files in the working dir. For files elsewhere, switch to their\n  folder with set_workspace first.\n  read_file also pulls the text out of PDF, Word, Excel, PowerPoint and\n  LibreOffice files. Don\'t ask the user to convert them.\n  write_file makes Word, Excel, PowerPoint and PDF files from Markdown:\n  write_file("plan.docx", "# Plan\\n…"). Needs no script or package.',
     ),
     # Shell
     (
