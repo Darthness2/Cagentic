@@ -186,6 +186,29 @@ def wrong_call(server: str, tools: list[dict], name: str, arguments: Any) -> str
     return ""
 
 
+_STAND_IN = re.compile(
+    r"<[\w \-]*(id|url)>|(your|insert|some|example)[_\- ][\w\- ]*(id|url)([_\- ]here)?",
+    re.IGNORECASE,
+)
+
+
+def stand_in(arguments: Any, key: str = "") -> str:
+    """An id that is only a place for one, as "your_page_id", or "".
+
+    A small model that is shown `parent: {page_id}` fills it in, needed or not. The service then
+    refuses a page that could have been made, after the person had said yes to it.
+    """
+    if isinstance(arguments, dict):
+        inside = ((value, str(name)) for name, value in arguments.items())
+    elif isinstance(arguments, list):
+        inside = ((value, key) for value in arguments)
+    else:
+        if not isinstance(arguments, str) or not key.lower().endswith(("id", "ids", "url", "urls")):
+            return ""
+        return arguments if _STAND_IN.fullmatch(arguments.strip()) else ""
+    return next((found for value, name in inside if (found := stand_in(value, name))), "")
+
+
 def as_it_takes(tool: dict, given: dict, as_type: Callable[[Any, dict], Any]) -> dict:
     """The arguments in the types the tool asks for. Models write "5" for 5, and null or nothing for
     what they leave out, and servers refuse the whole call for it."""

@@ -3012,7 +3012,7 @@ def t_mcp_call(server: Any, args: dict, ctx: ToolContext) -> str:
 
 def _mcp_problem(server: Any, args: dict, ctx: ToolContext) -> str:
     """Why this server can't be asked this, by its own list of tools, or ""."""
-    from .mcp_text import wrong_call
+    from .mcp_text import stand_in, wrong_call
 
     if not (name := str(args.get("tool") or "")):
         return "missing argument 'tool': which tool? mcp_list_tools names them"
@@ -3022,6 +3022,11 @@ def _mcp_problem(server: Any, args: dict, ctx: ToolContext) -> str:
         problem = wrong_call(server.name, tools, name, args.get("arguments") or {})
         if not problem:
             break
+    if not problem and (made_up := stand_in(args.get("arguments"))):
+        problem = (
+            f"'{made_up}' is only a stand-in, nothing of that name is there. Leave it out if the "
+            "tool can do without, or look up the real one first"
+        )
     return problem
 
 

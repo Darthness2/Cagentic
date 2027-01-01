@@ -294,6 +294,18 @@ def test_looking_something_up_is_not_asked_and_changing_something_is(chat, servi
     assert not can_use_tool("mcp_call", search, chat.state, no)[0]
 
 
+def test_an_id_that_is_only_a_place_for_one_is_never_sent(chat, service):
+    """Qwen3 4B, asked for a new page: parent {"page_id": "your_page_id"}."""
+    connect(chat, service)
+    made = {"title": "Packing list", "parent": {"page_id": "your_page_id"}}
+    call = {"server": "notion", "tool": "notion-create-page", "arguments": made}
+    said = dispatch("mcp_call", call, chat.ctx)
+    assert said.startswith("ERROR") and "your_page_id" in said and not service.called
+    # Words that only look like it are the person's.
+    made = {"title": "your_page_id", "parent": {"page_id": "1f2a-77"}}
+    assert dispatch("mcp_call", {**call, "arguments": made}, chat.ctx) == "Roadmap 2027"
+
+
 def test_an_address_the_model_made_up_is_asked_about(chat, service):
     connect(chat, service)
     args = {
