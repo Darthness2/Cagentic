@@ -337,6 +337,22 @@ def test_tuning_shows_four_settings_and_keeps_the_rest_folded(gw, pg):
     sync_api.expect(pg.locator("#tn-max_steps")).to_be_focused()
 
 
+def test_the_temperature_goes_back_to_automatic(gw, pg):
+    # One number went to every model, whatever its makers say, and nothing led back to theirs.
+    pg.evaluate("openSettings('tuning')")
+    shown, back = pg.locator("#tempVal"), pg.locator("#tempAuto")
+    sync_api.expect(shown).to_contain_text("Auto")
+    sync_api.expect(back).to_be_hidden()
+    pg.focus("#setTemp")
+    pg.keyboard.press("ArrowRight")
+    sync_api.expect(back).to_be_visible()
+    until(lambda: gw.config.get("temperature") is not None)
+    back.click()
+    sync_api.expect(back).to_be_hidden()
+    sync_api.expect(shown).to_contain_text("Auto")
+    assert gw.config.get("temperature") is None
+
+
 def test_a_notice_stays_for_the_pointer_and_goes_with_a_click(pg):
     notice = pg.locator("#appToast")
     pg.evaluate("toast('Couldn\u2019t copy the chat.',true)")

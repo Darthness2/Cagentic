@@ -147,7 +147,7 @@ class TestCompactThreshold(unittest.TestCase):
         self.assertEqual(engine.compact_threshold(), int(200_000 * COMPACT_FRACTION))
 
     def test_a_long_chat_is_condensed_before_every_message_costs_dollars(self) -> None:
-        """At 60% of a million tokens, a "thanks" to Claude Opus costs three dollars. The room is
+        """At 75% of a million tokens, a "thanks" to Claude Opus costs almost four dollars. The room is
         there all the same, for a long document."""
         engine = self._engine("anthropic:claude-opus-5-6", _cfg())
         self.assertEqual(engine.compact_threshold(), 150_000)
@@ -157,13 +157,13 @@ class TestCompactThreshold(unittest.TestCase):
         cfg = _cfg()
         cfg["providers"]["openai"]["base_url"] = "http://localhost:8080/v1"
         set_model_capability(cfg, "openai:big", "context_window", 1_000_000)
-        self.assertEqual(self._engine("openai:big", cfg).compact_threshold(), 600_000)
+        self.assertEqual(self._engine("openai:big", cfg).compact_threshold(), 750_000)
 
     def test_a_window_written_down_by_hand_is_used_whole(self) -> None:
         cfg = _cfg()
         set_model_capability(cfg, "anthropic:claude-opus-5-6", "context_window", 1_000_000)
         engine = self._engine("anthropic:claude-opus-5-6", cfg)
-        self.assertEqual(engine.compact_threshold(), 600_000)
+        self.assertEqual(engine.compact_threshold(), 750_000)
 
     def test_small_local_window_compacts_below_its_own_limit(self) -> None:
         cfg = _cfg()

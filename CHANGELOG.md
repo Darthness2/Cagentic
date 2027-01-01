@@ -4,7 +4,7 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
-## Unreleased
+## 0.8.0 — 2027-01-01
 
 - **Notion, Linear, Todoist and eleven more connect with one click.** Settings has a page for it,
   Connections, and the sidebar a button that opens it. You sign in on the service's own page in your
@@ -24,6 +24,22 @@ publishes a release.
 - **It no longer says that it can reach Notion or GitHub when nothing is connected.** It offers to
   connect the service instead.
 - A service whose sign-in has run out says so, and has a button to sign in again.
+- **Cagentic talks better.** The instructions every model gets are written anew: answers as long as the
+  question needs, feelings before advice, one question back at most, nothing said twice, and no offers
+  of more help at the end. How well a model keeps to them still depends on the model.
+- **No second "I'm doing well, thanks" in one reply.** The model greeted you before a web search and
+  again after it. It is now told that what it wrote before a search is already on your screen.
+- **It knows what Cagentic can do.** It said that Cagentic is "locked to one local model". Now it knows
+  that each chat can have another one, and it is told to look up a program it doesn't know instead of
+  guessing from its name.
+- **Models no longer think at full strength about small questions.** Muse Glimmer 1.5 thinks as hard as
+  it can unless it is told otherwise, and nobody told it. With Ollama it now follows the effort you
+  chose, and Medium is what its makers call medium.
+- **The temperature is automatic.** Every model got 0.4, whatever its makers recommend. Now each gets
+  its own, and 0.6 where Ollama knows none. A number you choose goes before it, and Settings > Tuning
+  has "Back to automatic". If you had chosen exactly 0.4 yourself, choose it once more.
+- **Long chats keep more of what was said:** they are summarized when the context is 75% full, no longer
+  at 60%. Cloud models still get 150,000 tokens at most.
 
 ## 0.7.1.2 — 2026-12-31
 
