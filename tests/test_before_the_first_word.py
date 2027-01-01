@@ -1441,7 +1441,9 @@ def _start_helper(gw, ollama) -> None:
     ollama.can_work.clear()
     helper = {"name": "agent_call_async", "arguments": {"prompt": "ERRAND: read it all"}}
     ollama.tool_calls = [{"function": helper}]
-    assert Turn(gw).ends_within(5)
+    # The helper never ends before it is let, so a reply that waits for it doesn't either. Anything
+    # less is how long a busy Windows takes, which was more than five seconds.
+    assert Turn(gw).ends_within(20)
     _until(lambda: ollama.worked())
 
 
@@ -1490,7 +1492,7 @@ def test_a_helper_works_while_a_step_of_the_reply_takes_its_time(gw, ollama, mon
     _until(lambda: ollama.worked())
     assert not turn.ends_within(0)
     ollama.can_work.set()
-    assert turn.ends_within(5)
+    assert turn.ends_within(20)
 
 
 def test_a_helper_is_not_held_back_for_ever(gw, ollama, monkeypatch) -> None:
