@@ -8,9 +8,11 @@ Cagentic **remembers things about you** across sessions, keeps a persistent remi
 
 - **Remember things** — `note_write` / `note_get`: ask it to remember your dietary preferences, partner's birthday, or weekly schedule once, and it'll surface them when relevant.
 - **Reminders that survive** — `reminder_add "call mom" when="tomorrow"` — persistent, separate from per-session todos.
-- **Web search & fetch** — DuckDuckGo search, full-page fetch with optional HTML-strip for readability.
+- **Web search & fetch** — searches with DuckDuckGo and Bing, or with a service you choose (Ollama, Tavily, Brave Search, your own SearXNG), and reads pages as plain text.
+- **Deep research** — `/research <question>`, or the button in the message box: reads many pages and writes a report whose numbers lead to its sources.
 - **Files & shell** — read/edit/create files, run shell commands (each one asks for approval unless you `/yolo`).
 - **Reads PDFs & Office files** — `read_file` extracts the text of PDF, Word, Excel, PowerPoint and LibreOffice files, so you can ask Cagentic to summarize a contract, add up a spreadsheet, or review a résumé without converting anything first.
+- **Makes Word, Excel, PowerPoint & PDF files** — ask for a letter, a budget or a slide deck and get the real file, with working formulas in Excel. Nothing to install, and it works with small local models.
 - **MCP bridges** — point Cagentic at any MCP server (Notion, Google Drive, Slack,
   your own) and it can call their tools, read their resources and use their prompt
   templates. Two transports: `command` launches a local server over stdio, `url`
@@ -203,7 +205,7 @@ When you tell Cagentic something it should keep, it saves a markdown note to `~/
 
 A few special names get auto-loaded into the system prompt:
 
-- `profile`, `about-me`, or `me` — gets pulled into context automatically so the assistant knows who it's talking to without you re-introducing yourself.
+- `profile`, `about-me`, or `me` — goes along with every message, beside what Cagentic remembers by itself, so the assistant knows who it's talking to without you re-introducing yourself. A change to the file counts from the next message on, also in a chat that is open.
 
 Example:
 
@@ -353,6 +355,8 @@ A server starts when it is first needed. With `npx` or `uvx` in front, the first
 | `/login github` | save a GitHub PAT using a hidden prompt |
 | `/login openai` | save an OpenAI API key using a hidden prompt |
 | `/login anthropic` | save an Anthropic API key using a hidden prompt |
+| `/login tavily`, `/login brave` | save the key of a search service, and search with it |
+| `/set search.service ollama` | search with the Ollama account this computer is signed in with |
 | `/logout <service>` | remove a saved key |
 | `/whoami` | show authenticated GitHub user |
 | `/stream on\|off` | toggle token streaming |
@@ -644,10 +648,10 @@ Something leaves your computer only in these cases:
 | When | What is sent | To |
 |---|---|---|
 | You pick an OpenAI or Anthropic model (or another OpenAI-compatible address) | The conversation, including files and pages the assistant read for it | That provider |
-| The assistant searches the web | The search words | DuckDuckGo (Bing as a fallback) |
+| The assistant searches the web, or does deep research | The search words | DuckDuckGo (Bing as a fallback), or the search service you chose |
 | The assistant opens a page, or you load an image in a reply | An ordinary request for that address | That site |
-| You browse or download models | Your search words; the download itself | Hugging Face, Ollama; GitHub for the program that makes pictures |
-| You dictate a message, or pick a voice marked as online | What you say; the text it reads out | The speech service of your browser or system |
+| You browse or download models, or download voice chat | Your search words; the download itself | Hugging Face, Ollama; PyPI for voice chat; GitHub for the program that makes pictures |
+| You dictate a message without having downloaded voice chat, or pick a voice marked as online | What you say; the text it reads out | The speech service of your browser or system |
 | The desktop app checks for updates (on start and every 6 hours) | A request for the release list, no identifiers | GitHub |
 | You connect a calendar, email account, GitHub or an MCP server | What that connection needs | The service you connected |
 

@@ -17,8 +17,12 @@ from cagentic import (
     hardware,
     local_models,
     magnitude,
+    magnitude_verdicts,
+    model_choice,
     model_hub,
+    ollama_client,
     ollama_support,
+    picture_part,
     providers,
     pull_progress,
     pull_records,
@@ -27,7 +31,7 @@ from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 from cagentic.magnitude_client import MagnitudeClient
-from cagentic.model_memory import Answer, Latest
+from cagentic.model_memory import Answer, Latest, model_key
 from cagentic.ollama_client import ModelMissingError, OllamaClient, OllamaUnreachableError
 
 GB = 1024**3
@@ -60,6 +64,8 @@ class Engine:
         self.broken = False
         self.noted: set[str] = set()
         self.thrown_away: list[str] = []
+        self.verdicts: dict[str, dict] = {}
+        self.inspected: list[str] = []
 
     @property
     def looked(self):
@@ -72,7 +78,22 @@ class Engine:
         return Answer(1, self.rows(), None)
 
     def known_models(self):
-        return []
+        return [m for m in self.rows() if m["external"]]
+
+    def changed(self):
+        pass
+
+    def let_go(self, model):
+        self.asked.append(("stop", model))
+
+    def forget_found(self, models):
+        self.asked += [("forget", model) for model in models]
+
+    def inspect(self, repo):
+        self.inspected.append(repo)
+        if self.refuse:
+            raise self.refuse
+        return self.verdicts
 
     def picks(self):
         return self.suggested
@@ -137,6 +158,9 @@ def engine(monkeypatch, tmp_path):
     monkeypatch.setattr(magnitude, "engine", fake)
     monkeypatch.setattr(magnitude, "executable", lambda: "/opt/magnitude")
     monkeypatch.setattr(magnitude, "alive", lambda _url: fake.alive)
+    monkeypatch.setattr(magnitude_verdicts, "asking", magnitude_verdicts.Asking())
+    monkeypatch.setattr(local_models, "_gone", set())
+    monkeypatch.setattr(local_models, "TAKES_A_LOOK", 0.2)
     monkeypatch.setattr(local_models.Downloads, "ASK_EVERY", 0.01)
     monkeypatch.setattr(local_models.Downloads, "MISSING", 0.05)
     monkeypatch.setattr(local_models.Downloads, "RETRY_DELAYS", (0.01, 0.01))
@@ -1836,3 +1860,233 @@ def test_a_context_length_is_not_changed_under_a_reply(gateway, engine, monkeypa
     answer, status = gateway.set_model_context(spec, 32768)
     assert status == 409 and "reply" in answer["error"]
     assert len(engine.asked) == asked
+
+
+# -- what Magnitude itself says of a file, before a download ---------------------------
+
+
+def says(fit, streamed=False, **bytes_):
+    parts = {key: int(bytes_.get(key, 0) * GB) for key in ("gpu", "ram", "disk", "short_by")}
+    return {"fit": fit, "streamed": streamed, **parts}
+
+
+def told(gateway, repo=REPO):
+    return until(lambda: (got := gateway.hub_files(repo)) and not got["asking"] and got)
+
+
+def test_magnitudes_own_answer_takes_the_place_of_the_estimate(gateway, engine, monkeypatch):
+    files(monkeypatch)
+    runs_all(gateway)
+    with monkeypatch.context() as quiet:
+        quiet.setattr(magnitude_verdicts.asking, "about", lambda *_a: False)
+        _, middle, large = gateway.hub_files(REPO)["quants"]
+    assert large["fit"] == "slow"  # as far as we can tell
+    engine.verdicts = {
+        local_models.bare(middle["model"]): says("yes", streamed=True, gpu=12, ram=10, disk=13),
+        local_models.bare(large["model"]): says("no", short_by=7),
+    }
+    assert gateway.hub_files(REPO)["asking"]  # nobody waits for it: the page looks again
+    _, middle, large = told(gateway)["quants"]
+    assert local_models.is_big(middle["model"])
+    assert middle["fit"] == "slow" and "on the disk" in middle["fit_note"]
+    assert not local_models.is_big(large["model"]) and large["fit"] == "no"  # Ollama's again
+    # It is kept, so the next look asks nobody.
+    asked = len(engine.inspected)
+    assert not gateway.hub_files(REPO)["asking"] and len(engine.inspected) == asked
+
+
+@pytest.mark.parametrize(
+    ("said", "reckoned", "expected"),
+    [
+        (says("yes", gpu=12), "slow", "good"),  # all on the card, whatever we thought
+        (says("yes", gpu=12, ram=8), "good", "good"),
+        (says("yes", gpu=12, ram=18), "no", "slow"),  # it fits, if only just
+        (says("yes", streamed=True, gpu=12, ram=8, disk=1), "good", "good"),  # isn't felt
+        (says("yes", streamed=True, gpu=12, ram=8, disk=20), "good", "slow"),
+        (says("no", short_by=3), "good", "no"),
+        (says("checking"), "slow", "slow"),  # no answer is no verdict
+    ],
+)
+def test_what_magnitude_says_is_told_in_the_same_three_words(said, reckoned, expected):
+    judged = {"fit": reckoned, "fit_note": "ours"}
+    assert local_models.as_told(said, judged, 35 * GB, CARD)["fit"] == expected
+
+
+def test_a_no_says_how_much_is_missing():
+    note = local_models.as_told(says("no", short_by=3), {"fit": "slow"}, 35 * GB, CARD)["fit_note"]
+    assert "3.2 GB more than it can have" in note
+
+
+def test_an_answer_counts_for_this_computer_and_for_a_week(engine, monkeypatch):
+    engine.verdicts = {BIG_ID: says("no")}
+    asking = magnitude_verdicts.asking
+    assert asking.now(REPO, CARD, 5) == engine.verdicts
+    more = hardware.Hardware(ram=128 * GB, gpu="Card", vram=16 * GB)
+    assert magnitude_verdicts.known(REPO, more) == {}
+    later = time.time() + magnitude_verdicts.KEEP + 1
+    monkeypatch.setattr(magnitude_verdicts.time, "time", lambda: later)
+    assert magnitude_verdicts.known(REPO, CARD) == {}
+
+
+def test_hugging_face_is_left_alone_after_it_refused(engine):
+    # It counts per five minutes, and a page that is open asks every second or two. Downloads come
+    # from there as well.
+    engine.refuse = magnitude.MagnitudeError("429")
+    asking = magnitude_verdicts.asking
+    assert asking.now(REPO, CARD, 5) == {}
+    assert asking.about(REPO, CARD) is False
+    assert engine.inspected == [REPO]
+
+
+def test_magnitude_is_not_started_for_it_while_a_model_is_in_memory(engine):
+    engine.alive = False
+    asking = magnitude_verdicts.asking
+    assert asking.now(REPO, CARD, 5) == {} and not engine.started
+    engine.verdicts = {BIG_ID: says("yes")}
+    asking.about(REPO, CARD, lambda: True)
+    until(lambda: magnitude_verdicts.known(REPO, CARD))
+    assert engine.started == 1
+
+
+def test_an_updated_magnitude_is_asked_again(engine):
+    engine.verdicts = {BIG_ID: says("unsupported")}
+    magnitude_verdicts.asking.now(REPO, CARD, 5)
+    magnitude_verdicts.forget()
+    assert magnitude_verdicts.known(REPO, CARD) == {}
+
+
+# -- a model that is in Ollama, run by Magnitude ------------------------------------------
+
+FOUND = "local:qwen4-35b-a3b:ab12"
+TAG, TWIN = f"hf.co/{REPO}:UD-Q4_K_M", "mine:latest"
+
+
+@pytest.fixture()
+def both(gateway, engine, monkeypatch):
+    """A mixture of experts that Ollama has under two names, and Magnitude has found."""
+    here = [
+        {"name": TAG, "digest": "a", "size": 35 * GB, "details": {"family": "qwen4exp"}},
+        {"name": TWIN, "digest": "a", "size": 35 * GB, "details": {"family": "qwen4exp"}},
+        {"name": "qwen3:8b", "digest": "b", "size": 5 * GB, "details": {"family": "qwen3"}},
+    ]
+    for m in here:
+        m["modified_at"] = "2027-01-01T10:00:00Z"
+    deleted = []
+
+    def delete(_self, name):
+        deleted.append(name)
+        here[:] = [m for m in here if m["name"] != name]
+
+    def detailed(client):
+        now = {ollama_client.model_key(m["name"]): (m["name"], m["digest"]) for m in here}
+        monkeypatch.setitem(ollama_client._LISTED, client.host, now)
+        return [dict(m) for m in here]
+
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", detailed)
+    monkeypatch.setattr(OllamaClient, "list_models", lambda _self: [m["name"] for m in here])
+    monkeypatch.setattr(OllamaClient, "delete_model", delete)
+    engine.shown = [
+        row(FOUND, name=TAG, external=True, found_in="Ollama", vision=True, architecture="qwen4exp")
+    ]
+    gateway.installed_models()  # which names are one file is known from the list
+    gateway.deleted = deleted
+    return gateway
+
+
+def listed(gateway):
+    return {m["name"]: m for m in gateway.installed_models()["models"]}
+
+
+def test_a_model_of_ollamas_moves_to_magnitude_without_a_download(both, engine):
+    before = listed(both)
+    assert set(before) == {TAG, TWIN, "qwen3:8b"}
+    # A mixture of experts larger than the graphics card is what Magnitude is for.
+    assert before[TAG]["takes"] == "better" and before["qwen3:8b"]["takes"] == ""
+    result, status = both.run_with(TWIN, "magnitude")
+    spec = f"magnitude:{FOUND}"
+    assert (status, result["model"]) == (200, spec)
+    assert not [asked for asked in engine.asked if asked[0] == "pull"]
+    after = listed(both)
+    assert set(after) == {spec, "qwen3:8b"}  # one file, one row
+    assert set(after[spec]["shared"]) == {TAG, TWIN}
+    assert after[spec]["sees"] and after[spec]["modified"]
+    # The menu and the terminal have it once as well.
+    (group,) = both.model_catalog()["groups"]
+    assert [m["spec"] for m in group["models"]].count(spec) == 1 and len(group["models"]) == 2
+    models, _ = model_choice.local(both.config)
+    assert sorted(m.spec for m in models) == sorted([spec, "qwen3:8b"])
+
+
+def test_what_was_chosen_by_the_old_name_goes_on(both):
+    both.run_with(TAG, "magnitude")
+    spec = f"magnitude:{FOUND}"
+    for old in (TAG, TWIN, "mine", f"ollama:{TAG}"):
+        assert local_models.as_run(old) == spec
+    assert local_models.as_run("openai:gpt-5") == "openai:gpt-5"
+    assert local_models.as_run("qwen3:8b") == "qwen3:8b"
+    # And back: a chat that named Magnitude's goes on in Ollama.
+    result, status = both.run_with(spec, "ollama")
+    assert status == 200 and result["model"] in (TAG, TWIN)
+    assert set(listed(both)) == {TAG, TWIN, "qwen3:8b"}
+    assert local_models.as_run(spec) == result["model"] and local_models.as_run(TAG) == TAG
+
+
+def test_the_chosen_model_moves_along(both):
+    both.set_model(TWIN)
+    both.run_with(TWIN, "magnitude")
+    assert both._model_spec == both.default_model == f"magnitude:{FOUND}"
+
+
+def test_what_magnitude_cannot_run_stays_with_ollama(both, engine):
+    for found in ([], [row(FOUND, name=TAG, external=True, found_in="Ollama", fit="unsupported")]):
+        engine.shown = found
+        result, status = both.run_with(TAG, "magnitude")
+        assert status == 502 and "stays with Ollama" in result["error"]
+        assert set(listed(both)) == {TAG, TWIN, "qwen3:8b"}
+
+
+def test_a_moved_model_is_deleted_in_ollama_under_all_its_names(both, engine):
+    # `magnitude models rm` only hides a file that isn't its own: 35 GB stayed on the disk.
+    both.run_with(TAG, "magnitude")
+    _, status = both.delete_local_model(f"magnitude:{FOUND}")
+    assert status == 200 and set(both.deleted) == {TAG, TWIN}
+    assert ("stop", FOUND) in engine.asked and ("rm", FOUND) not in engine.asked
+    # Magnitude still lists it for a moment, and nobody else does.
+    assert engine.shown and set(listed(both)) == {"qwen3:8b"}
+    assert local_models.as_run(TAG) == TAG
+
+
+def test_moving_is_offered_only_where_it_can_work(both, engine, monkeypatch):
+    monkeypatch.setattr(magnitude, "executable", lambda: None)
+    assert listed(both)[TAG]["takes"] == ""  # no second program for what runs already
+    assert both.run_with("openai:gpt-5", "magnitude")[1] == 400
+    assert both.run_with(TAG, "ollama")[1] == 400
+
+
+def test_a_model_moves_also_when_magnitude_names_its_copy_without_pictures(
+    both, engine, monkeypatch
+):
+    copy = f"{picture_part.NAME}:a"
+    monkeypatch.setattr(picture_part, "_MODELS", {"here": {"a": {"name": TAG}}})
+    monkeypatch.setattr(picture_part, "name_in_memory", lambda _c, _m: copy)
+    seen = []
+
+    def drop(_client, _model):
+        seen.append({*local_models._run_by_magnitude()})
+        engine.shown[0].update(name=TAG, vision=True)
+
+    monkeypatch.setattr(picture_part, "drop", drop)
+    engine.shown[0].update(name=copy, vision=False)
+    before = listed(both)
+    assert set(before) == {TAG, TWIN, "qwen3:8b"}  # the copy is nobody's model
+    assert before[TAG]["takes"]
+    result, status = both.run_with(TAG, "magnitude")
+    assert status == 200
+    spec = f"magnitude:{FOUND}"
+    after = listed(both)[spec]
+    assert after["sees"] and set(after["shared"]) == {TAG, TWIN}
+    # No new copy was made meanwhile, nor is one later. Back in Ollama, it can be.
+    ours = {model_key(TAG), model_key(TWIN)}
+    assert seen == [ours] and local_models._run_by_magnitude() == ours
+    both.run_with(spec, "ollama")
+    assert local_models._run_by_magnitude() == set()

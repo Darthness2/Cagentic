@@ -2,9 +2,9 @@
 
 For an agent (or a person) who has never seen this project and should start working now.
 
-**Current as of 0.8.1.2** (2027-01-01). Everything under [Where it stands](#where-it-stands) is
+**Current as of 0.8.2** (2027-01-01). Everything under [Where it stands](#where-it-stands) is
 rewritten with every release; a test fails when the version here isn't the one being released.
-What changed after that is in `git log v0.8.1.2..origin/main` and the open pull requests.
+What changed after that is in `git log v0.8.2..origin/main` and the open pull requests.
 
 ## Start here
 
@@ -77,7 +77,23 @@ Mete owns the project. These are settled; don't reopen or work around them witho
 
 ## Where it stands
 
-### What 0.8.1.2 changed
+### What 0.8.2 changed
+
+Mete picked deep research, real files, voice chat and the work on Magnitude from a list the agent had made,
+and asked for the smaller context memory. How each works is the agents' choice. What changes how you
+should work here; the rest is in [CLAUDE.md](CLAUDE.md), under each name:
+
+- `write_file` makes Word, Excel, PowerPoint and PDF files out of Markdown (`made_files.py`). There is no
+  tool of its own for it, and the file's text is what was written, so read and edit it through the tools.
+- One file can be run by either engine: `local_models.as_run(spec)` says by which one now. A chat or a
+  setting may name the other, so ask it before you use a saved model name.
+- Deep research is an ordinary message that begins with `/research`. Its list of sources comes from the
+  tool and never from the model.
+- Voice chat's library is called through ctypes in processes of its own. Before raising its version,
+  compare the structures with its header.
+- How Ollama keeps the context in memory is set in its environment (`ollama_env.py`), not in our config.
+
+From 0.8.1.2:
 
 Mete asked that the app shows when Magnitude will run a model, with words like "runs well with Magnitude"
 in place of "Too big". Where "Too big" stays is the agent's choice. What changes how you should work here:
@@ -86,6 +102,15 @@ in place of "Too big". Where "Too big" stays is the agent's choice. What changes
   `local_models.fit_words` has the same words for the terminal. Change them together.
 - `local_models.with_magnitude` is the only place that says what Magnitude runs from the disk. It is an
   estimate, and what it lets through is never recommended.
+- Mete wants the context percentage in sight all the time, not under the pointer: don't hide it again on a
+  computer. That a phone has it in the chat's menu until half full is the agent's choice.
+- "Load the picture part only when needed" (`ollama.pictures_on_demand`, `picture_part.py`) was the agent's
+  idea, and Mete said yes to it for this release. That it is a switch, and off at first, is the agent's choice.
+  It makes a second entry in Ollama, `cagentic-without-pictures:…`, that names the same file. `OllamaClient`
+  hides it everywhere, so ask it for lists and never Ollama directly. Tried with the real Muse Glimmer file
+  on a processor; what it gains on a graphics card hasn't been seen yet.
+- The note `profile.md` is memory too, which Mete asked for. `notes.profile()` is the only place that finds
+  it, `engine._profile_section` says what it is, and `QueryEngine._prompt_facts` sees when it changed.
 
 From 0.8.1.1:
 
@@ -127,6 +152,9 @@ The whole list is in [CHANGELOG.md](CHANGELOG.md).
 The new iPhone app, in pull request 84. It wasn't part of this release. The bug hunts of December are over, and Mete asked to stop there: don't start another round
 unasked.
 
+Models that make pictures, for 0.8.5: Mete said yes to them on 1 January 2027. Which program and which
+models is the agent's choice (CLAUDE.md, "Pictures, a third engine").
+
 ### Next
 
 - The iPhone app (see above). The old one is in the history (`git checkout 2378967 -- iOS`).
@@ -142,18 +170,28 @@ The tests can't show these, so don't call them working, and say so if you get to
 - What 0.8.1.1 made of the phone page, on a real phone: the swipe and the room for the keyboard were
   tried in Chromium with a stand-in for the keyboard. (Pairing and chatting over a real Tailscale
   work on Mete's iPhone.) A second computer in the switcher, and Windows' question about the firewall.
+  Since 0.8.2 the phone names the computer it is on; a real Mac telling its own name hasn't been seen.
 - Signing in at a real service (Notion and the others). What each says about its sign-in was read,
   except for Jira's, and a stand-in does the rest. Taking GitHub's account from Git on Windows.
+- The four search services: their answers are made up after their documentation, as the
+  cloud has no account with any. Deep research with a real Qwen3 4B on real pages works; the report has
+  that model's mistakes.
 - Speeds and "Runs well" on a real graphics card: checked against made-up hardware. Mete uses the
   app on one, and what is known from there is what Mete reported.
 - A model that Magnitude reads partly from the disk, and how slow that is. Where "Runs slowly with
   Magnitude" ends and "Too big" begins is reckoned from what its makers published.
+- What a smaller context memory (Settings > Tuning) does for speed on a graphics card. What it frees
+  was measured on a processor.
 - Magnitude's own versions on a graphics card, and whether they are faster. An EQ2 file has
   answered on a processor only.
 - Making pictures on a real graphics card: how fast it is, and whether the chat model and the one for
   pictures take turns there without a hitch. GitHub's machines have none.
-- Voice input inside the app's own window on Windows, and most of the app on a real Mac.
-- Real OpenAI and Anthropic keys, mailboxes and calendars; Excel; a real OneDrive.
+- Voice chat with a real microphone and loudspeaker, above all whether it hears itself through the
+  speakers of a computer and interrupts itself. Dictation in the app's own window on Windows, which
+  uses the same. And most of the app on a real Mac.
+- The Word, Excel, PowerPoint and PDF files in Microsoft Office. LibreOffice opens them, and they follow
+  Office's own schemas.
+- Real OpenAI and Anthropic keys, mailboxes and calendars; a real OneDrive.
 - Changing the context length of a large Magnitude model: tried with a 350M model on a processor.
 - The in-app update from a four-part version (0.7.1.2) to this one. The comparison of versions is
   tested; pressing the button isn't.

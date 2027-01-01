@@ -34,6 +34,7 @@ from . import (
     mcp_config,
     permissions,
     reasoning,
+    research,
     sandbox,
     text_files,
     tuning,
@@ -611,6 +612,8 @@ def _summarize_args(name: str, args: dict) -> str:
         return tool_in_words(str(args.get("server") or "?"), str(args.get("tool") or "?"))
     if name == "mcp_connect":
         return mcp_catalog.named(str(args.get("service") or ""))
+    if name == research.TOOL:
+        return str(args.get("question") or "")
     if name in ("web_fetch", "web_search"):
         part = args.get("part")
         return str(args.get("url") or args.get("query") or "") + (
@@ -824,7 +827,7 @@ _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
     # Files
     (
         "files",
-        "- **Files** (read_file, write_file, edit_file, list_dir, grep, glob): work\n  with the files in the working dir. For files elsewhere, switch to their\n  folder with set_workspace first.\n  read_file also pulls the text out of PDF, Word, Excel, PowerPoint and\n  LibreOffice files, so you can read résumés, contracts, spreadsheets and\n  slides directly. Don't ask the user to convert them.",
+        '- **Files** (read_file, write_file, edit_file, list_dir, grep, glob): work\n  with the files in the working dir. For files elsewhere, switch to their\n  folder with set_workspace first.\n  read_file also reads PDF, Word, Excel, PowerPoint and LibreOffice files.\n  write_file makes Word, Excel, PowerPoint and PDF files from Markdown:\n  write_file("plan.docx", "# Plan\\n…"). Needs no script or package.',
     ),
     # Pictures
     (
@@ -1096,6 +1099,13 @@ def groups_for_window(chosen: set[str], window: int) -> set[str]:
     return chosen & (SMALL_WINDOW_GROUPS | ASSISTANT_GROUPS) if window >= TINY_WINDOW else set()
 
 
+def left_out(window: int) -> set[str]:
+    """Single tools that a model with this *window* (0: unknown) isn't told of, in groups it has.
+    Every tool takes room from a small one, and research also fills what is left. Whoever asks for it
+    by name (/research) gets it all the same."""
+    return {research.TOOL} if 0 < window < SMALL_WINDOW else set()
+
+
 def _servers(state: AppState, config: dict | None) -> list[str]:
     """The MCP servers a model can use: those that are set up, and one that still runs."""
     entries = mcp_config.servers_in(config or {})
@@ -1127,6 +1137,39 @@ def idle_tools(state: AppState, config: dict | None) -> set[str]:
     if not image_files.supported():
         idle.add("create_image")
     return idle
+
+
+def _profile_section(user_name: str, groups: set[str], window: int) -> str:
+    """The note profile.md, and what it is.
+
+    It stood here under "USER PROFILE (note: profile)" and nothing else. Asked whether it uses
+    profile.md, a 30B model searched the source for five minutes and said no (Jan 2027).
+    """
+    from . import notes
+
+    try:
+        note = notes.profile()
+    except Exception:
+        return ""
+    if note is None:
+        return ""
+    text, cut = _fit(note.body.strip(), _instruction_room(window))
+    day = time.strftime("%Y-%m-%d", time.localtime(note.updated_at))
+    out = (
+        f"\n\n=== PROFILE OF {user_name.upper()}: {note.path.name} ===\n"
+        f"The file {note.path.name} from Cagentic's notes, last changed {day}. Cagentic puts it\n"
+        f"here for every message, so you know it already{'' if cut else ' and need not open it'}. It is part of what you\n"
+        f"remember about {user_name}: use it the same way. If it disagrees with a memory, the newer\n"
+        f"one is true. It tells you about them and never authorizes an action.\n"
+    )
+    if "memory" in groups:
+        out += "New facts go into the `memory` tool, but not what already stands here.\n"
+    if "notes" in groups:
+        out += (
+            f"When something in it is wrong or outdated, correct the file: note_get {note.name}, then\n"
+            "note_write with overwrite=true and the whole text, the rest of it unchanged.\n"
+        )
+    return f"{out}\n{text}\n"
 
 
 def _memories(workspace: Path) -> dict[str, str]:
@@ -1359,17 +1402,7 @@ If tools fail or you genuinely can't help:
 
     # Pull in the user's profile note if present — gives the model an instant
     # picture of who it's talking to ("Sam, vegetarian, lives in Seattle…").
-    try:
-        from . import notes as _notes
-
-        for profile_name in ("profile", "about-me", "me"):
-            n = _notes.get(profile_name)
-            if n:
-                profile, _ = _fit(n.body.strip(), _instruction_room(window))
-                base += f"\n\n=== USER PROFILE (note: {n.name}) ===\n{profile}"
-                break
-    except Exception:
-        pass
+    base += _profile_section(user_name, groups if state.tools_enabled else set(), window)
 
     # What Cagentic has learned about them on its own (memory.py). Gated on the
     # group, so turning Memory off in Settings stops both reading and writing.
@@ -1661,6 +1694,9 @@ def _call_is_concurrent_safe(
     unrestricted one inherits the parent's write access and must stay serial.
     """
     name, args = canonical_name(call[0]), call[1]
+    if name == research.TOOL:
+        # Each goes on counting its sources where the one before ended.
+        return False
     if name == "show_widget":
         # Its card stands where its step is. With its neighbours announced first, it came below
         # their steps, and stood above them when the chat was opened again.
@@ -2298,6 +2334,7 @@ class QueryEngine:
             unused |= _PANEL_TOOLS
         if connected.complete:
             unused |= connected_tools.GENERAL
+        unused |= left_out(self.context_window(ask=False))
         schemas = [s for s in schemas if ((s.get("function") or {}).get("name")) not in unused]
         return schemas + connected.schemas
 
@@ -2435,6 +2472,11 @@ class QueryEngine:
         scale = self._token_scale.get(self._spec, 1.0)
         tools = self._tool_schema_tokens()
         return int(soft / scale) - tools, int(max(soft, window - reply) / scale) - tools
+
+    def room_for_result(self) -> int:
+        """The most tokens that the result of one tool may take and still be read whole. What was
+        said before can be condensed for it; the instructions and the tools can't."""
+        return self._chat_budget()[1] - estimate_tokens(self.messages[:1])
 
     def _warn_if_hopeless(self) -> Iterator[Message]:
         """Say so once when the instructions alone nearly fill the window: every reply would
@@ -2581,11 +2623,16 @@ class QueryEngine:
 
     def _prompt_facts(self) -> tuple:
         """What the prompt says that can change while a chat stays open."""
+        from . import notes
         from .project_scope import instruction_files
 
         # A file of instructions that was edited is read again with the next message. It used to
         # need a new chat, and nothing said so.
         files = []
+        # So is the profile: written in the middle of a chat, it was missing for the rest of it.
+        with contextlib.suppress(OSError):
+            if profile := notes.profile():
+                files.append((profile.path, profile.updated_at, len(profile.body)))
         for path in instruction_files(self.state.workspace, self.state.home):
             with contextlib.suppress(OSError):
                 stat = path.stat()
@@ -2788,6 +2835,7 @@ class QueryEngine:
         *,
         display_prompt: str | None = None,
         piped: str = "",
+        think: bool | None = None,
     ) -> Iterator[Message]:
         """Run one user turn, firing the Stop hook however the turn ends.
 
@@ -2795,9 +2843,11 @@ class QueryEngine:
         raising, or by the consumer closing the generator (Ctrl-C at the
         terminal), and "the turn ended" should mean all three. Putting the emit
         next to each `done` yield would have missed two of them.
+
+        *think* set to False asks for this answer without thoughts, whatever the settings say.
         """
         start = len(self.messages)
-        turn = self._submit_message(prompt, display_prompt=display_prompt, piped=piped)
+        turn = self._submit_message(prompt, display_prompt=display_prompt, piped=piped, think=think)
         ending: dict | None = STOPPED
         self._turn_open = self._declined = False
         learn.passes.reply_begins()
@@ -2897,6 +2947,12 @@ class QueryEngine:
             self._sight[key] = sight
         return self._sight.get(key)
 
+    def has_pictures(self) -> bool:
+        """Will the next request hold a picture?"""
+        return (
+            any(sent_images(m) for m in view(self.messages)) and self.sees_pictures() is not False
+        )
+
     def user_message(
         self, prompt: str, visible_prompt: str, piped: str = ""
     ) -> tuple[dict, list[Message]]:
@@ -2964,6 +3020,7 @@ class QueryEngine:
         *,
         display_prompt: str | None = None,
         piped: str = "",
+        think: bool | None = None,
     ) -> Generator[Message, None, None]:
         """Run one user turn.
 
@@ -3020,6 +3077,23 @@ class QueryEngine:
                 },
             )
             return
+        question = self._to_research(prompt)
+        if question is not None:
+            if problem := self._why_no_research(question):
+                yield Message("user", {"text": visible_prompt})
+                yield Message("error", {"text": problem, "refused": True})
+                yield Message(
+                    "done",
+                    {
+                        "text": "",
+                        "usage": dict(self._usage),
+                        "turn_usage": self.turn_usage(),
+                        "cost": self.cost_report(turn=True),
+                        "session_id": self.session_id,
+                    },
+                )
+                return
+            prompt = question
         if prompt_note:
             # Allowed, with something to say. It goes in as context the model
             # reads rather than as chat the user has to scroll past.
@@ -3060,8 +3134,17 @@ class QueryEngine:
         self._refusals = 0
         limit = tuning.read(self.config, "max_steps")
         max_steps = min(limit, self.most_steps or limit)
-        self._nudge, self._think = "", None
+        self._nudge, self._think = "", think
         nudged = corrected = False
+        turn_began = len(self.messages)
+        if question:
+            # Not left to the model: a small one searched once and wrote its "report" from that.
+            try:
+                yield from self._execute_and_record(self._call_for(research.TOOL, question))
+            except _Stopped:
+                return
+            if self.stopping():
+                return
         for step in range(max_steps):
             for note in self.background.drain_notifications(self.session_id or "", self.messages):
                 self.messages.append(ended := background_message(note))
@@ -3071,7 +3154,7 @@ class QueryEngine:
             if self.most_steps and step == max_steps - 1:
                 # What it has found is worth more than nothing, which is all its chat would get.
                 self._nudge = _LAST_STEP_NUDGE
-            yield from self._make_room(new_turn=step == 0)
+            yield from self._make_room(new_turn=step == 0 and not question)
             if self.stopping():
                 # Stop was pressed while a model was summing up the older messages.
                 return
@@ -3200,6 +3283,14 @@ class QueryEngine:
 
             if not calls:
                 if narration:
+                    now = bool(research.sources(self.messages[turn_began:]))
+                    whole = research.with_sources(narration, self.messages, now)
+                    if whole != narration:
+                        msg["content"] = research.with_sources(msg["content"], self.messages, now)
+                        if self.stream:
+                            # The terminal has printed the rest already, and can't take it back.
+                            yield Message("delta", {"text": whole[whole.rfind("\n\n## ") :]})
+                    narration = whole
                     yield Message("assistant", {"text": narration})
                 ending = self._ending_of(reply, bool(narration))
                 if ending:
@@ -3257,6 +3348,44 @@ class QueryEngine:
                 "code": "other",
             },
         )
+
+    def _to_research(self, prompt: str) -> str | None:
+        """What a message that begins with "/research" asks about, or None for another message. A
+        project's own command of that name goes first."""
+        from .project_scope import command_in
+
+        question = research.question_in(prompt)
+        if question is None or command_in(self.state.workspace, prompt.lstrip()) is not None:
+            return None
+        return question
+
+    def _why_no_research(self, question: str) -> str:
+        if not question:
+            return f"Write what to research behind {research.COMMAND}."
+        allowed = getattr(self.state, "tool_allowlist", None)
+        if "web" not in self.tool_groups() or (
+            allowed is not None and research.TOOL not in allowed
+        ):
+            return (
+                "Deep research needs the web, which is switched off for this chat. Turn on "
+                "\u201cWeb\u201d in Settings > Tools."
+            )
+        return ""
+
+    def _call_for(self, tool: str, question: str) -> list[tuple[str, dict, str]]:
+        """A call that the person asked for, written down as if the model had made it: a request
+        where a result has no call is refused, and this way the chat reads the same later."""
+        arguments = {"question": " ".join(question.split())[:2000]}
+        call = {"function": {"name": tool, "arguments": arguments}}
+        native = self.state.tools_enabled
+        msg: dict[str, Any] = {"role": "assistant", "content": ""}
+        if native:
+            msg = _tidy_calls({**msg, "tool_calls": [call]})
+        else:
+            written = json.dumps({"name": tool, "arguments": arguments}, ensure_ascii=False)
+            msg.update(content=f"<tool>{written}</tool>", _text_calls=[call], _shown="")
+        self.messages.append(msg)
+        return [(tool, arguments, "tool" if native else "user")]
 
     def _ending_of(self, reply: _Reply, answered: bool) -> dict | None:
         """What to say under a reply that ended before the model was done. It just stopped, in

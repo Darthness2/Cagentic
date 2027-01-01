@@ -273,7 +273,8 @@ def test_the_last_of_two_quick_choices_is_the_one_in_use(gw, pg) -> None:
 
     # Shown at once, not when the gateway is done.
     expect(pg.locator("#msName")).to_have_text("Gemma 3 4B", timeout=500)
-    pg.wait_for_timeout(1200)  # both answers are in
+    # Both answers are in, however long a busy machine takes over them.
+    until(pg, "!mm.switching")
 
     assert gw._model_spec == GEMMA
     assert pg.inner_text("#msName") == "Gemma 3 4B"
@@ -618,6 +619,9 @@ def two_chats(pg) -> list[str]:
         pg.fill("#input", "hi there")
         pg.press("#input", "Enter")
         pg.wait_for_selector(".msg-body:has-text('Hello from the fake model.')")
+        # The text is there a moment before the reply has ended. Until then a click on the open chat
+        # reads nothing, and a test that waits for that waited forever, now and then, on a slow machine.
+        until(pg, "!state.busy")
         chats.append(pg.evaluate("state.currentId"))
     return chats
 

@@ -698,6 +698,8 @@ class Gateway:
 
     def __init__(self, model: str = "") -> None:
         self.model, self.config = model, config.load()
+        self.voice_ends: list[bool] = []
+        self.voice = SimpleNamespace(stop=lambda: self.voice_ends.append(True))
 
     def choose_first_model(self, spec: str) -> bool:
         if self.model:
@@ -1270,6 +1272,7 @@ def webview2(monkeypatch):
     core = SimpleNamespace(
         ProcessFailed=Event(),
         ContextMenuRequested=Event(),
+        PermissionRequested=Event(),
         Settings=SimpleNamespace(AreDefaultContextMenusEnabled=False),
         reloads=[],
         devtools=[],
@@ -1278,6 +1281,27 @@ def webview2(monkeypatch):
     core.CallDevToolsProtocolMethodAsync = lambda *call: core.devtools.append(call)
     view = SimpleNamespace(CoreWebView2=core, ZoomFactor=1.0)
     return SimpleNamespace(browser=SimpleNamespace(webview=view), Invoke=lambda do: do())
+
+
+@pytest.mark.parametrize(
+    ("address", "what", "allowed"),
+    [
+        ("http://127.0.0.1:8700/", "Microphone", True),
+        ("https://example.com/", "Microphone", False),
+        ("http://127.0.0.1:8700/", "Camera", False),
+    ],
+)
+def test_only_our_own_page_gets_the_microphone_unasked(webview2, address, what, allowed):
+    from cagentic import desktop_windows
+
+    desktop_windows.set_up_page(webview2, 1.0, lambda: None)
+
+    class State(str):
+        Allow = "Allow"
+
+    args = SimpleNamespace(Uri=address, PermissionKind=what, State=State("Default"))
+    webview2.browser.webview.CoreWebView2.PermissionRequested(None, args)
+    assert args.State == ("Allow" if allowed else "Default")
 
 
 @pytest.mark.parametrize(

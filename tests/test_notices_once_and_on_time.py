@@ -224,8 +224,9 @@ def test_snoozing_one_that_comes_back_leaves_its_times_alone():
 def test_many_at_once_are_one_message(monkeypatch):
     shown: list[dict] = []
     monkeypatch.setattr(proactive, "_desktop_notify", shown.append)
+    now = time.time()  # read once: where saving took seconds, they came due in another order
     for n in range(5):
-        reminders.add(f"Thing {n}", due_at=time.time() - 60 - n)
+        reminders.add(f"Thing {n}", due_at=now - 60 - n)
     monitor = proactive.ProactiveMonitor({})
     monitor.look()
     assert shown == [

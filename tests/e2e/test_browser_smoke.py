@@ -543,14 +543,12 @@ def test_the_context_meter_stays_after_the_reply_and_explains_itself(page, app):
     pg.wait_for_selector(".msg-body:has-text('Wrote hello.txt.')", timeout=15000)
     pg.wait_for_selector("#stopBtn", state="hidden")
     pg.wait_for_selector("#tokenStats:has-text('Context')")
-    # "Context 23%" after one short question read like a warning: a ring until half is used.
-    pg.evaluate("showContextMeter({..._ctxUsage, used: 23, limit: 100})")
-    assert not pg.is_visible("#ctxText")
-    pg.hover("#tokenStats")
-    assert pg.is_visible("#ctxText")
+    # Under half full the number was there only under the pointer, and a bare bar says nothing.
     pg.mouse.move(0, 0)
-    pg.evaluate("showContextMeter({..._ctxUsage, used: 60, limit: 100})")
-    assert pg.is_visible("#ctxText")
+    for used in (0.4, 23, 60):
+        pg.evaluate("n => showContextMeter({..._ctxUsage, used: n, limit: 100})", used)
+        assert pg.is_visible("#ctxText"), used
+    assert pg.inner_text("#ctxText") == "Context 60%"
     pg.evaluate("refreshContextMeter()")
 
     pg.click("#tokenStats")

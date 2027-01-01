@@ -219,7 +219,15 @@ def _model_for(parent: "QueryEngine", wanted: str | None) -> tuple[Any, str, str
 # memory are the chat's own, and nobody would read what a command prints after the helper has
 # ended. One that sends helpers itself never comes to an end.
 _NOT_FOR_A_HELPER = frozenset(
-    {"bash_async", "config_get", "config_set", "skill_save", "sleep", "tool_search"}
+    {
+        "bash_async",
+        "config_get",
+        "config_set",
+        "deep_research",
+        "skill_save",
+        "sleep",
+        "tool_search",
+    }
 )
 _GROUPS_NOT_FOR_A_HELPER = frozenset(
     {"interaction", "planning", "tasks", "teams", "subagent", "memory", "widgets", "images"}

@@ -50,7 +50,15 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlencode, urlparse
 
-from . import __version__, config, desktop_background, desktop_windows, processes, updater
+from . import (
+    __version__,
+    config,
+    desktop_background,
+    desktop_windows,
+    ollama_env,
+    processes,
+    updater,
+)
 from .browser import extension_origin
 
 _log = logging.getLogger("cagentic.desktop")
@@ -227,6 +235,7 @@ def start_ollama(command: list[str], host: str = "") -> Any:
     at = urlparse(host)
     if at.port not in (None, 11434) and not env.get("OLLAMA_HOST"):
         env["OLLAMA_HOST"] = at.netloc
+    ollama_env.hand_on(env)  # ours can be from before somebody changed it
     if sys.platform == "win32":
         # Its app looks for `ollama.exe` on the PATH and says nothing when it isn't there. A
         # Cagentic that was open when Ollama was installed hands on the PATH from before, so the
@@ -1369,6 +1378,8 @@ class DesktopApp:
             from . import desktop_macos
 
             desktop_macos.set_dock_visible(False)
+        if self.gateway is not None:
+            self.gateway.voice.stop()  # nobody expects a closed window to listen
 
     # -- quitting ----------------------------------------------------------
 
@@ -1911,6 +1922,29 @@ def _whose_messages() -> str:
     return "Cagentic" if desktop_macos._taken else "Script Editor"
 
 
+def _cannot_talk(empty: Path) -> list[str]:
+    """Voice chat is the app once more, started in another way. In a folder without its files the
+    process can only answer that they are missing, which shows that it starts and is understood."""
+    from . import processes, voice, voice_worker
+
+    command = voice._command("ears")
+    command[command.index("ears") + 1] = str(empty)
+    try:
+        done = subprocess.run(
+            command,
+            input=b"",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=60,
+            env=processes.child_environment(),
+            **processes.own_group(),
+        )
+        said, _ = voice_worker.receive(io.BytesIO(done.stdout))
+    except (OSError, EOFError, ValueError, subprocess.TimeoutExpired) as exc:
+        return [f"voice chat doesn't start: {type(exc).__name__}: {exc}"]
+    return [] if "error" in said else [f"voice chat answered {said}"]
+
+
 def self_test() -> int:
     """Check a build without opening a window: assets are present and a gateway serves them.
 
@@ -2008,6 +2042,7 @@ def self_test() -> int:
     (tmp / "work").mkdir()
     os.environ["CAGENTIC_WORKSPACE_ROOTS"] = str(tmp / "work")
     failures += _left_out()
+    failures += _cannot_talk(tmp)
     from .agent import Agent
     from .gateway import Gateway
     from .ollama_client import OllamaClient
@@ -2021,7 +2056,7 @@ def self_test() -> int:
         failures.append(f"gateway did not start: {gateway.error}")
     else:
         try:
-            for path in ("/", "/app.css", "/app.js", "/pictures.js", "/favicon.svg"):
+            for path in ("/", "/app.css", "/app.js", "/pictures.js", "/voice.js", "/favicon.svg"):
                 with urllib.request.urlopen(
                     f"http://127.0.0.1:{gateway.port}{path}", timeout=10
                 ) as r:

@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 
 import requests
 
-from . import hang_up, loopback, model_names
+from . import hang_up, loopback, model_names, ollama_env, picture_part
 from .hang_up import Call
 from .reasoning import answer_in, split
 from .tuning import BY_KEY, MEMORY_OPTIONS, frees_at_once, in_seconds, never_frees, problem
@@ -1011,6 +1011,7 @@ class OllamaClient:
         num_predict: int | None = -1,
         load_options: dict[str, Any] | None = None,
         think: bool | None = None,
+        pictures_on_demand: bool = False,
     ):
         """Timeouts split by transport because they mean different things:
 
@@ -1030,6 +1031,8 @@ class OllamaClient:
           Ollama reloads the model whenever one differs from the last request.
         - think: False tells reasoning models to answer straight away. None
           and True both ask for reasoning, which is the default.
+        - pictures_on_demand: leave the part of a model that looks at pictures out of
+          memory until a chat has one (`picture_part`).
 
         `timeout` is kept for back-compat: if you pass it and leave both
         read timeouts at their defaults, it overrides them both.
@@ -1051,6 +1054,7 @@ class OllamaClient:
         self.num_predict = num_predict
         self.load_options = dict(load_options or {})
         self.think = think
+        self.pictures_on_demand = pictures_on_demand
         self._alone = False  # see for_one_request
         # Models that answered this `think` with a 400. Asking again every turn would be a wasted
         # round trip, so a refusal is remembered for the life of the client.
@@ -1175,6 +1179,23 @@ class OllamaClient:
                     use.theirs, use.seen = True, now
                 use.times = (until, *times[same[0] + 1 :]) if same else (until,)
 
+    def _as_loaded(self, payload: dict) -> dict:
+        """*payload* as it goes out: to the model without its picture part, where that will do."""
+        model = str(payload.get("model"))
+        if passes_on(model):
+            return payload
+        pictures = any(m.get("images") for m in payload.get("messages") or ())
+        name = picture_part.asked_as(self, model, pictures)
+        return payload if name == model else {**payload, "model": name}
+
+    def expect_pictures(self, model: str, pictures: bool) -> None:
+        """Call this before a model is loaded for a reply: whether its chat has *pictures*."""
+        picture_part.expect(self, model, pictures)
+
+    def listed_digest(self, model: str) -> str:
+        """What Ollama called the files of *model* in its last list, "" if it isn't in there."""
+        return _LISTED.get(self.host, {}).get(model_key(model), ("", ""))[1]
+
     def _fit_to_model(self, payload: dict) -> None:
         """Leave out what the model can't take: Ollama refuses the whole message over it."""
         facts = known_facts(self.host, str(payload.get("model")))
@@ -1277,6 +1298,7 @@ class OllamaClient:
         if going or not is_ours(*used):
             return
         # With the options it was loaded with: others that have been set since would load it anew.
+        inside = picture_part.name_in_memory(self, name) if m.get("without_pictures") else ""
         payload = {
             "model": name,
             "stream": False,
@@ -1285,7 +1307,8 @@ class OllamaClient:
         }
         try:
             with self._noted(payload) as answered:
-                r = requests.post(f"{used[0]}/api/generate", json=payload, timeout=10)
+                asked = {**payload, "model": inside or name}
+                r = requests.post(f"{used[0]}/api/generate", json=asked, timeout=10)
                 if r.status_code == 200:
                     answered()
                     (_STAYING.add if never_frees(self.keep_alive) else _STAYING.discard)(used)
@@ -1312,6 +1335,8 @@ class OllamaClient:
         """Whether our next message makes Ollama load a model again that is in memory (*m*, from
         `loaded_models`), because it has other memory options. False when that can't be told."""
         name = names_of(self.host, str(m.get("name") or ""), str(m.get("digest") or ""))[0]
+        if "without_pictures" in m and picture_part.is_other(self, name, m["without_pictures"]):
+            return True
         wanted = self.memory_options()
         if _LAST_ASKED.get((self.host, model_key(name)), wanted) != wanted:
             return True
@@ -1374,7 +1399,7 @@ class OllamaClient:
             raise self._not_ollama()
         # Some proxies and custom builds omit "name"; an entry that can't be identified
         # is skipped rather than crashing the whole listing.
-        rows = [m for m in models or [] if _is_listed(m)]
+        rows = picture_part.sort_out(self, host, [m for m in models or [] if _is_listed(m)])
         self._note_files(host, rows)
         for m in rows:
             key, details = (host, model_key(str(m["name"]))), m.get("details")
@@ -1737,10 +1762,21 @@ class OllamaClient:
 
         One that isn't there any more is no failure: gone is what was asked for.
         """
+        copy, digest = picture_part.name_in_memory(self, model), self.listed_digest(model)
+        self.remove(model, self.host)
+        others = [
+            d for key, (_, d) in _LISTED.get(self.host, {}).items() if key != model_key(model)
+        ]
+        if copy and digest not in others:
+            # It names the same file, which would stay on the disk for it.
+            self.remove(copy, self.host)
+
+    def remove(self, model: str, host: str) -> None:
+        """One delete call, for one name."""
         try:
-            r = requests.delete(f"{self.host}/api/delete", json={"model": model}, timeout=30)
+            r = requests.delete(f"{host}/api/delete", json={"model": model}, timeout=30)
         except requests.RequestException as e:
-            raise _no_connection(self.host, e) from e
+            raise _no_connection(host, e) from e
         if r.status_code == 200:
             return
         said = self._said(r)
@@ -1774,7 +1810,7 @@ class OllamaClient:
             with self._noted(payload) as answered:
                 r = call.post(
                     f"{self.host}/api/generate",
-                    json=payload,
+                    json=self._as_loaded(payload),
                     timeout=(self.connect_timeout, limit),
                 )
                 if r.status_code == 200:
@@ -1797,6 +1833,8 @@ class OllamaClient:
         self, status: int, body: str, model: str = "", answering: bool = False
     ) -> OllamaError:
         """Why Ollama refused a load or a message. The same words and `code` for both."""
+        if status == 404:
+            picture_part.forget(self.host)
         body = body[:3000]  # a model that doesn't fit is explained in five lines of a runner's log
         others: bool | None = None
         if status >= 500 and _is_out_of_memory(body):
@@ -1835,7 +1873,7 @@ class OllamaClient:
         try:
             r = requests.get(f"{host}/api/ps", timeout=timeout)
             r.raise_for_status()
-            rows = r.json().get("models", []) or []
+            rows = picture_part.as_models(self, host, r.json().get("models", []) or [])
             _by_our_clock(rows, r.headers.get("Date"))
             self._look_for_others(host, rows, before)
             return [_shared_out(m, host) for m in rows]
@@ -1845,6 +1883,35 @@ class OllamaClient:
             if isinstance(e, requests.Timeout):  # there, and busy
                 raise OllamaError(_explain_connection_error(host, e)) from e
             raise _no_connection(host, e) from e
+
+    # What `picture_part` asks of Ollama, at the address it began with.
+
+    def show_at(self, host: str, model: str) -> dict:
+        try:
+            r = requests.post(f"{host}/api/show", json={"model": model}, timeout=30)
+            shown = r.json() if r.status_code == 200 else {}
+        except (requests.RequestException, ValueError):
+            return {}
+        return shown if isinstance(shown, dict) else {}
+
+    def create_from(self, host: str, model: str, recipe: dict[str, Any]) -> None:
+        """Make *model* of files that Ollama has, and wait for it."""
+        try:
+            r = requests.post(
+                f"{host}/api/create", json={**recipe, "model": model, "stream": False}, timeout=120
+            )
+        except requests.RequestException as e:
+            raise _no_connection(host, e) from e
+        if r.status_code != 200 or '"error"' in r.text:
+            raise OllamaError(f"HTTP {r.status_code}: {_error_text(r.text)}")
+
+    def size_at(self, host: str, model: str) -> int:
+        try:
+            listed = requests.get(f"{host}/api/tags", timeout=10).json().get("models") or []
+        except (requests.RequestException, ValueError, AttributeError):
+            return 0
+        same = (m for m in listed if model_key(str(m.get("name"))) == model_key(model))
+        return int((next(same, None) or {}).get("size") or 0)
 
     def _show(self, model: str, timeout: float = 5) -> dict:
         """What `/api/show` says about one model; {} when it says nothing."""
@@ -1876,6 +1943,8 @@ class OllamaClient:
                 out["thinks"] = "always"
             elif not _KNOWS_THOUGHTS.search(f"{data['capabilities']} {data.get('template')}"):
                 out["thinks"] = "never"
+        if takes := ollama_env.cost(data.get("model_info")):
+            out["context_cost"] = takes
         out["parameters"] = {name: f"{value:g}" for name, value in _own_sampling(data).items()}
         for line in str(data.get("parameters") or "").splitlines():
             name, _, raw = line.strip().partition(" ")
@@ -1977,7 +2046,7 @@ class OllamaClient:
             with self._noted(payload) as answered:
                 r = hang_up.post(
                     f"{self.host}/api/chat",
-                    json=payload,
+                    json=self._as_loaded(payload),
                     # Non-streaming: the read timeout is the whole-response
                     # budget, so it has to be generous on slow models / big
                     # contexts. Streaming has its own per-chunk timeout below.
@@ -2043,7 +2112,7 @@ class OllamaClient:
             with self._noted(payload) as answered:
                 r = hang_up.post(
                     f"{self.host}/api/chat",
-                    json=payload,
+                    json=self._as_loaded(payload),
                     timeout=(self.connect_timeout, self.nonstream_read_timeout),
                 )
                 if r.status_code == 200:
@@ -2083,7 +2152,7 @@ class OllamaClient:
         with self._noted(payload) as answered:
             r = hang_up.post(
                 f"{self.host}/api/generate",
-                json=payload,
+                json=self._as_loaded(payload),
                 timeout=(self.connect_timeout, self.nonstream_read_timeout),
             )
             if r.status_code == 200:
@@ -2136,7 +2205,7 @@ class OllamaClient:
                 self._noted(payload) as answered,
                 hang_up.post(
                     f"{self.host}/api/chat",
-                    json=payload,
+                    json=self._as_loaded(payload),
                     # (connect, read): the read timeout is the max gap BETWEEN
                     # streamed chunks — not the whole-response budget. As long as
                     # tokens keep flowing, a long generation never times out.

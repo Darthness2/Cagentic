@@ -65,6 +65,7 @@ READ_ONLY: set[str] = {
     # web
     "web_fetch",
     "web_search",
+    "deep_research",
     # tasks / state inspection
     "task_get",
     "task_list",

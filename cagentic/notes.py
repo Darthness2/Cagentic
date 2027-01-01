@@ -52,16 +52,22 @@ def _files() -> list[Path]:
     return sorted(directory.glob("*.md")) if directory.is_dir() else []
 
 
+def _title(name: str) -> str:
+    """A name without the ending of its file. "profile.md" became the file "profile.md.md", and
+    what is looked for as "profile", the note that goes along with every message, wasn't it."""
+    return re.sub(r"(?:\.md)+$", "", str(name).strip(), flags=re.I)
+
+
 def _find(name: str) -> Path | None:
     """The file of a note, however its name is written: somebody may have put a "Shopping
     List.md" there themselves, and a small model leaves the accents out."""
-    wanted = slugify(re.sub(r"\.md$", "", str(name).strip(), flags=re.I))
+    wanted = slugify(_title(name))
     exact = notes_dir(create=False) / f"{wanted}.md"
     if exact.is_file():
         return exact
     files = _files()
     for p in files:
-        if fold(slugify(p.stem)) == fold(wanted):
+        if fold(slugify(_title(p.stem))) == fold(wanted):
             return p
     # Written when only a-z was kept of a name.
     old = re.sub(r"[^a-z0-9._-]+", "-", str(name).strip().lower()).strip("-")
@@ -92,7 +98,7 @@ class Note:
 
 def write(name: str, body: str, *, append: bool = False) -> Note:
     """Write or overwrite a note. If `append`, prepend a timestamped entry."""
-    p = _find(name) or notes_dir() / f"{slugify(name)}.md"
+    p = _find(name) or notes_dir() / f"{slugify(_title(name))}.md"
     existing = _read(p) if p.exists() else ""
     stamp = time.strftime("%Y-%m-%d %H:%M")
     if append and existing:
@@ -108,6 +114,15 @@ def write(name: str, body: str, *, append: bool = False) -> Note:
 def get(name: str) -> Note | None:
     p = _find(name)
     return _note(p) if p else None
+
+
+# The note about the person, under any of these names. The first with something in it counts.
+PROFILE_NAMES = ("profile", "about-me", "me")
+
+
+def profile() -> Note | None:
+    """What the person is like, in their own file: it goes along with every message."""
+    return next((n for name in PROFILE_NAMES if (n := get(name)) and n.body.strip()), None)
 
 
 def _note(p: Path) -> Note | None:

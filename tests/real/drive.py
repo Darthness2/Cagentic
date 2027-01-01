@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -468,9 +469,34 @@ def a_fresh_ollama(app: App) -> None:
         time.sleep(2)
         status, answer, took = app.ask("/api/ollama/start", {}, timeout=150)
         look(status == 200 and took < 40, f"and again: {status} {answer} in {took:.1f} s")
+        smaller_context_memory(app)
         return
     end_ollama()
     have_ollama()
+
+
+def smaller_context_memory(app: App) -> None:
+    """Settings > Tuning restarts Ollama with it, and it is there without us the next time, too."""
+    for kind in ("q8_0", ""):
+        status, answer, took = app.ask("/api/ollama/context-memory", {"kind": kind}, timeout=150)
+        told = (answer.get("context_memory") or {}).get("kind")
+        look(
+            status == 200 and told == kind and not answer.get("problem"),
+            f"context memory {kind or 'full'}: {status} {told!r} {answer.get('error')} "
+            f"{answer.get('problem')} in {took:.1f} s",
+        )
+        look(ollama_answers(), "and Ollama answers")
+        log = (
+            Path(os.environ["LOCALAPPDATA"]) / "Ollama" / "server.log"
+            if WINDOWS
+            else Path.home() / ".ollama" / "logs" / "server.log"
+        )
+        starts = [x for x in log.read_text("utf-8", "replace").splitlines() if "server config" in x]
+        got = re.findall(r"OLLAMA_(?:KV_CACHE_TYPE|FLASH_ATTENTION):[^ ]*", "".join(starts[-1:]))
+        look(f"OLLAMA_KV_CACHE_TYPE:{kind}" in got, f"Ollama says it started with {got}")
+        if MAC:
+            agents = (Path.home() / "Library" / "LaunchAgents").glob("com.cagentic.ollama-*")
+            look(bool(list(agents)) == bool(kind), "a Mac is told again at each sign-in, or not")
 
 
 def first_model(app: App) -> None:

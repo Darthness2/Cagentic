@@ -72,6 +72,7 @@ _LABELS: dict[str, tuple[str, str]] = {
     # -- web ---------------------------------------------------------------
     "web_search": ("Searched the web", "Ran {n} web searches"),
     "web_fetch": ("Fetched a page", "Fetched {n} pages"),
+    "deep_research": ("Researched", "Researched {n} times"),
     # -- browser -----------------------------------------------------------
     "browser_open": ("Opened the browser", "Opened the browser {n} times"),
     "browser_close": ("Closed the browser", "Closed the browser {n} times"),
@@ -295,6 +296,7 @@ _DID: dict[str, tuple[str, str]] = {
     "bash_async": ("Started a command", "Started {n} commands"),
     "web_search": ("Searched the web", "Searched the web"),
     "web_fetch": ("Read a web page", "Read {n} web pages"),
+    "deep_research": ("Did research", "Did research"),
     "browser_open": ("Used the browser", "Used the browser"),
     "browser_close": ("Used the browser", "Used the browser"),
     "browser_navigate": ("Used the browser", "Used the browser"),
@@ -353,6 +355,7 @@ _WITH_TARGET: dict[str, tuple[str, str]] = {
     "bash_async": ("Started", "start"),
     "web_search": ("Searched the web for", "search the web for"),
     "web_fetch": ("Read", "open"),
+    "deep_research": ("Researched", "research"),
     "browser_open": ("Opened", "open"),
     "browser_navigate": ("Opened", "open"),
     "browser_click": ("Clicked", "click"),
@@ -493,6 +496,7 @@ _ASKS: dict[str, str] = {
     "notebook_edit": "Edit a notebook",
     "web_fetch": "Open a web page",
     "web_search": "Search the web",
+    "deep_research": "Do deep research",
     "browser_open": "Open the browser",
     "browser_navigate": "Open a page in the browser",
     "browser_click": "Click in the browser",

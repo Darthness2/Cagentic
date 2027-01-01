@@ -63,6 +63,7 @@ let state = {
 // ---- KEYS ---------------------------------------------------------------------
 // One way to write a shortcut, wherever it stands: "Ctrl Shift O", and "⌘ ⇧ O" on a Mac. The
 // sidebar said "Ctrl Shift O", its tooltip "Ctrl+Shift+O", and a menu on a Mac had a third order.
+// The device this page is on, for its keys. What the computer is that answers says `theComputer`.
 const IS_MAC=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent||'');
 const KEY_NAMES=IS_MAC?{Mod:'\u2318',Shift:'\u21e7',Alt:'\u2325',Ctrl:'\u2303'}:{Mod:'Ctrl'};
 function keyList(combo){ return combo.split(' ').map(k=>KEY_NAMES[k]||k); }
@@ -95,7 +96,7 @@ function shortcutKey(e){
 // paired phone and the desktop window share one gateway and should not have to
 // share a text size. Applied as data attributes on <html>, which app.css reads.
 const PREF_DEFAULTS={textSize:'default',width:'default',density:'comfortable',codeWrap:false,
-  showStats:true,reduceMotion:false,sendKey:'enter',starters:true,voiceRate:'1'};
+  showStats:true,reduceMotion:false,sendKey:'enter',starters:true,voiceRate:'1',chatVoice:'Ada'};
 // The browser keeps localStorage per port. After the port was changed in Settings, or on a day another
 // program had it, the app came up with the default theme, text size, send key and voice. A cookie is
 // the same on every port, so these are kept in one as well. It holds the last choice made on any port,
@@ -796,7 +797,8 @@ function showContextMeter(d){
   const level=share>=0.9?'hot':share>=0.75?'warn':'';
   $('#ctxFill').style.width=share*100+'%';
   $('#ctxText').textContent='Context '+pct;
-  // Half of a window is no news, and "Context 23%" after one short question reads like a warning.
+  // Only a phone goes by this: a meter under half full is in the chat's menu there. Everywhere else
+  // the number always shows; it used to wait for the pointer, and a bare bar says nothing.
   el.classList.toggle('quiet',share<0.5);
   for(const node of [el,$('#ctxPanel')]){
     node.classList.toggle('ctx-warn',level==='warn'); node.classList.toggle('ctx-hot',level==='hot');
@@ -2031,7 +2033,9 @@ function addUser(text,presentation={}){
   if(!_drawing) log.querySelectorAll('.allowed-note').forEach(n=>n.remove());  // looks at all of the chat
   const r=document.createElement('div'); r.className='msg-row user'; r.dataset.idx=idx;
   r._rawMessage=text; r._displayMessage=displayText; r._attachments=parsed.attachments; r._id=presentation.id||'';
-  const message=displayText?'<div class="user-message-text" dir="auto">'+esc(displayText)+'</div>':'';
+  const asked=researchIn(displayText), said=asked===null?displayText:asked;
+  const message=(asked===null?'':'<div class="user-tag"><svg class="ico sm" aria-hidden="true"><use href="#i-research"/></svg>Deep research</div>')+
+    (said?'<div class="user-message-text" dir="auto">'+esc(said)+'</div>':'');
   r.innerHTML='<div class="bubble">'+message+_userAttachmentsHTML(parsed.attachments)+'</div><div class="msg-actions">'+MSG_ACTIONS_HTML+'</div>';
   wireMsgActions(r,idx,text,displayText); showPictures(r);
   getThread().appendChild(r); foldLong(r); trimThread(); if(!_drawing){ syncAnswered(); hush(); arrive(r,presentation.waited); } return r;
@@ -2080,7 +2084,7 @@ async function reconcileCurrent(message){
   try{
     const b=await api(forChat('/api/bootstrap',shown)), current=requireCurrent(b);
     if(shown.chat!==state.currentId) return false;   // left meanwhile
-    state.chats=b.chats||[]; state.projects=b.projects||[];
+    state.chats=b.chats||[]; state.projects=b.projects||[]; setComputer(b.computer);
     if(_saidGone){ _saidGone=null; setBootReady(true); }
     hush(); setCurrent(current); renderSessions(); setConnectionState('online');
     const last=(current.messages||[]).at(-1);
@@ -2091,7 +2095,7 @@ async function reconcileCurrent(message){
     // "Cagentic was restarted" and, below it, "Cagentic isn't responding".
     if(_saidRestarted) return false;
     if(!_saidGone?.isConnected) _saidGone=addNote(IS_REMOTE?'Your computer isn\u2019t answering. Check that it is awake with Cagentic open, and that Tailscale is on here.':'Cagentic isn\u2019t responding. Open the app again, then reload this page.',{bad:true,
-      actions:[{label:'Reload',run:()=>location.reload()},...otherComputers().map(c=>({label:'Open '+c.name,keep:true,run:()=>{ location.href=c.url; }}))]});
+      actions:[{label:'Reload',run:()=>location.reload()},...otherComputers().map(c=>({label:'Open '+c.name,keep:true,run:()=>goToComputer(c.url,c.name)}))]});
     if(!mem.failed) mem.failed=1;   // from now on it is asked every few seconds
     clearTimeout(mem.timer); mem.timer=setTimeout(memPoll,memEvery());
     return false;
@@ -3060,7 +3064,7 @@ function showQuestion(d,saved){
   field.addEventListener('focus',syncHint); field.addEventListener('blur',syncHint);
   field.addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.isComposing){ e.preventDefault(); submit(); } });
   row.append(field,go,skip); box.appendChild(row);
-  box._refuse=()=>send(SKIPPED);
+  box._refuse=()=>send(SKIPPED); box._say=send;   // said aloud, in a voice chat
 
   placeCard(box,'ask_user_question',t=>{
     if(!box.classList.contains('decided')) settle(t.ok?t.result||t.first_line:'Not answered');
@@ -3550,6 +3554,7 @@ function placeStats(reply,stats){
 }
 function handle(ev){
   const k=ev.kind, d=ev.data||{};
+  if(!_drawing) voiceReads(k,d);
   if(k==='model'){ waitForModel(d); return; }
   if(k==='answered'){
     // In another window, if the card is still open here.
@@ -3583,7 +3588,7 @@ function handle(ev){
     // left out here, and there after a reload.
     const txt=(d.text||'');
     showAnswer(txt);
-    if(state.voiceOut&&!_drawing){ const p=plain(txt); if(p) speak(p); }
+    if(state.voiceOut&&!vc.on&&!_drawing){ const p=plain(txt.replace(/\n## (?:Sources|Pages read)\n\n(?:- \[\d+\] .*(?:\n|$))+$/,'')); if(p) speak(p); }
   } else if(k==='thinking'){
     liveThinking(d);
   } else if(k==='plan'){
@@ -3782,7 +3787,7 @@ function speak(text){
 let _speechRun=0;
 // The voice went on with the last reply after the next message was sent, another chat was opened or
 // Esc was pressed. Only switching the whole setting off ended it.
-function hush(){ _speechRun++; window.__jSpeak=false; if(window.speechSynthesis) speechSynthesis.cancel(); }
+function hush(){ voiceQuiet(); _speechRun++; window.__jSpeak=false; if(window.speechSynthesis) speechSynthesis.cancel(); }
 function populateVoiceSelect(){
   const sel=$('#setVoice'); if(!sel) return;
   // Every voice, this device's language first. Only the English ones used to be listed, so
@@ -3808,12 +3813,14 @@ function setVoiceInputState(active){
   if(active) mic.title='Listening\u2026'; else if(mic.title==='Listening\u2026') keyTitle(mic,'Voice input');
   document.body.classList.toggle('listening',active);
 }
-function announceVoiceError(message){
+function announceVoiceError(message,action){
   const status=$('#responseStatus'); if(status) status.textContent=message;
   // Say it where it can be seen: this used to change only a tooltip.
-  toast(message,true);
+  toast(message,true,action);
   setTimeout(()=>{ if(status&&status.textContent===message) status.textContent=''; },3000);
 }
+// Where the system has no dictation of its own, Cagentic's works after a download.
+function voiceOffer(){ return vc.status&&vc.status.supported&&window.isSecureContext?{label:'Set up',run:voiceSetUp}:undefined; }
 // What to do about it. "Microphone access was denied." left everybody to find out where.
 function micNotAllowed(){
   if(!window.isSecureContext) return 'Your phone\u2019s browser doesn\u2019t allow the microphone at this address. Use the microphone key on its keyboard instead.';
@@ -3841,7 +3848,7 @@ if(SR){
   recog.onerror=e=>{
     setVoiceInputState(false); if(e.error==='aborted') return;   // see dropDictation
     announceVoiceError({'not-allowed':micNotAllowed(),'audio-capture':'No microphone was found.','no-speech':'Nothing was heard. Try again.',
-      'service-not-allowed':noVoiceHere(),'language-not-supported':noVoiceHere(),'network':WINDOWS_APP()?noVoiceHere():'Voice input couldn’t reach the speech service.'}[e.error]||'Voice input stopped. You can keep typing.');
+      'service-not-allowed':noVoiceHere(),'language-not-supported':noVoiceHere(),'network':WINDOWS_APP()?noVoiceHere():'Voice input couldn’t reach the speech service.'}[e.error]||'Voice input stopped. You can keep typing.',/service|language|network/.test(e.error)?voiceOffer():undefined);
     if(WINDOWS_APP()) input.focus();   // where the dictation of Windows writes to
   };
   recog.onresult=e=>{
@@ -3854,9 +3861,14 @@ if(SR){
 }
 // The words still being recognised belong to a message that has gone, or to the chat that was
 // left: they came back into the box after sending.
-function dropDictation(){ if(recognizing) recog.abort(); }
+function dropDictation(){ if(vc.dictating) voiceEnd(); else if(recognizing&&recog) recog.abort(); }
+// With voice chat on this computer, its own ears write what is said, and nothing goes to anybody.
 function toggleMic(){
-  if(!SR){ toast(noVoiceHere(),true); input.focus(); return; }
+  if(vc.on) return;
+  if(vc.dictating){ voiceEnd(); return; }
+  // Known since the page opened: asked for here, the first words were said to nobody.
+  if(!recognizing&&vc.status&&vc.status.installed){ voiceDictate(); return; }
+  if(!SR){ toast(noVoiceHere(),true,voiceOffer()); input.focus(); return; }
   if(recognizing){ recog.stop(); } else {
     _dictationBase=input.value; _dictationStart=input.selectionStart??input.value.length; _dictationEnd=input.selectionEnd??_dictationStart;
     // It always listened for English, whatever the person speaks.
@@ -3871,7 +3883,8 @@ let _confirmCb=null;
 // "Delete chat?" / "Delete chat", not "Confirm" / "Delete".
 function showConfirm(msg,cb,opts={}){
   _confirmCb=cb;
-  $('#confirmMsg').textContent=msg;
+  // "This computer" is the phone to somebody who holds one.
+  $('#confirmMsg').textContent=IS_REMOTE&&theComputer.name?msg.replace(/\bthis computer\b/g,()=>theComputer.name):msg;
   $('#confirmTitle').textContent=opts.title||'Are you sure?';
   const ok=$('#confirmOk'); ok.textContent=opts.ok||'Delete';
   ok.className=opts.danger===false?'btn-primary':'btn-danger';
@@ -3932,7 +3945,22 @@ function showCtx(e,chatId){
    address, so nothing of one (a chat, a draft, a reply on its way) can end up in the other. The list
    is the computer's; the last one is kept here for when this computer doesn't answer. */
 const COMPUTERS_KEY='cagentic_computers';
-let _computers=null;
+let _computers=null, theComputer={name:'',system:''};
+// The computer that answers, as it says itself. Everything that names it goes by this.
+function setComputer(computer){
+  if(!computer||!computer.name) return;
+  theComputer=computer;
+  $('#mbTabRec').textContent=computer.system==='mac'?'For this Mac':'For this PC';
+  if(!IS_REMOTE) return;
+  $('#modelsTitle').textContent='Models on '+computer.name;
+  drawComputers();
+}
+function goToComputer(url,name){
+  // Until the other one answers, this page stays as it is, and looked as if nothing had been tapped.
+  toast('Opening '+name+'\u2026 Until then you are still on '+(theComputer.name||'this one')+'.');
+  location.href=url;
+}
+function computerNow(){ return theComputer.name||(_computers&&_computers.name)||''; }
 function otherComputers(){
   if(!IS_REMOTE) return [];
   if(!_computers) try{ _computers=JSON.parse(localStorage.getItem(COMPUTERS_KEY)||'null'); }catch(e){}
@@ -3941,7 +3969,9 @@ function otherComputers(){
 function drawComputers(){
   const others=otherComputers();
   $('#computerBtn').hidden=!others.length;
-  if(others.length) $('#computerName').textContent=_computers.name;
+  $('#computerName').textContent=computerNow();
+  // In sight while you write, or a message goes to the PC that was meant for the Mac.
+  $('#msWhere').textContent=others.length?computerNow():'';
 }
 async function loadComputers(){
   if(!IS_REMOTE) return;
@@ -3957,9 +3987,11 @@ async function loadComputers(){
 function showComputers(e){
   if(_ctxToggles(e)) return;
   _ctxMode='computer'; _ctxOpen(e.currentTarget);
+  const others=otherComputers(), twice=c=>c.name===computerNow()||others.some(o=>o!==c&&o.name===c.name);
   const m=$('#ctxMenu'), tick='<svg class="ico sm ctx-tick" aria-hidden="true"><use href="#i-check"/></svg>';
-  m.innerHTML='<button class="ctx-item" type="button" role="menuitemradio" aria-checked="true" data-action="here"><span>'+esc(_computers.name)+'</span>'+tick+'</button>'+
-    otherComputers().map(c=>'<button class="ctx-item" type="button" role="menuitemradio" aria-checked="false" data-action="computer" data-url="'+esc(c.url)+'"><span>'+esc(c.name)+
+  m.innerHTML='<button class="ctx-item" type="button" role="menuitemradio" aria-checked="true" data-action="here"><span>'+esc(computerNow())+'</span>'+tick+'</button>'+
+    others.map(c=>'<button class="ctx-item" type="button" role="menuitemradio" aria-checked="false" data-action="computer" data-url="'+esc(c.url)+'" data-name="'+esc(c.name)+'"><span>'+esc(c.name)+
+      (twice(c)?' <small>'+esc(c.url.replace(/^http:\/\/|:\d+$/g,''))+'</small>':'')+
       (c.away?' <small>not answering</small>':'')+'</span>'+tick+'</button>').join('');
   m.classList.remove('hidden');
   positionCtxMenu(m,e);
@@ -4010,7 +4042,7 @@ document.addEventListener('click',e=>{
     const action=item&&item.dataset.action; if(!action) return;
     const chatId=_ctxChatId, projId=_projCtxId;
     hideCtx(true);
-    if(action==='computer'){ location.href=item.dataset.url; }
+    if(action==='computer'){ goToComputer(item.dataset.url,item.dataset.name); }
     if(action==='delete'){ confirmDeleteChat(chatId); }
     else if(action==='rename'){ startNaming('chat',chatId); }
     else if(action==='project'){ showProjectPicker(chatId); }
@@ -4981,7 +5013,7 @@ async function boot(){
     const b=await api(forChat('/api/bootstrap',shownBefore()));
     if(!b||!b.current||b.current.error||!b.settings) throw new Error((b&&b.current&&b.current.error)||'The answer from Cagentic was incomplete.');
     state.chats=b.chats||[]; state.settings=b.settings; state.projects=b.projects||[];
-    state.userName=b.user_name||''; state.commands=b.commands||[]; paintFree();
+    state.userName=b.user_name||''; state.commands=b.commands||[]; paintFree(); setComputer(b.computer);
     const vs=$('#versionSpan'); if(vs) vs.textContent=b.version||'--';
     setBootReady(true); loadComputers();
     setCurrent(b.current); takeBackUnsent(b.current); noteStandIn(b.current); renderSessions(); setConnectionState('online');
@@ -6208,8 +6240,9 @@ function syncComposerState(){
   // turn above the box. Only a command can't wait, because it acts on the chat as it is now.
   const next=state.busy&&something&&!commandIn(typed);
   input.disabled=!state.bootReady;
-  $('#attachBtn').disabled=!state.bootReady;
-  $('#micBtn').disabled=state.busy||!state.bootReady;
+  $('#attachBtn').disabled=!state.bootReady; $('#researchBtn').disabled=!state.bootReady;
+  $('#researchBtn').setAttribute('aria-pressed',String(researchIn(input.value)!==null));
+  $('#micBtn').disabled=state.busy||!state.bootReady; $('#voiceBtn').disabled=!state.bootReady;
   sendBtn.classList.toggle('hidden',state.busy&&!next);
   $('#stopBtn').classList.toggle('hidden',!state.busy); $('#stopBtn').classList.toggle('aside',next);
   sendBtn.disabled=!state.bootReady||uploading||!something;
@@ -6304,6 +6337,21 @@ function restoreComposerDraft(text,presentation={}){
   _attachments=[...returning.filter(a=>!existing.has(a.path)),..._attachments];
   renderAttachments(); autoGrow(); syncComposerState(); saveDraft();
 }
+// Deep research is a message that begins with "/research". The button only writes that or takes it
+// away, so a draft, a waiting message and an edited one stay what they were without a word about it.
+function researchIn(text){
+  const m=/^\s*\/research(?:\s+|$)/i.exec(text||'');
+  // A command of that name in the folder's .cagentic/commands goes first.
+  if(!m||(state.commands||[]).some(c=>c.name==='research'&&/\(this folder\)$/.test(c.hint||''))) return null;
+  return text.slice(m[0].length);
+}
+$('#researchBtn').onclick=()=>{
+  const question=researchIn(input.value), at=input.selectionStart, was=input.value.length;
+  input.value=question===null?'/research '+input.value:question;
+  const now=Math.max(0,at+input.value.length-was);
+  input.focus(); input.setSelectionRange(now,now);
+  slashClose(); autoGrow(); syncComposerState(); saveDraft();
+};
 function removeOptimisticTurn(row){
   if(row&&row.isConnected) row.remove();
   _userMsgIdx=getThread().querySelectorAll('.msg-row.user').length;
@@ -6387,7 +6435,7 @@ async function send(text,presentation={}){
   _underway.set(mine.id,[shown,text,presentation]);
   const chosen=await choiceTaken();   // the model that was just chosen answers, so the gateway knows of it first
   if(chosen) try{
-    res=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text,reply:mine.id,...shown}),signal:ctrl.signal});
+    res=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text,reply:mine.id,...shown,...(presentation.spoken?{spoken:true}:{})}),signal:ctrl.signal});
     if(!res.ok||!res.body) no=await res.json().catch(()=>({}));
   }catch(e){}
   mine.sending=false; _underway.delete(mine.id);
@@ -7008,7 +7056,9 @@ document.addEventListener('keydown',e=>{
     // With nothing open, Escape ends the reading aloud and, mid-reply, means "stop", as it does in
     // the other chat apps, unless the reply is waiting for a yes or a no. Held down, the no must
     // not become a stop.
-    else if(performance.now()-_escClosed>700&&!refuseByKey(e)){ hush(); if(state.busy&&!e.repeat) abortGeneration(); }
+    else if(performance.now()-_escClosed>700&&!refuseByKey(e)){
+      if(vc.on||vc.dictating){ if(!e.repeat) voiceEsc(); return; }
+      hush(); if(state.busy&&!e.repeat) abortGeneration(); }
   }
 });
 
@@ -7032,7 +7082,7 @@ function stStatus(text,isErr){
 function stShowAll(all){
   const on=all&&PHONE_MEDIA.matches;
   $('.st-card').classList.toggle('all',on); $('#stBack').hidden=!!all||!PHONE_MEDIA.matches;
-  $('#stPaneTitle').textContent=on?'Settings':ST_PANES[_stPane];
+  $('#stPaneTitle').textContent=on?'Settings'+(IS_REMOTE&&theComputer.name?' on '+theComputer.name:''):ST_PANES[_stPane];
 }
 $('#stBack').onclick=()=>{ stShowAll(true); refocus($('.st-tab.active')); };
 PHONE_MEDIA.addEventListener('change',()=>stShowAll(false));
@@ -7232,7 +7282,8 @@ async function setFree(on){
 function stFoldNote(){
   const now=state.settings.tuning||{}, was=state.settings.tuning_defaults||{};
   const n=[...document.querySelectorAll('#tnMore [data-tune]')].filter(el=>(now[el.dataset.tune]??null)!==(was[el.dataset.tune]??null)).length;
-  $('#tnChanged').textContent=n?n+' changed':'';
+  const kept=_tuneStatus&&_tuneStatus.context_memory, all=n+(kept&&kept.kind&&!kept.why_not?1:0);
+  $('#tnChanged').textContent=all?all+' changed':'';
 }
 function stFillModels(){
   const s=state.settings||{}, sel=$('#setModel'); if(!sel||sel===document.activeElement) return;
@@ -7358,7 +7409,7 @@ function stRenderToolGroups(){
 }
 // What a tool still needs before it can do anything, under its own switch. Browser, GitHub and MCP
 // could be switched on and said "Saved", and nothing told the person that this wasn't all.
-const ST_NEEDS={browser:stNeedsChrome,github:has=>has.token?'':svLink('GitHub isn\u2019t connected yet.'),life:stNeedsAccounts};
+const ST_NEEDS={web:stNeedsSearch,browser:stNeedsChrome,github:has=>has.token?'':svLink('GitHub isn\u2019t connected yet.'),life:stNeedsAccounts};
 const svLink=text=>'<p class="st-needs-line"><span class="st-dot" aria-hidden="true"></span>'+text+'</p>'+stDo('open-connections','Open Connections');
 // Drawn only when something about it changed: a half-typed token would go, and the focus.
 function stKeepFill(box,now,draw,other){
@@ -7392,7 +7443,27 @@ function stNeedsChrome(has){
   return line('Chrome isn\u2019t connected yet.')+note(has.note||'It takes an extension, which comes with Cagentic. Add it once, and it connects by itself:')+'<ol class="st-steps">'+
     '<li>Open <code>chrome://extensions</code> in Chrome, or <code>edge://extensions</code> in Edge. '+stDo('copy-page','Copy address')+'</li>'+
     '<li>Switch on \u201cDeveloper mode\u201d, and leave it on.</li>'+
-    '<li>Press \u201cLoad unpacked\u201d, '+(IS_MAC?'then \u2318 Shift G, and paste':'paste')+' this folder there, and choose it. '+stDo('copy-extension','Copy path')+'<code class="st-path">'+esc(has.folder)+'</code></li></ol>';
+    '<li>Press \u201cLoad unpacked\u201d, '+(theComputer.system==='mac'?'then \u2318 Shift G, and paste':'paste')+' this folder there, and choose it. '+stDo('copy-extension','Copy path')+'<code class="st-path">'+esc(has.folder)+'</code></li></ol>';
+}
+// Who is asked when the web is searched. What is chosen is tried at once, and what came of it
+// stands here: a key with a letter missing only showed as searches that found as little as before.
+function stNeedsSearch(has){
+  const one=(has.services||[]).find(s=>s.id===has.service), address=one&&one.needs==='address';
+  const site=one&&'<a href="'+esc(one.link)+'" target="_blank" rel="noopener noreferrer">';
+  const ready=one&&(!one.needs||has.has);
+  return '<div class="st-inline st-search"><label for="setSearch">Search with</label><select id="setSearch" class="st-select" data-do="search-service">'+
+      '<option value="">DuckDuckGo and Bing</option>'+(has.services||[]).map(s=>'<option value="'+esc(s.id)+'"'+(s.id===has.service?' selected':'')+'>'+esc(s.title)+'</option>').join('')+'</select></div>'+
+    (one&&one.needs?'<div class="st-inline"><input id="setSearchKey" class="st-input mono" type="'+(address?'text':'password')+'" spellcheck="false" autocomplete="off" aria-label="'+esc(one.title)+' '+one.needs+'" placeholder="'+
+      esc(address?has.address||'http://localhost:8080':has.has?'Saved'+(has.hint?', ends in '+has.hint:'')+'. Paste to replace':'Paste the key')+'" />'+
+      stDo('search-save','Save')+(has.has?stDo('search-remove','Remove','quiet'):'')+'</div>':'')+
+    (ready&&has.works?'<p class="st-needs-line"><span class="st-dot on" aria-hidden="true"></span>'+esc(one.title)+' works.</p>':'')+
+    (has.problem?'<small class="st-provider-note st-problem" role="status">'+esc(has.problem)+' DuckDuckGo and Bing are asked until it works.</small>':'')+
+    '<small class="st-provider-note">'+(one?esc(one.about)+' '+site+(one.needs==='key'&&!has.has?'Get a key':'Learn more')+'</a>. What is searched for is sent there.':'Free, and they sometimes turn a program away. A search service is more dependable, above all for deep research.')+'</small>';
+}
+async function stSearch(patch,done){
+  if('search_service' in patch?patch.search_service:patch.search_key) stStatus('Trying it\u2026');
+  const ok=await saveSetting(patch), has=((state.settings||{}).connections||{}).web||{};
+  if(ok) stStatus(has.problem?'':done);
 }
 function stNeedsGithub(has){
   const token='Token'+(has.hint?' ending '+has.hint:'')+(has.from_env?' from an environment variable':'');
@@ -7570,6 +7641,12 @@ stOn('click',e=>{
     if(!box.value.trim()){ box.focus(); stStatus('Paste the token first.',true); return; }
     stGithub(box.value.trim(),btn);
   }
+  else if(what==='search-remove') stSearch({search_key:''},'Removed');
+  else if(what==='search-save'){
+    const box=$('#setSearchKey');
+    if(!box.value.trim()){ box.focus(); stStatus(box.type==='text'?'Type the address first.':'Paste the key first.',true); return; }
+    stSearch({search_key:box.value.trim()},'Saved');
+  }
   else if(what==='server-check') stServer({do:'check',name:btn.dataset.name});
   else if(what==='server-add'){
     const box=$('#setServer');
@@ -7593,11 +7670,12 @@ stOn('click',e=>{
   }
 });
 stOn('change',e=>{
+  if(e.target.id==='setSearch') stSearch({search_service:e.target.value},'Saved');
   if(e.target.dataset.do==='server-switch') stServer({do:'switch',name:e.target.dataset.name,on:e.target.checked});
 });
 stOn('keydown',e=>{
   if(e.key!=='Enter'||e.target.tagName!=='INPUT') return;
-  const go=e.target.id==='setGithubToken'?$('[data-do="github-save"]'):e.target.closest('.st-join')?$('[data-do="account-add"]'):/^newPassword-/.test(e.target.id)?e.target.nextElementSibling:null;
+  const go=e.target.id==='setGithubToken'?$('[data-do="github-save"]'):e.target.id==='setSearchKey'?$('[data-do="search-save"]'):e.target.closest('.st-join')?$('[data-do="account-add"]'):/^newPassword-/.test(e.target.id)?e.target.nextElementSibling:null;
   if(go){ e.preventDefault(); go.click(); }
 });
 function stRenderKeys(){
@@ -7616,7 +7694,7 @@ function stRenderKeys(){
     ['Rename the chat','F2'],
     ['Copy the last reply','Mod Shift C'],
     ['Open settings','Mod ,'],
-    ...(SR?[['Voice input','Ctrl M']]:[]),   // some windows have none
+    ...(SR||(vc.status&&vc.status.installed)?[['Voice input','Ctrl M']]:[]),   // some windows have none
     ['Close a dialog or menu','Esc'],
   ];
   $('#stKeys').innerHTML=keys.map(([what,combo])=>'<div class="st-row"><div class="st-label"><span>'+esc(what)+'</span></div>'+keyCaps(combo)+'</div>').join('');
@@ -7634,7 +7712,7 @@ function openSettings(pane,opts={}){
   try{ remembered=sessionStorage.getItem('cagentic_settings_pane')||'general'; }catch(e){}
   stFieldError($('#setGwPort'),'');  // the field shows the saved port again, so its complaint goes too
   _stTyped.clear(); _stRefused.clear(); tnForget();
-  stStatus(''); stFill(); stRenderKeys(); populateVoiceSelect(); stDesktopFill(); stLoadMemory();
+  stStatus(''); stFill(); stRenderKeys(); populateVoiceSelect(); voiceStatus().catch(()=>{}); stDesktopFill(); stLoadMemory();
   stSelectPane(typeof pane==='string'?pane:remembered);
   if(typeof pane!=='string') stShowAll(true);
   openDialog('#settingsModal',$('#stBack').hidden?'.st-tab.active':'#stBack',returnFocus);
@@ -7957,7 +8035,7 @@ async function tnLoadStatus(){
   let got=null;
   try{ got=await api('/api/tuning'); }catch(e){}
   if(ask!==_tuneAsk) return;  // a newer question is on its way
-  _tuneStatus=got; tnFill();
+  _tuneStatus=got; tnFill(); stFoldNote();
 }
 // What an empty box means for this model. It was read as 0: "0K tokens", the slider at the far left,
 // and a warning that so little leaves no room for the chat, on every new installation.
@@ -8023,6 +8101,36 @@ function tnPaintCtx(){
   $('#tnCtxOther').textContent=own?ctxTokens(own,own)+' tokens':'';
   if(!_tnMoving) tnCtxHint(length);
 }
+// How much memory Ollama keeps the context in. Ollama reads that when it starts, so a change restarts
+// it, after a yes. What it frees differs tenfold between models, so the number is the chosen one's.
+let _tnKeeping=false;
+function tnPaintKeep(){
+  const el=$('#tnKeep'), hint=$('#tnKeepHint'), told=_tuneStatus&&_tuneStatus.context_memory, kind=told?told.kind:'';
+  if(![...el.options].some(o=>o.value===kind)) el.add(new Option(kind,kind));
+  el.value=kind; el.disabled=_tnKeeping||!told||!!told.why_not;
+  if(_tnKeeping){ hint.textContent='Ollama is restarting\u2026'; return; }
+  let text='Keeps what a model has read of the chat in less memory, for every model that runs with Ollama. About half rarely changes the answers, a quarter can.';
+  const limits=(_tuneStatus&&_tuneStatus.limits)||{}, cost=limits.context_cost;
+  if(cost){
+    const tokens=Math.min(state.settings.tuning.num_ctx||tnAuto(),limits.context||Infinity), full=cost.token*tokens+cost.fixed;
+    const share=told.shares[kind], frees=full*(1-(share||told.shares.q8_0));
+    text+=' With this model and '+tnK(tokens)+' of context, '+(share?'it frees':'half frees')+' about '+(frees<1e8?'0.1':(frees/1e9).toFixed(1))+' GB.';
+  }
+  hint.textContent=text+' '+(told&&told.why_not||'Ollama restarts for a change.');
+}
+async function tnKeep(kind){
+  _tnKeeping=true; tnPaintKeep(); stStatus('Saving\u2026');
+  try{
+    const got=await api('/api/ollama/context-memory',{kind});
+    ++_tuneAsk; _tuneStatus=got; stStatus(got.problem||'Saved',!!got.problem); memPoll();
+  }catch(e){ stStatus(e.message||'Couldn\u2019t change the context memory. Try again.',true); }
+  _tnKeeping=false; tnFill(); stFoldNote();
+}
+$('#tnKeep').addEventListener('change',e=>{
+  const kind=e.target.value; tnPaintKeep();  // as it is, until somebody has said yes
+  showConfirm('Ollama restarts for this. Its models leave the memory, and another program that is using one is cut off.',
+    ()=>tnKeep(kind),{title:'Restart Ollama?',ok:'Restart Ollama',danger:false});
+});
 function tnFill(){
   const t=(state.settings&&state.settings.tuning)||null; if(!t) return;
   const active=document.activeElement, st=_tuneStatus, limits=(st&&st.limits)||{}, params=limits.parameters||{};
@@ -8044,7 +8152,7 @@ function tnFill(){
   $('#tnCompactVal').textContent=t.compact_at+'%';
   if($('#setTemp')!==active) stFillTemp();
   $('#tn-num_ctx').placeholder='Auto ('+tnK(tnAuto())+')';
-  tnPaintCtx();
+  tnPaintCtx(); tnPaintKeep();
   $('#tnThinkHint').textContent=limits.thinks==='never'?'For models that can reason. The one you have chosen answers right away, on or off.'
     :limits.thinks==='always'?'For models that can reason. The one you have chosen always thinks first, on or off.':TN_THINK;
   $('#tnLayersHint').textContent='0 runs the model on the processor only. Automatic fits as many as it can.'+(limits.layers?' This model has '+limits.layers+'.':'');
@@ -8129,11 +8237,14 @@ $('#tnBigRange').addEventListener('input',e=>{
   $('#tnBigVal').textContent=ctxTokens(n,n); e.target.setAttribute('aria-valuetext',ctxTokens(n,n)+' tokens'); tnCtxHint();
 });
 $('#tnBigRange').addEventListener('change',e=>{ if(!_tnBigSaving) tnSetBig(tnSizes()[+e.target.value]); });
-$('#tnReset').onclick=()=>showConfirm('Everything on this page goes back to its original value, temperature included.',
+function tnKept(){ const told=_tuneStatus&&_tuneStatus.context_memory; return !!(told&&told.kind&&!told.why_not); }
+$('#tnReset').onclick=()=>showConfirm('Everything on this page goes back to its original value, temperature included.'+(tnKept()?' Ollama restarts for the context memory.':''),
   async()=>{
     tnForget(); const kept=await saveSetting({tuning_reset:true}); memPoll();
     const usual=tnSizes().length>1&&_tuneStatus.usual;
-    if(kept&&usual&&usual!==_tuneStatus.context) tnSetBig(usual);
+    const full=kept&&tnKept();
+    if(kept&&usual&&usual!==_tuneStatus.context) await tnSetBig(usual);
+    if(full) tnKeep('');
   },{title:'Reset this page?',ok:'Reset'});
 $('#tokenStats').onclick=toggleContextPanel;
 $('#hmContext').onclick=e=>{ e.stopPropagation(); toggleContextPanel(); };
@@ -8435,11 +8546,11 @@ const SEARCH_WORDS={
   setMemory:'facts about me', stMemTitle:'memories facts about me forget delete', stSkillTitle:'delete',
   models:'ai provider cloud local chatgpt claude', setModel:'ai llm', lblEffort:'thinking reasoning', setStream:'typing live streaming', setOllamaHost:'server host url',
   setOpenaiKey:'password token secret chatgpt gpt login account', setOpenaiBase:'server host url endpoint', setAnthropicKey:'password token secret claude login account',
-  tuning:'advanced speed slow performance memory', 'tn-num_ctx':'memory tokens window', 'tn-think':'reasoning', setTemp:'creative random',
+  tuning:'advanced speed slow performance memory', 'tn-num_ctx':'memory tokens window', tnKeep:'kv cache quantization q8_0 flash attention compress shrink', 'tn-think':'reasoning', setTemp:'creative random',
   'tn-keep_alive':'ram vram unload', 'tn-num_gpu':'gpu vram', 'tn-num_thread':'cpu cores', 'tn-read_timeout':'timeout wait', 'tn-num_predict':'tokens length',
-  tools:'permissions abilities plugins', 'tg-web':'internet online', 'tg-reminders':'alarm schedule', setYolo:'permission ask confirm approve approval allow yolo', setWinSandbox:'sandbox',
+  tools:'permissions abilities plugins', 'tg-web':'internet online search engine tavily brave searxng ollama key deep research', 'tg-reminders':'alarm schedule', setYolo:'permission ask confirm approve approval allow yolo', setWinSandbox:'sandbox',
   'tg-shell':'terminal shell bash powershell', 'tg-browser':'extension websites', 'tg-github':'token', 'tg-mcp':'connect connectors', 'tg-life':'events appointments email mail mailbox google outlook',
-  voice:'speech speak talk sound audio microphone mic dictation', prefVoiceOut:'speak talk sound voice', setVoice:'speaker language', lblRate:'faster slower voice', stVoiceTest:'voice test',
+  voice:'speech speak talk sound audio microphone mic dictation', stVcTitle:'talk speak microphone hands free conversation call download', setChatVoice:'speaker man woman', prefVoiceOut:'speak talk sound voice', setVoice:'speaker language', lblRate:'faster slower voice', stVoiceTest:'voice test',
   notifications:'alerts alarm bell', setProactive:'calendar notifications alarm schedule', setDesktopNotifications:'alerts popups bell quiet mute reminders',
   devices:'phone mobile tablet network tailscale vpn remote', setTailscale:'phone tablet remote vpn away anywhere', setLan:'phone wifi wlan', stPairBtn:'phone tablet connect', stDevicesRemoveAll:'phone tablet remove',
   shortcuts:'keyboard keys hotkeys', data:'privacy backup files', stExport:'save download backup', stExportAll:'save download backup',
@@ -8495,6 +8606,7 @@ function paletteActions(){
     {icon:'i-theme',label:'Switch to '+(theme==='dark'?'light':'dark')+' theme',name:'theme',words:'dark light night mode colours colors',run:()=>applyTheme(theme==='dark'?'light':'dark')},
     {icon:'i-sidebar',label:'Show or hide the sidebar',name:'sidebar',keys:'Mod B',words:'list panel',run:()=>toggleSessions()},
     {icon:'i-folder',label:'New project',words:'create folder',run:()=>showNewProjectModal()},
+    ...($('#voiceBtn').hidden?[]:[{icon:'i-voice',label:vc.on?'End voice chat':'Start voice chat',words:'talk speak microphone hands free call conversation',run:()=>vc.on?voiceEnd():voiceStart()}]),
     {icon:'i-volume',label:(state.voiceOut?'Stop reading':'Read')+' replies aloud',words:'voice speak speech sound',run:()=>toggleVoiceOut()},
   ];
   if(here) acts.push(
@@ -8939,7 +9051,7 @@ const mb={
   // How each search tab was left (see mbKeep), the search its results answer, and what is folded out.
   kept:{}, shownFor:'', lent:{}, more:new Set(), lead:false,
   files:{}, installed:[], known:false, listError:'', ollamaUp:true, ollamaReason:'', askedAt:0, asleep:[], pulls:[], pollTimer:null,
-  searchTimer:null, seq:0, listSeq:0, pullSeq:0, fileSeq:0, goTo:'', want:'', shape:null, loading:false, error:'', settling:new Set(), deleting:new Set(),
+  searchTimer:null, seq:0, listSeq:0, pullSeq:0, fileSeq:0, goTo:'', want:'', shape:null, loading:false, error:'', settling:new Set(), deleting:new Set(), moving:new Set(),
   said:[], pressed:new Map(), stoppedAt:0, // the gateway's list of downloads, and what was pressed since (see mbPress)
 };
 function mbCount(n){
@@ -8967,15 +9079,16 @@ function mbKey(name){
 // Until the list of installed models has been answered once, the menu's names stand in for it:
 // guessing "nothing" offered an installed model for download.
 // Ollama being off uninstalls nothing either, so the names it last gave still count then.
-function mbInstalledSet(){ return new Set((mb.known?[...mb.installed.map(m=>m.name),...mb.asleep]:state.settings.models||[]).map(mbKey)); }
-function mbInstalledRow(name){ return mb.installed.find(m=>mbKey(m.name)===mbKey(name)); }
+function mbInstalledSet(){ return new Set((mb.known?[...mb.installed.flatMap(m=>[m.name,...m.shared||[]]),...mb.asleep]:state.settings.models||[]).map(mbKey)); }
+// A file of Ollama's that Magnitude runs is one row, and goes by Ollama's names for it as well.
+function mbInstalledRow(name){ const key=mbKey(name); return mb.installed.find(m=>mbKey(m.name)===key)||mb.installed.find(m=>(m.shared||[]).some(n=>mbKey(n)===key)); }
 // The copy on this computer of the model that a search result stands for, whoever packed it and
 // whichever engine has it: "qwen4:35b-a3b" from Ollama was offered as new under Hugging Face.
 function mbMine(identity){
   const all=identity?mb.installed.filter(m=>m.identity===identity&&!m.remote):[];
   return all.find(m=>mbKey(m.name)===mbKey(state.settings.model))||all[0]||null;
 }
-function mbFrom(m){ return m.source==='found'?'another app':modelParts(m.name).owner||(isBig(m.name)?'Magnitude':'Ollama'); }
+function mbFrom(m){ return (m.shared||[]).length?modelParts(m.shared[0]).owner||'Ollama':m.source==='found'?'another app':modelParts(m.name).owner||(isBig(m.name)?'Magnitude':'Ollama'); }
 // What to call a model when asking for it: the name it is installed by, if it is.
 function mbOwnName(name){ return (mbInstalledRow(name)||{name}).name; }
 function mbPull(name){ return mb.pulls.find(p=>mbKey(p.model)===mbKey(name)); }
@@ -9214,7 +9327,7 @@ function mbLabelLater(ask,wait=700){
 }
 function mbShowFiles(repo){
   const info=mb.files[repo], box=$('#mbQuants'); if(!info||!box) return;
-  const mine=mbMine((mb.group||{}).identity), isMine=q=>!!mine&&mbKey(q.model)===mbKey(mine.name);
+  const mine=mbMine((mb.group||{}).identity), isMine=q=>!!mine&&[mine.name,...mine.shared||[]].some(n=>mbKey(n)===mbKey(q.model));
   const rows=(info.quants||[]).map(q=>({model:q.model,name:q.label,size:q.size,fit:info.unsupported?'':q.fit,note:q.fit_note,
     hint:q.hint,wanted:mbIsWanted(q),best:q.model===info.recommended&&!info.unsupported,mine:isMine(q),cant:q.downloadable===false&&!mbInstalledSet().has(mbKey(q.model))}));
   if(mine&&!rows.some(r=>r.mine)) rows.push({model:mine.name,name:(modelParts(mine.name).owner&&modelParts(mine.name).build)||mine.name,size:mine.size,fit:mine.fit,note:mine.fit_note,mine:true,from:mbFrom(mine)});
@@ -9380,6 +9493,8 @@ async function mbLoadFiles(repo,wait=1500){
   // A search doesn't always tell the kind of model, and without it Magnitude wasn't thought of.
   const big=(r.quants||[]).find(q=>isBig(q.model)&&q.fit==='slow');
   if(mb.tab==='hf'&&row&&row.fit==='no'&&big){ Object.assign(row,{fit:'slow',fit_note:big.fit_note,big:true}); mbRenderHfList(); }
+  // The search went by the size. By now Magnitude itself has said that none of them fits.
+  if(mb.tab==='hf'&&row&&row.big&&row.fit!=='no'&&(r.quants||[]).length&&r.quants.every(q=>q.fit==='no')){ Object.assign(row,{fit:'no',fit_note:r.quants[0].fit_note,big:false}); mbRenderHfList(); }
   if(mb.selected===repo&&(!had||had.raw!==r.raw)) mbShowFiles(repo);
   // Ollama was busy, and hasn't said yet whether it can run this kind of model.
   if(r.asking&&wait<30000) setTimeout(()=>{ if(seq===mb.fileSeq&&mbIsOpen()&&mb.tab==='hf'&&mb.selected===repo) mbLoadFiles(repo,wait*2); },wait);
@@ -9409,7 +9524,8 @@ function mbActionButton(model,opts={}){
 }
 // For a model that is on this computer: Use, or why there is nothing to press.
 function mbUseButton(model,primary=false){
-  const row=mbInstalledRow(model);
+  const row=mbInstalledRow(model); if(row) model=row.name;
+  if(mb.moving.has(mbKey(model))) return '<span class="mb-state-pill">Switching…</span>';
   if(mb.deleting.has(mbKey(model))) return '<span class="mb-state-pill">Deleting…</span>';
   if(mbKey(state.settings.model)===mbKey(model)) return '<span class="mb-state-pill ok"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>Selected</span>';
   if(row&&row.unsupported) return mbCantRun(row.unsupported);
@@ -9655,18 +9771,19 @@ function mbRenderInstalled(again){
     '<div class="mem-total hidden" data-mem-total><span></span><button class="mm-mem is-in" type="button" data-mem-all>Unload all</button></div></div>'+
     (mb.ollamaUp?'':'<div class="mb-callout"><svg class="ico sm" aria-hidden="true"><use href="#i-warning"/></svg><span>'+ollamaAway().title.replace(' yet','')+', so the models it runs aren’t listed.</span>'+ollamaAway().button('mb-btn')+'</div>')+
     rows.map(m=>{
-      const active=mbKey(state.settings.model)===mbKey(m.name), name=modelTitle(m.name), owner=modelParts(m.name).owner, going=mb.deleting.has(mbKey(m.name));
+      const active=mbKey(state.settings.model)===mbKey(m.name), name=modelTitle(m.name), owner=modelParts(m.name).owner, going=mb.deleting.has(mbKey(m.name))||mb.moving.has(mbKey(m.name));
       return '<div class="mb-row mb-installed'+(active?' active':'')+'" data-row="'+esc(m.name)+'">'+
         '<span class="mb-row-main"><span class="mb-row-title" title="'+esc(m.name)+'">'+esc(name)+'</span>'+
         (m.unsupported?'<span class="mb-row-sub is-bad">'+esc(m.unsupported)+'</span>'
           :(m.remote?'':'<span class="mb-row-sub mem-detail hidden" data-mem-detail="'+esc(m.name)+'"></span>')+
-           '<span class="mb-row-sub mm-facts">'+mbLine([m.remote||m.can_chat===false?'':fitWords(m.fit,m.fit_note,isBig(m.name)),m.modified?'Added '+mbAgo(m.modified):'',m.source==='found'?'From another app':'',owner])+'</span>')+'</span>'+
+           '<span class="mb-row-sub mm-facts">'+mbLine([m.remote||m.can_chat===false?'':fitWords(m.fit,m.fit_note,isBig(m.name)),m.modified?'Added '+mbAgo(m.modified):'',m.source==='found'&&!(m.shared||[]).length?'From another app':'',owner])+(m.takes==='better'&&!going?' \u00b7 <button class="mb-linkbtn" type="button" data-engine="'+esc(m.name)+'" title="Magnitude is made for models that are bigger than the graphics card. It uses the file that is here.">Run with Magnitude</button>':'')+'</span>')+'</span>'+
         (m.remote||m.unsupported||going?'':'<button class="mb-btn quiet hidden" type="button" data-mem="'+esc(m.name)+'"></button>')+
         '<span class="mb-row-size">'+esc(m.remote?'Cloud':fmtSize(m.size))+'</span>'+
         '<span class="mb-row-actions">'+mbUseButton(m.name)+(going?'</span></div>':
         '<button class="icon-btn mb-dots" type="button" data-dots="'+esc(m.name)+'" aria-haspopup="menu" aria-expanded="false" aria-label="More for '+esc(name)+'" title="More"><svg class="ico" aria-hidden="true"><use href="#i-more"/></svg></button></span></div>');
     }).join(''));
   mbBindActions(list); memPaint();
+  list.querySelectorAll('[data-engine]').forEach(b=>b.onclick=()=>mbRunWith(b.dataset.engine));
   list.querySelectorAll('[data-dots]').forEach(b=>b.onclick=e=>{ e.stopPropagation(); showModelCtx(e,b.dataset.dots); });
 }
 // What is done now and then to a model, out of the way of the one thing done to it daily. Load, Use
@@ -9681,12 +9798,14 @@ function showModelCtx(e,name){
   const menu=$('#ctxMenu'); menu.inert=false;
   menu.innerHTML=(m.remote||m.unsupported||!memCan(name)?'':item('mem','i-cube',inside?'Unload from memory':'Load into memory'))+
     (page?'<a class="ctx-item" role="menuitem" href="'+esc(page)+'" target="_blank" rel="noopener noreferrer">'+icon('i-external')+'Model page</a>':'')+
-    item('copy','i-copy','Copy its exact name')+(m.external?'':'<div class="ctx-sep"></div>'+item('delete','i-trash','Delete',' ctx-danger'));
+    (m.takes&&!m.unsupported?item('engine','i-retry','Run with '+(isBig(name)?'Ollama':'Magnitude')):'')+
+    item('copy','i-copy','Copy its exact name')+(m.external&&!(m.shared||[]).length?'':'<div class="ctx-sep"></div>'+item('delete','i-trash','Delete',' ctx-danger'));
   menu.classList.remove('hidden'); positionCtxMenu(menu,e);
   menu.querySelectorAll('.ctx-item').forEach(b=>b.onclick=ev=>{
     ev.stopPropagation(); hideCtx(true);
     const act=b.dataset.do;
     if(act==='mem') memAct(inside?'/api/models/unload':'/api/models/load',{model:name});
+    else if(act==='engine') mbRunWith(name);
     else if(act==='copy') copyText(m.name).then(()=>mbToast('Name copied'),()=>mbToast('Couldn’t copy the name.',true));
     else if(act==='delete') mbDelete(name);
   });
@@ -9723,6 +9842,19 @@ async function mbUse(model,button){
   if(mbIsOpen()) closeModels();
   input.focus();
 }
+// The same file, run by the other engine. Nothing is downloaded, and the same press takes it back.
+async function mbRunWith(model){
+  const key=mbKey(model), to=isBig(model)?'ollama':'magnitude', label=modelTitle(model), since=mm.changes, redraw=()=>{ mbRerender(); refreshModelMenu(); };
+  if(mb.moving.has(key)) return;
+  mb.moving.add(key); redraw();
+  try{
+    const r=await api('/api/models/engine',{model,engine:to});
+    mb.moving.delete(key);
+    if(r.settings) adoptSettings(r.settings,since);
+    mbTakeInstalled(r); await loadModelCatalog(); redraw(); memPoll(); refreshContextMeter();
+    mbToast((to==='ollama'?'Ollama':'Magnitude')+' runs '+label+' from now on.');
+  }catch(e){ mb.moving.delete(key); redraw(); mbToast(e.message||'Couldn’t switch. Try again.',true); }
+}
 // Deleting the selected model is allowed: the gateway goes on with another one on this computer, or
 // with none when that was the last. Which one is the gateway's to say, and is then kept to.
 function mbAfterDelete(spec){ return mb.after&&mbKey(mb.after.active)===mbKey(spec)?mb.after.next:null; }
@@ -9743,7 +9875,7 @@ function mbDelete(model){
   const label=modelTitle(model), row=mbInstalledRow(model), then=mbAfterDelete(model)||'';
   // Others may use the Ollama of another computer, and it is their model as well.
   const at=!isBig(model)&&(((state.settings.providers||{}).ollama)||{}).elsewhere?'the computer Ollama runs on':'this computer';
-  const stays=((row&&row.also)||[]).map(modelTitle);
+  const stays=row&&(row.shared||[]).length?[]:((row&&row.also)||[]).map(modelTitle); // with Magnitude it goes under all of them
   showConfirm((stays.length?'This frees no space: '+stays[0]+' is the same file under another name.':(row&&row.size?'This frees '+fmtSize(row.size)+(at==='this computer'?'':' on '+at)+'.':'It is removed from '+at+'.')+(row&&row.again===false?' If it was made on this computer, it can’t be downloaded again.':' You can download it again later.'))+mbDeleteNote(model),async()=>{
     const since=mm.changes, key=mbKey(model), redraw=()=>{ mbRerender(); mbRenderDownloads(); refreshModelMenu(); };
     const forNew=mbKey(state.settings.default_model)===key;
@@ -9992,7 +10124,6 @@ $('#modelsModal').addEventListener('click',e=>{ if(e.target.id==='modelsModal') 
 
 $('#sidebarModelsBtn').onclick=()=>openModels();
 $('#mmPulls').onclick=()=>openModels();
-if(IS_MAC) $('#mbTabRec').textContent='For this Mac';
 document.querySelectorAll('.mb-tab').forEach(b=>b.onclick=()=>mbSelectTab(b.dataset.tab));
 $('.mb-tabs').addEventListener('keydown',e=>{
   const tabs=[...document.querySelectorAll('.mb-tab')], at=tabs.findIndex(t=>t.dataset.tab===mb.tab);
@@ -10055,6 +10186,7 @@ try{
   if(localStorage.getItem('cagentic_voiceout')==='1') toggleVoiceOut();
 }catch(e){}
 
+voiceWire();
 syncSidebarUI();
 syncComposerState();
 boot();

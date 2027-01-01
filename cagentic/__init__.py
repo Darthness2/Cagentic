@@ -1,3 +1,3 @@
 """Cagentic — a local personal AI assistant powered by Ollama."""
 
-__version__ = "0.8.1.2"
+__version__ = "0.8.2"

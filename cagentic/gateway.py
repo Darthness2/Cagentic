@@ -66,27 +66,32 @@ from . import (
     loopback,
     magnitude,
     magnitude_builds,
+    magnitude_verdicts,
     mcp_auth,
     mcp_catalog,
     mcp_config,
     model_hub,
     model_memory,
     model_names,
+    ollama_env,
     ollama_support,
     paired_devices,
     permissions,
+    picture_part,
     plans,
     proactive,
     projects,
     reasoning,
     reminders,
     routines,
+    search_services,
     sessions,
     steps,
     storage,
     tailnet,
     tuning,
     versions,
+    voice,
     web,
     when,
 )
@@ -104,6 +109,7 @@ from .ollama_client import (
     names_of,
     sees_pictures,
 )
+from .picture_part import loads_size
 from .project_scope import command_summaries
 from .providers import (
     ACCESS,
@@ -499,6 +505,7 @@ class _Chat:
         self.name_tries = 0
         # The name it got while only something short was said, which a longer message may change.
         self.named_early = ""
+        self.spoken = False  # the message being answered was said aloud: see voice.py
 
     @property
     def id(self) -> str:
@@ -1169,6 +1176,7 @@ class Gateway:
         self._stopped: deque[str] = deque(maxlen=50)
         self._names: deque[str] = deque(maxlen=500)  # of the replies that were begun
         self._github_refused = ""  # why the account on this computer couldn't be used
+        self._search_said: str | None = None  # "" worked, or why not; None is not asked yet
         self._github_said: dict[str, str] = {}  # about the token saved last: see _use_github_token
         self._connecting: list[hang_up.Call] = []  # calendars and mailboxes: see change_account
         self._late_dials: set[str] = set()  # changed during a reply, and used from its end on
@@ -1192,9 +1200,12 @@ class Gateway:
             first=lambda: not self._model_spec,
             closes="Cagentic",
         )
+        self._restarting_ollama = threading.Lock()
         self.pulls.recall()
         self.images = image_files.Files()
         self.images.clean_up()
+        self.voice = voice.Voice()
+        self.voice.files.clean_up()
         self.model_memory = model_memory.ModelMemory(
             self._ollama_client,
             make_room=lambda hold, turn: self._make_room("ollama", hold, turn),
@@ -1414,6 +1425,7 @@ class Gateway:
     def stop(self) -> None:
         image_engine.close_all()
         self.images.download.cancel()
+        self.voice.close()
         background.close_all()  # before the errands: a helper is one, and has its own way to end
         self._ahead.stop()
         self._stop_learning()
@@ -1881,7 +1893,7 @@ class Gateway:
         # With another context length between two steps of a reply, Ollama loaded the model again in
         # the middle of the answer: minutes for a big one, spent on "Thinking" (Dec 2026).
         kept = [c.engine.client for c in chats if c.emit is not None]
-        kept = kept if name in tuning.MEMORY_OPTIONS else []
+        kept = kept if name in tuning.LOADS_AGAIN else []
         # The app's own engine answers nobody. It keeps what the next chat starts with.
         engines: list[Any] = [self.agent.engine, *(chat.engine for chat in chats)]
         if key.startswith("ollama."):
@@ -2110,7 +2122,7 @@ class Gateway:
     def _model_of(self, session: dict) -> tuple[str, Any, str]:
         """The model a chat goes on with, its client and its name there."""
         now = self._open
-        spec = self._model_for_chat(session.get("model") or "")
+        spec = self._model_for_chat(local_models.as_run(session.get("model") or ""))
         if spec != now.spec or getattr(now.client, "_session", None) is not None:
             # A connection to a cloud model isn't made for two replies at once.
             provider, name = _parse_model(spec)
@@ -2477,7 +2489,8 @@ class Gateway:
         """
         # A restart would kill a model download mid-stream. Ollama keeps the
         # layers, but the user would see their progress bar silently vanish.
-        if self.pulls.active() or self.big_pulls.active() or self.images.download.running():
+        downloading = self.images.download.running() or self.voice.files.running()
+        if self.pulls.active() or self.big_pulls.active() or downloading:
             return True
         return self._answering() or bool(background.running())
 
@@ -2647,7 +2660,7 @@ class Gateway:
         # the next step would find the other one there.
         replies = any(c.emit is not None and self._runs_here(c.engine) for c in self._all_chats())
         errands = any(not errand.ended for errand in list(self._errands))
-        if replies or errands or _learn.passes.using() or not chat.lock.acquire(blocking=False):
+        if replies or errands or _learn.passes.using() or not self._put_away(chat):
             return
         try:
             if chat.deleted:
@@ -2660,6 +2673,18 @@ class Gateway:
             chat.lock.release()
         if request is not None:
             read(**request)
+
+    def _put_away(self, chat: _Chat) -> bool:
+        """Take the lock of a chat in which nobody is answered, once its last reply is saved.
+
+        The page hears that a reply has ended a moment before that and asks at once. It was told no
+        for good then, and the next message was read from its first word (Jan 2027).
+        """
+        until = time.monotonic() + 5
+        while chat.emit is None and not hang_up.stopped() and time.monotonic() < until:
+            if chat.lock.acquire(timeout=0.05):
+                return True
+        return False
 
     # -- in the background ----------------------------------------------------
 
@@ -3506,7 +3531,7 @@ class Gateway:
         engine, client, spec = chat.engine, chat.engine.client, self._spec_of(chat.engine)
         model = engine.model
         chat.unnamed = words
-        if spec in self._slow_to_name:
+        if spec in self._slow_to_name or chat.spoken:  # a pause in a conversation is long
             return
         # An attachment by its name. Its whole path ended up in the sidebar.
         said = [
@@ -4080,9 +4105,54 @@ class Gateway:
                 "from_env": bool(from_env) and not state.github_token,
                 **self._github_said,
             },
+            "web": self._search_settings(),
             **self._services(bool(token)),
             "life": self._accounts() if "life" in active_groups(state.tool_groups) else {},
         }
+
+    def _search_settings(self) -> dict:
+        """Who is asked when the web is searched, for the row under "Web". Never the key."""
+        found = search_services.chosen(self.config)
+        needs = found.service.needs if found else ""
+        return {
+            "service": found.service.id if found else "",
+            "services": [
+                {"id": s.id, "title": s.name, "needs": s.needs, "about": s.about, "link": s.link}
+                for s in search_services.SERVICES
+            ],
+            "has": bool(needs and found and found.secret),
+            "hint": self._key_hint(found.secret) if found and needs == "key" else "",
+            "address": found.secret if found and needs == "address" else "",
+            "works": self._search_said == "",
+            "problem": self._search_said or "",
+        }
+
+    def _choose_search(self, data: dict) -> str:
+        """Save which search service is asked, or the key or address of the chosen one, and try
+        it. Returns what is wrong with what was typed.
+
+        One search is made right away: a key with a letter missing would otherwise show only as
+        searches that are no better than before."""
+        if "search_service" in data:
+            wanted = str(data["search_service"] or "")
+            if wanted and wanted not in search_services.BY_ID:
+                return "unknown search service"
+            _config.set_value(self.config, "search.service", wanted)
+        found = search_services.chosen(self.config)
+        if "search_key" in data:
+            if found is None or not found.service.needs:
+                return "Choose a search service first."
+            try:
+                secret = search_services.as_pasted(found.service, str(data["search_key"] or ""))
+            except ValueError as exc:
+                return str(exc)
+            place = search_services.place_of(found.service)
+            _config.set_value(self.config, f"search.{place}", secret or None)
+            found = search_services.chosen(self.config)
+        self._search_said = None
+        if found and (found.secret or not found.service.needs):
+            self._search_said = search_services.check(found, not self.agent.state.insecure_ssl)
+        return ""
 
     def _services(self, github: bool) -> dict:
         """The services that can be connected by their name, how each is doing, and the servers
@@ -4375,7 +4445,10 @@ class Gateway:
             found = _on_this_computer(self.config, hurry=True)
         # Magnitude keeps no dates, and what somebody fetched for it they fetched on purpose.
         models = self._listed_models(found)
-        models.sort(key=lambda m: (local_models.is_big(m["name"]), m["modified"]), reverse=True)
+        models.sort(
+            key=lambda m: (local_models.is_big(m["name"]) and not m["shared"], m["modified"]),
+            reverse=True,
+        )
         return {
             "available": found.running,
             "reason": found.problem,
@@ -4419,7 +4492,17 @@ class Gateway:
         for m in models:
             m["identity"] = model_hub.which_model(m["name"], m["size"])
         host = self._ollama_client().host
+        moved = {}  # files of Ollama's that Magnitude runs: one row each, and that is its
+        for m in models:
+            m.setdefault("shared", [])
+            m["takes"] = "yes" if m["shared"] else ""
+            if m["shared"]:
+                m["also"] = names_of(host, m["shared"][0])
+                moved.update(dict.fromkeys((*m["also"], *m["shared"]), m))
         for m in found.ollama:
+            if str(m["name"]) in moved:
+                moved[str(m["name"])]["modified"] = m.get("modified_at") or ""
+                continue
             raw_details = m.get("details")
             details: dict = raw_details if isinstance(raw_details, dict) else {}
             name, size = str(m["name"]), int(m.get("size") or 0)
@@ -4447,10 +4530,19 @@ class Gateway:
                     # The search results say the same word of the same model from anybody else.
                     "identity": model_hub.which_model(name, size),
                     "unsupported": m.get("unsupported") or "",
+                    "shared": [],
+                    # Whether the other engine could run it, from the file that is here.
+                    "takes": local_models.can_take(
+                        {**m, "remote": remote, "family": family}, names_of(host, name), hw, context
+                    )
+                    if can_chat(m)
+                    else "",
                     **(
                         {"fit": "", "fit_note": ""}
                         if remote
-                        else fits(size, name, family, int(details.get("context_length") or 0))
+                        else fits(
+                            loads_size(m), name, family, int(details.get("context_length") or 0)
+                        )
                     ),
                 }
             )
@@ -4656,12 +4748,23 @@ class Gateway:
         architecture = info["architecture"]
         about = {"context": context, "longest": info["context_length"]}
         info = local_models.route_quants(
-            model_hub.fit_quants(info, hw, architecture=architecture, **about),
+            model_hub.fit_quants(
+                info,
+                hw,
+                bool(tuning.read(self.config, "pictures_on_demand")),
+                architecture=architecture,
+                **about,
+            ),
             architecture,
             hw,
             {str(m["name"]) for m in self._models_here(installed)},
             self.big_pulls.refused,
+            magnitude_verdicts.known(info["repo"], hw),
             **about,
+        )
+        # Its own word on what fits. Until that is there, ours stands.
+        weighing = any(local_models.is_big(q["model"]) for q in info["quants"]) and (
+            magnitude_verdicts.asking.about(info["repo"], hw, self._memory_unused)
         )
         info["why"] = local_models.why_magnitude(info, architecture, hw, **about)
         if info["cannot_chat"]:
@@ -4670,7 +4773,7 @@ class Gateway:
         ours = {q["model"] for q in info["quants"] if not local_models.is_big(q["model"])}
         known = self._kinds.look(1.0, after=before)
         if not ours or known.late or known.error:
-            return {**info, "unsupported": "", "asking": bool(ours) and known.late}
+            return {**info, "unsupported": "", "asking": weighing or bool(ours) and known.late}
         client = _build_client(self.config, "ollama")
         info = model_hub.mark_unreadable(
             info,
@@ -4687,7 +4790,7 @@ class Gateway:
             "unsupported": known.value.get(architecture, "")
             # Every file has a problem of its own: then it is the whole model's.
             or (problems[0] if problems and all(problems) else ""),
-            "asking": asking,
+            "asking": asking or weighing,
         }
 
     def library_search(self, query: str) -> dict:
@@ -4749,6 +4852,9 @@ class Gateway:
             going = image_files.by_id(self.images.download.what)
             name = going.name if going else "A model for pictures"
             return f"{name} is still downloading. If you quit now, what has arrived is deleted."
+        if not rows and self.voice.files.running():
+            lost = "If you quit now, what has arrived is deleted."
+            return f"Voice chat is still downloading. {lost}"
         if not rows:
             return ""
         if not any(p["completed"] for p in rows):
@@ -4904,6 +5010,54 @@ class Gateway:
             return {"error": str(exc)}, 502
         return self.tuning_status(), 200
 
+    def run_with(self, model: str, engine: str) -> tuple[dict, int]:
+        """Have the other engine run a model that is here, from the same file. What was chosen by its
+        old name goes on with the new one: the open chat and new chats now, others when opened."""
+        model = (model or "").strip()
+        provider, name = _parse_model(model)
+        if (provider, engine) not in (("ollama", "magnitude"), ("magnitude", "ollama")):
+            return {"error": "That isn't a model that can be run another way."}, 400
+        if not self._ollama_is_here():
+            return {"error": "Ollama runs on another computer, so its files aren't here."}, 400
+        if self._at_work(model):
+            busy = "This model is writing a reply. Change what runs it when that is done."
+            return {"error": busy}, 409
+        ours = {self._model_id(model)}
+        try:
+            if engine == "magnitude":
+                client = self._ollama_client()
+                names = names_of(client.host, name)
+
+                def clear() -> None:
+                    if picture_part.name_in_memory(client, name):
+                        self.model_memory.free(name)  # Ollama frees it by a name it still has
+                        picture_part.drop(client, name)
+
+                now = local_models.take_over(names, clear)
+                ours |= {self._model_id(n) for n in names}
+            else:
+                now = local_models.give_back(model)
+        except (OllamaError, RuntimeError) as exc:
+            return {"error": str(exc)}, 502
+        if not now:
+            return {"error": "Ollama doesn't have this model."}, 400
+        self._refresh_model_list()
+        default, selected = self._model_id(self.default_model), self._model_id(self._model_spec)
+        failed = ""
+        if selected in ours:
+            kept = self.default_model
+            failed = str(self.set_model(now).get("error") or "")
+            if default not in ours and not failed:
+                self._set_default(kept)  # choosing for the open chat chose for new ones, too
+        if default in ours and not failed:
+            self._set_default(now)
+        # In the memory of the old one it is no use any more.
+        if not self._at_work(model):
+            self.unload_model(model)
+        if failed:
+            return {"error": failed}, 502
+        return {**self.installed_models(), "settings": self.get_settings(), "model": now}, 200
+
     def _make_room(self, engine: str, hold: Callable[[str], bool], turn: int) -> None:
         """Before a load by *engine*: have the other one free what it holds, as Ollama does among
         its own models, and wait until it has.
@@ -5026,6 +5180,11 @@ class Gateway:
         the next to answer."""
         model = (model or "").strip()
         big = local_models.is_big(model)
+        host = self._ollama_client().host
+        # A file of Ollama's that Magnitude runs is Ollama's to delete, under all of its names:
+        # Magnitude only hides it.
+        shared = local_models.names_in_ollama(model)
+        names = sorted({n for s in shared for n in names_of(host, s)} | {*shared}) or [model]
         if not (
             magnitude.valid_model(local_models.bare(model))
             if big
@@ -5034,7 +5193,9 @@ class Gateway:
             return {"error": "That isn't a valid model name."}, 400
 
         def remove() -> None:
-            if big:
+            if shared:
+                magnitude.engine.let_go(local_models.bare(model))
+            elif big:
                 # Only it knows which files are the model's, so it has to be running.
                 if not magnitude.engine.ensure():
                     raise OllamaError(f"Nothing was deleted. {magnitude.engine.trouble}")
@@ -5052,20 +5213,22 @@ class Gateway:
                 )
             # Ollama deletes the files without freeing the model first, and Windows won't
             # remove a file a running model still has open.
-            self.model_memory.free(model)
-            try:
-                client.delete_model(model)
-            except OllamaUnreachableError:
-                # Off, and started for this as a load or a message starts it. It was the only click
-                # on a model that answered "nothing is listening at http://localhost:11434".
-                if problem := self._ensure_ollama_running():
-                    raise OllamaError(f"Nothing was deleted. {problem}") from None
+            self.model_memory.free(names[0])
+            for name in names:
                 try:
-                    client.delete_model(model)
+                    client.delete_model(name)
                 except OllamaUnreachableError:
-                    raise OllamaError(
-                        "Ollama stopped again before it had deleted the model. Try again in a moment."
-                    ) from None
+                    # Off, and started for this as a load or a message starts it. It was the only click
+                    # on a model that answered "nothing is listening at http://localhost:11434".
+                    if problem := self._ensure_ollama_running():
+                        raise OllamaError(f"Nothing was deleted. {problem}") from None
+                    try:
+                        client.delete_model(name)
+                    except OllamaUnreachableError:
+                        raise OllamaError(
+                            "Ollama stopped again before it had deleted the model. Try again in a moment."
+                        ) from None
+            local_models.deleted_in_ollama(names)
 
         try:
             changed, status = self._delete_model(model, remove, then)
@@ -5465,6 +5628,11 @@ class Gateway:
 
         return machine_name()
 
+    def this_computer(self) -> dict:
+        from .discovery import system
+
+        return {"name": self.advertised_name(), "system": system()}
+
     def lan_url(self) -> str:
         """The address a phone should use, rather than the loopback one."""
         from .discovery import local_ipv4
@@ -5714,6 +5882,9 @@ class Gateway:
                 self._github_refused = ""
                 if token:  # nobody pastes one to leave it unused
                     self._update_tool_groups({"github": True})
+        if "search_service" in data or "search_key" in data:
+            if wrong := self._choose_search(data):
+                errors.append(wrong)
         # Said out loud: this used to go to the log only, so Settings answered "Saved" on a full
         # disk or a read-only folder and the change was gone after a restart.
         not_saved = self._persist_command_config()
@@ -5731,6 +5902,7 @@ class Gateway:
             return ["tuning must map a setting to its value"]
         errors: list[str] = []
         stay = tuning.read(self.config, "keep_alive")
+        pictures = tuning.read(self.config, "pictures_on_demand")
         for name, value in changes.items():
             dial = tuning.BY_NAME.get(str(name))
             if dial is None:
@@ -5745,7 +5917,16 @@ class Gateway:
                 self._apply_shared_runtime_setting(dial.key, tuning.read(self.config, dial.name))
         if tuning.read(self.config, "keep_alive") != stay:
             self.model_memory.keep_as_set()
+        if tuning.read(self.config, "pictures_on_demand") != pictures:
+            work = threading.Thread(target=self._weigh_again, name="picture-part", daemon=True)
+            work.start()
+            work.join(2.0)  # so that the page mostly has it when it looks
         return errors
+
+    def _weigh_again(self) -> None:
+        """How much of each model comes into memory has changed, and with it how well it runs."""
+        picture_part.prepare(_build_client(self.config, "ollama"))
+        self._refresh_model_list()
 
     def tuning_status(self) -> dict:
         """What the active local model allows.
@@ -5759,19 +5940,62 @@ class Gateway:
             # What the meter under the chat says. The page showed the number saved for Ollama here:
             # 64K, about a model of Magnitude's that reads 128K.
             told = {"local": False, "model": name, "context": self._open_window()}
+            told["context_memory"] = self._context_memory()
             if provider == "magnitude" and name:
                 sizes = magnitude.engine.context_sizes(name)
                 told.update(sizes=sizes, usual=magnitude.usual_size(sizes))
             return told
         limits = _build_client(self.config, "ollama").model_limits(name)
+        memory = self._context_memory()
+        most = limits.get("context") or int(tuning.BY_NAME["num_ctx"].high)
+        longest = self._longest_context(name, limits.get("context") or 0)
         return {
             "local": True,
             "model": name,
             "limits": limits,
+            "context_memory": memory,
             # What an empty box for the context length gives this model.
             "auto_context": min(tuning.AUTO_CONTEXT, limits.get("context") or tuning.AUTO_CONTEXT),
-            "longest": self._longest_context(name, limits.get("context") or 0),
+            "longest": ollama_env.longer(longest, most, memory["kind"]),
         }
+
+    def _context_memory(self) -> dict:
+        """How much memory Ollama keeps the context in, and why that can't be changed here, if so."""
+        return {
+            "kind": ollama_env.chosen(),
+            "shares": ollama_env.SHARES,
+            "why_not": ollama_env.why_not(ollama_host(self.config)),
+        }
+
+    def set_context_memory(self, kind: Any) -> tuple[dict, int]:
+        """Have Ollama keep the context of its models in less memory, or in all of it again ("").
+
+        Ollama reads that when it starts, so a running one is restarted. A download waits for it
+        and goes on, and so does a load; a reply would be cut off, so that one goes first.
+        """
+        if not isinstance(kind, str) or kind and kind not in ollama_env.SHARES:
+            return {"error": "That isn't a size for the context memory."}, 400
+        if why := ollama_env.why_not(ollama_host(self.config)):
+            return {"error": why}, 400
+        if not self._restarting_ollama.acquire(blocking=False):
+            return {"error": "Ollama is restarting already. Try again in a moment."}, 409
+        try:
+            if kind == ollama_env.chosen():
+                return self.tuning_status(), 200
+            writing = [self._spec_of(c.engine) for c in self._all_chats() if c.emit is not None]
+            if any(_parse_model(spec)[0] == "ollama" for spec in writing):
+                busy = "Ollama has to restart for this, and a model is writing a reply."
+                return {"error": f"{busy} Change it when that is done."}, 409
+            self._end_errands("Ollama was restarted meanwhile.")
+            try:
+                ollama_env.choose(kind)
+            except OSError:
+                _log.warning("could not save Ollama's context memory", exc_info=True)
+                return {"error": "This couldn't be saved on this computer."}, 502
+            problem = ollama_env.restart(_build_client(self.config, "ollama"))
+        finally:
+            self._restarting_ollama.release()
+        return {**self.tuning_status(), **({"problem": problem} if problem else {})}, 200
 
     def _open_window(self) -> int:
         """How much the open chat's chosen model reads at once, by the same rule as the meter."""
@@ -5790,7 +6014,7 @@ class Gateway:
         hw, _ = self._computer()
         return hardware.longest_context(
             hw,
-            0 if m.get("remote_host") else int(m.get("size") or 0),
+            0 if m.get("remote_host") else loads_size(m),
             made_for or int(tuning.BY_NAME["num_ctx"].high),
             name=name,
             architecture=str(details.get("family") or ""),
@@ -6213,7 +6437,7 @@ class Gateway:
         (e.g. 'openai:gpt-4o', 'anthropic:claude-opus-4-8'). One that can't answer is refused, and
         the model there is stays.
         """
-        model, chat = (model or "").strip(), chat or self._open
+        model, chat = local_models.as_run((model or "").strip()), chat or self._open
         if not model:
             return {"model": chat.spec}
         problem = self._why_not(model)
@@ -6441,6 +6665,9 @@ class Gateway:
         return {
             "version": __import__("cagentic").__version__,
             "user_name": self.agent.state.user_name,
+            # Which computer this is. A phone can't know: it went by its own make, and called every
+            # computer a Mac.
+            "computer": self.this_computer(),
             "model": chat.spec,
             "chats": chats,
             "current": self.current_chat(chat),
@@ -6462,7 +6689,11 @@ class Gateway:
             for name, args, hint in GATEWAY_COMMANDS
             if name != "token" or self.lan or self.tailnet.wanted  # no phone could get here
         ]
-        for name, summary in command_summaries(self.engine.state.workspace).items():
+        own = command_summaries(self.engine.state.workspace)
+        if "research" not in own:
+            hint = "read many pages and write a report with sources"
+            rows.append({"name": "research", "args": "<question>", "hint": hint, "message": True})
+        for name, summary in own.items():
             if name not in GATEWAY_COMMAND_NAMES:
                 hint = f"{summary} (this folder)"
                 rows.append({"name": name, "args": "[text]", "hint": hint, "message": True})
@@ -6855,6 +7086,7 @@ class Gateway:
         emit,
         chat: _Chat | None = None,
         panels: bool | None = None,
+        spoken: bool = False,
     ) -> None:
         """One message and its reply. A caller that names the *chat* holds its lock."""
         if chat is None:
@@ -6864,6 +7096,7 @@ class Gateway:
                 return
         with self._freed_if_it_fails(chat):
             self._catch_up(chat)
+        chat.spoken = spoken
         self._reply_in(chat, message, emit, panels)
 
     @staticmethod
@@ -6909,6 +7142,7 @@ class Gateway:
                 # The lock is given back whatever happens: without that, every message was refused
                 # as "still working on the previous message" until the app was started again.
                 _log.warning("failed to finish a turn", exc_info=True)
+            chat.spoken = False
             chat.lock.release()
             self._let_go(chat)
             self.model_memory.reply_over()
@@ -6977,6 +7211,8 @@ class Gateway:
                         break
                     if not isinstance(call, hang_up.Errand):
                         self._go_first(spec)
+                    if chat is not None and hasattr(engine.client, "expect_pictures"):
+                        engine.client.expect_pictures(engine.model, engine.has_pictures())
                     if self._memory_of(spec).turn_of(_parse_model(spec)[1]):
                         waiting = spec  # already on its way, and a Cancel from here on counts
                 row, known = self._in_memory(spec)
@@ -7062,7 +7298,10 @@ class Gateway:
         """The memory settings that *engine* has its model loaded with."""
         from .ollama_client import OllamaClient
 
-        return engine.client.memory_options() if isinstance(engine.client, OllamaClient) else {}
+        if not isinstance(engine.client, OllamaClient):
+            return {}
+        pictures = not engine.client.pictures_on_demand or engine.has_pictures()
+        return {**engine.client.memory_options(), "pictures": pictures}
 
     def _wait_in_line(self, chat: _Chat, call: hang_up.Call) -> bool:
         """Wait until no reply comes before the one in *chat*. Returns whether there was any."""
@@ -7198,7 +7437,10 @@ class Gateway:
                 # Refresh the user's live goals/calendar context before every turn.
                 self._rebuild_suffix(chat)
                 with self._chat_settings_applied(chat, panels=panels):
-                    for ev in engine.submit_message(message, display_prompt=message):
+                    # Nobody wants to sit in silence while a model thinks, so it doesn't.
+                    how: dict[str, Any] = {"think": False} if chat.spoken else {}
+                    asked_of_it = f"{message}\n\n{voice.SPOKEN}" if chat.spoken else message
+                    for ev in engine.submit_message(asked_of_it, display_prompt=message, **how):
                         record.note(ev.kind, ev.data)
                         # With "user" the message has joined the chat, unless a hook refused it.
                         asked = ev.kind == "user" and "id" in ev.data
@@ -8088,8 +8330,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_phone_page()
             elif path == "/pair.js":
                 self._send(_PAIR_JS.encode("utf-8"), "application/javascript; charset=utf-8")
-            elif path == "/pictures.js":
-                self._send(_PICTURES_JS.encode("utf-8"), "application/javascript; charset=utf-8")
+            elif path in _SCRIPTS:
+                self._send(_SCRIPTS[path].encode("utf-8"), "application/javascript; charset=utf-8")
             elif path == "/app-icon.png":
                 self._send(_app_icon(), "image/png")
             elif path == "/":
@@ -8132,6 +8374,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(self._gw().get_settings())
         elif path == "/api/connections":
             self._json(self._gw().connections())
+        elif path == "/api/voice":
+            self._json(self._gw().voice.status())
         elif path == "/api/tuning":
             self._json(self._gw().tuning_status())
         elif path == "/api/chat/events":
@@ -8216,6 +8460,42 @@ class _Handler(BaseHTTPRequestHandler):
         else:
             self._send(b"There is no such page.", "text/plain; charset=utf-8", status=404)
 
+    def _post_voice(self, what: str, ears_and_mouth: voice.Voice) -> None:
+        if what == "hear":
+            # The sound as it is. As JSON it was three times as long, ten times a second.
+            if self._unread > self._MAX_JSON_BODY:
+                raise _Refused(413, TOO_LONG)
+            asked = parse_qs(urlparse(self.path).query)
+            page, afresh = (asked.get("page") or [""])[0], bool(asked.get("afresh"))
+            samples = self._read(self._unread) if self._unread else b""
+            self._json(ears_and_mouth.hear(page, samples, afresh))
+            return
+        b = self._body()
+        page = str(b.get("page") or "")
+        if what == "say":
+            speed = b.get("speed")
+            rate, samples = ears_and_mouth.say(
+                str(b.get("text") or ""),
+                str(b.get("voice") or ""),
+                float(speed) if isinstance(speed, (int, float)) else 1.0,
+                str(b.get("lang") or ""),
+            )
+            self._send(samples, "application/octet-stream", extra_headers={"X-Rate": str(rate)})
+            return
+        if what == "start":
+            ears_and_mouth.start(page, b.get("speaks") is not False)
+        elif what == "stop":
+            ears_and_mouth.stop(page or "-")
+        elif what == "download":
+            ears_and_mouth.files.start()
+        elif what == "cancel":
+            ears_and_mouth.files.cancel()
+        elif what == "remove":
+            ears_and_mouth.remove()
+        else:
+            raise _Refused(404, NO_SUCH_ROUTE)
+        self._json(ears_and_mouth.status())
+
     def _post(self) -> None:
         path = self.path.split("?")[0]
         # Pairing is the single route that cannot carry the token, because
@@ -8250,6 +8530,12 @@ class _Handler(BaseHTTPRequestHandler):
             self._deny()
             return
         gw = self._gw()
+        if path.startswith("/api/voice/"):
+            try:
+                self._post_voice(path.removeprefix("/api/voice/"), gw.voice)
+            except voice.VoiceError as exc:
+                raise _Refused(409, str(exc)) from exc
+            return
         if path == "/api/pair/open":
             self._json(gw.begin_pairing())
             return
@@ -8325,10 +8611,11 @@ class _Handler(BaseHTTPRequestHandler):
             # exist. Absent means "can render them", so existing clients are unaffected.
             raw_panels = b.get("panels")
             panels = raw_panels if isinstance(raw_panels, bool) else None
+            spoken = b.get("spoken") is True
             if chat is None:
-                self._stream_session(session_id, message, panels, name)
+                self._stream_session(session_id, message, panels, name, spoken)
             else:
-                self._stream_chat(message, chat, panels, name)
+                self._stream_chat(message, chat, panels, name, spoken)
             return
         if path == "/api/chat/edit":
             b = self._body()
@@ -8572,9 +8859,20 @@ class _Handler(BaseHTTPRequestHandler):
             result, status = gw.change_image_models(path.removeprefix("/api/images/"), asked)
             self._json(result, status=status)
             return
+        if path == "/api/models/engine":
+            data = self._body()
+            result, status = gw.run_with(
+                str(data.get("model") or ""), str(data.get("engine") or "")
+            )
+            self._json(result, status=status)
+            return
         if path == "/api/models/context":
             data = self._body()
             result, status = gw.set_model_context(str(data.get("model") or ""), data.get("tokens"))
+            self._json(result, status=status)
+            return
+        if path == "/api/ollama/context-memory":
+            result, status = gw.set_context_memory(self._body().get("kind"))
             self._json(result, status=status)
             return
         if path == "/api/models/unload":
@@ -8737,6 +9035,7 @@ class _Handler(BaseHTTPRequestHandler):
         chat: _Chat,
         panels: bool | None = None,
         name: str = "",
+        spoken: bool = False,
     ) -> None:
         """Answer a message in a chat whose lock is taken; it is given back in every case."""
         gw = self._gw()
@@ -8745,18 +9044,23 @@ class _Handler(BaseHTTPRequestHandler):
             self._refuse_message("empty message")
             return
         reply = Reply(chat.id, message, name)
-        gw._write_reply(reply, lambda emit: gw.run_turn(message, emit, chat, panels))
+        gw._write_reply(reply, lambda emit: gw.run_turn(message, emit, chat, panels, spoken))
         self._follow(reply)
 
     def _stream_session(
-        self, session_id: str, message: str, panels: bool | None = None, name: str = ""
+        self,
+        session_id: str,
+        message: str,
+        panels: bool | None = None,
+        name: str = "",
+        spoken: bool = False,
     ) -> None:
         """Answer a message of a client that says which chat it is for (a phone)."""
         chat, why = self._gw()._chat_for(session_id)
         if chat is None:
             self._refuse_message(why)
             return
-        self._stream_chat(message, chat, panels, name)
+        self._stream_chat(message, chat, panels, name, spoken)
 
     def _stream_chat_edit(
         self, index: int, message: str, chat: _Chat, message_id: str = "", name: str = ""
@@ -8790,8 +9094,9 @@ _CSS = _asset_text("app.css")
 _JS = _asset_text("app.js")
 _PAIR_HTML = _asset_text("pair.html")
 _PAIR_JS = _asset_text("pair.js")
-_PICTURES_JS = _asset_text("pictures.js")
-_PAGE = ("/", "/app.css", "/app.js", "/pictures.js", "/pair.js", "/app-icon.png")
+# Pictures, voice chat, and the part of that which runs on the browser's own thread for sound.
+_SCRIPTS = {f"/{name}": _asset_text(name) for name in ("pictures.js", "voice.js", "voice-mic.js")}
+_PAGE = ("/", "/app.css", "/app.js", "/pair.js", "/app-icon.png", *_SCRIPTS)
 
 
 @functools.lru_cache(maxsize=1)

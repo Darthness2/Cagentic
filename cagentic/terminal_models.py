@@ -34,6 +34,7 @@ from . import (
     local_models,
     magnitude,
     magnitude_builds,
+    magnitude_verdicts,
     model_hub,
     model_memory,
     model_names,
@@ -298,6 +299,9 @@ def _yes_or_size(offer: Offer, enter: bool) -> bool | str:
     return size or said in ("y", "yes") or enter and not said
 
 
+ITS_WORD = 20.0  # seconds to wait for Magnitude to say what fits, when it is running
+
+
 def _tags_of(q: dict) -> set[str]:
     """Everything a file of a repository goes by: Ollama's tag for it, its label, its name."""
     files = [str(file).rpartition("/")[2] for file in q.get("files") or ()]
@@ -441,6 +445,8 @@ class Engines:
         spec = str(engine.state.active_model_spec or engine.model)
         if parse_model(spec)[0] not in ("ollama", "magnitude") or sent_to(spec):
             return 0
+        if isinstance(engine.client, OllamaClient):
+            engine.client.expect_pictures(engine.model, engine.has_pictures())
         took = self.bring_in(spec, engine.stopping)
         if isinstance(engine.client, OllamaClient):
             engine.client.use_briefly(engine.model)  # also when it is stopped before the reply
@@ -650,10 +656,16 @@ class Engines:
             raise (NoSuchModel if other else ValueError)(info["cannot_chat"])
         kind = info["architecture"]
         about = {"context": context, "longest": info["context_length"]}
-        info = model_hub.fit_quants(info, machine, architecture=kind, **about)
+        spare = bool(tuning.read(self.cfg, "pictures_on_demand"))
+        info = model_hub.fit_quants(info, machine, spare, architecture=kind, **about)
         tags = [_tags_of(q) for q in info["quants"]]
         refused = self.big_pulls.refused
-        info = local_models.route_quants(info, kind, machine, have, refused, **about)
+        told: dict[str, dict] = {}
+        routed = local_models.route_quants(info, kind, machine, have, refused, **about)
+        if any(local_models.is_big(q["model"]) for q in routed["quants"]):
+            with busy("asking Magnitude what fits"):
+                told = magnitude_verdicts.asking.now(info["repo"], machine, ITS_WORD)
+        info = local_models.route_quants(info, kind, machine, have, refused, told, **about)
         ollama = self._ollama()
         info = model_hub.mark_unreadable(
             info,

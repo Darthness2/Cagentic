@@ -32,11 +32,13 @@ from . import (
     config,
     connections,
     github,
+    local_models,
     mcp_catalog,
     mcp_config,
     model_choice,
     processes,
     providers,
+    search_services,
     sessions,
     storage,
     terminal_models,
@@ -71,7 +73,8 @@ from .terminal_background import Beside
 from .tools import revert_edits as _revert_edits
 
 OUTPUT_FORMAT = click.Choice(("text", "json", "stream-json"), case_sensitive=False)
-SERVICE = click.Choice(("github", "openai", "anthropic"), case_sensitive=False)
+_SERVICES = ("github", "openai", "anthropic", "tavily", "brave")
+SERVICE = click.Choice(_SERVICES, case_sensitive=False)
 SHELL = click.Choice(("bash", "zsh", "fish"), case_sensitive=False)
 PERMISSION_MODE = click.Choice(("ask", "accept-edits", "plan", "yolo"), case_sensitive=False)
 
@@ -459,6 +462,12 @@ def _put_credential(cfg: dict, service: str, pasted: str, login: str) -> list[st
             )
         config.set_value(cfg, "github.token", token)
         return ["github.token"]
+    if service in search_services.BY_ID:
+        key = search_services.as_pasted(search_services.BY_ID[service], pasted)
+        config.set_value(cfg, _CREDENTIAL_KEYS[service], key)
+        # Nobody pastes one to leave it unused.
+        config.set_value(cfg, "search.service", service)
+        return [_CREDENTIAL_KEYS[service], "search.service"]
     try:
         new = providers.new_key(cfg, service, pasted)
     except providers.WrongKeyError as exc:
@@ -468,10 +477,26 @@ def _put_credential(cfg: dict, service: str, pasted: str, login: str) -> list[st
     return ["providers.openai.key_for", *(f"providers.{place}" for place in new)]
 
 
+def _try_search(cfg: dict) -> None:
+    """Say who searches the web from now on, after one search that shows whether it works."""
+    found = search_services.chosen(cfg)
+    if found is None:
+        ui.info("Searches go to DuckDuckGo and Bing.")
+        return
+    with terminal_models.busy(f"asking {found.name}"):
+        problem = search_services.check(found)
+    if problem:
+        ui.warn(f"{problem} Until that is settled, DuckDuckGo and Bing are asked instead.")
+    else:
+        ui.info(f"Searches go to {found.name}. It works.")
+
+
 _CREDENTIAL_KEYS = {
     "github": "github.token",
     "openai": "providers.openai.api_key",
     "anthropic": "providers.anthropic.api_key",
+    "tavily": "search.tavily_api_key",
+    "brave": "search.brave_api_key",
 }
 _CREDENTIAL_ENV = {
     "github": ("GITHUB_TOKEN", "GH_TOKEN"),
@@ -492,7 +517,7 @@ def _warn_credential_environment(service: str, *, login: bool) -> None:
 
 
 def _credential_environment(service: str) -> list[str]:
-    return [name for name in _CREDENTIAL_ENV[service] if os.environ.get(name)]
+    return [name for name in _CREDENTIAL_ENV.get(service, ()) if os.environ.get(name)]
 
 
 def _credential_mode(
@@ -1684,7 +1709,7 @@ def repl(
                 "diff": "/diff [N]",
                 "effort": "/effort [low|medium|high]",
                 "host": "/host [address]",
-                "logout": "/logout github|openai|anthropic",
+                "logout": f"/logout {'|'.join(_SERVICES)}",
                 "plan": "/plan [on|off]",
                 "resume": "/resume [id|number]",
                 "stream": "/stream [on|off]",
@@ -2586,6 +2611,9 @@ def repl(
                 if not _persist_config(arg1):
                     continue
                 applied = _apply_live_setting(arg1, v)
+                if arg1.startswith("search."):
+                    _try_search(cfg)
+                    continue
                 shown = "••••" if config.is_secret_key(arg1) else v
                 ui.info(
                     f"set {arg1} = {shown}"
@@ -2605,8 +2633,8 @@ def repl(
                 continue
             if cmd == "login":
                 svc = arg1.lower() if arg1 else ""
-                if svc not in {"github", "openai", "anthropic"}:
-                    ui.warn("usage: /login github|openai|anthropic")
+                if svc not in _SERVICES:
+                    ui.warn(f"usage: /login {'|'.join(_SERVICES)}")
                     continue
                 if arg2:
                     ui.warn(
@@ -2635,6 +2663,8 @@ def repl(
                 if svc == "github":
                     _apply_to_agent(agent, cfg)
                     ui.info("GitHub token saved.")
+                elif svc in search_services.BY_ID:
+                    _try_search(cfg)
                 else:
                     _use_new_access(svc)
                 _warn_credential_environment(svc, login=True)
@@ -2656,8 +2686,20 @@ def repl(
                         f"{service_name(cfg, svc)} key removed"
                         + ("; the current client is signed out." if live else ".")
                     )
+                elif svc in search_services.BY_ID:
+                    config.set_value(cfg, _CREDENTIAL_KEYS[svc], None)
+                    written = [_CREDENTIAL_KEYS[svc]]
+                    if config.get_value(cfg, "search.service") == svc:
+                        config.set_value(cfg, "search.service", "")
+                        written.append("search.service")
+                    if not _persist_config(*written):
+                        continue
+                    ui.info(
+                        f"{search_services.BY_ID[svc].name} key removed. Searches go to "
+                        f"{getattr(search_services.chosen(cfg), 'name', 'DuckDuckGo and Bing')}."
+                    )
                 else:
-                    ui.warn("usage: /logout github|openai|anthropic")
+                    ui.warn(f"usage: /logout {'|'.join(_SERVICES)}")
                     continue
                 _warn_credential_environment(svc, login=False)
                 continue
@@ -2949,6 +2991,11 @@ def repl(
                     replaced = agent.messages, asked[0]
                     agent.engine.messages = agent.messages[: asked[0]]
                 line = last_user_input
+            elif cmd == "research":
+                if not full_arg:
+                    ui.warn("usage: /research <question>")
+                    continue
+                # The engine knows what to do with it, like everywhere else.
             else:
                 import difflib
 
@@ -3397,7 +3444,7 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         ui.warn(f"ignoring invalid configured model={model_raw!r}")
         model_raw = None
     if isinstance(model_raw, str):
-        model_raw = model_raw.strip()
+        model_raw = local_models.as_run(model_raw.strip())
         provider, parsed_model = _parse_model_provider(model_raw)
         if not parsed_model:
             ui.warn(f"ignoring invalid configured model={model_raw!r}; model name is missing")

@@ -259,7 +259,11 @@ system depends on:
 The tools stand on leaves that hold what went wrong before: `text_files.py` (a file keeps its
 encoding, byte order mark and line ends), `documents.py` (Office and PDF, with `aes.py` for a PDF
 that anybody may open and nobody may change), `search.py` (glob and
-grep, the same with and without ripgrep), `known_folders.py` (where Desktop and Documents really are
+grep, the same with and without ripgrep), `made_files.py` (Word, Excel, PowerPoint and PDF files out of the Markdown that `write_file` gets
+for such a name: `make_docx.py`, `make_xlsx.py` with `formulas.py`, `make_pptx.py`, `make_pdf.py`
+with `fonts.py`; it keeps what each was made from, by the file's checksum, so `read_file` and
+`edit_file` work on that text, and never writes over a file another program has saved),
+`known_folders.py` (where Desktop and Documents really are
 when OneDrive has them), `processes.py`, `web.py` and `web_text.py` (a page as the
 article a person reads; every hop checked, every wait with an end).
 
@@ -303,6 +307,33 @@ one that fills it: it lets the model forget the question and write on.
 local models have no native reasoning knob. Thresholds (`COMPACT_TOKENS`, `LOOP_THRESHOLD`) are
 constants at the top of `engine.py`, commented with why they were retuned; read those before
 changing them.
+
+### Voice chat
+
+`voice_files.py` downloads what it needs after a click (the sherpa-onnx library from its PyPI wheel,
+unpacked and never installed; speech recognition, voice and speech detection from Hugging Face; all
+pinned by size and SHA-256). `voice_worker.py` calls the library through ctypes, in two processes
+("ears" and "mouth") that live only as long as the conversation: a crash in there must not take the app
+along, and the memory comes back. Raising the library's version means comparing its structures with
+the C header again. All of it stays on the processor, because the model fills the graphics card.
+`voice.py` decides when somebody has finished (`Listener`). The page (`voice.js`, loaded before `app.js`)
+has the microphone and plays the voice, since only the browser can take its own sound out of what it hears.
+What was said goes out as an ordinary message with `spoken`: a note behind the words (`voice.SPOKEN`),
+no thinking, and the chat's name only afterwards. Nothing else about the request changes, or a local
+model reads the chat again. A yes to a permission is never taken from a voice. `tests/real/voice.py` tries
+the real files on Windows and a Mac (workflow "Real engines").
+
+### Web search and deep research
+
+`search_services.py` is the table of services that can be chosen (`config["search"]`); `web.find()` asks
+the chosen one, then DuckDuckGo and Bing, and says so when it had to. None is ever taken unasked, since
+what is searched for goes there. `research.py` is deep research: the order of the work is code, and the
+model only plans searches, says what is missing and writes the report. A message that begins with
+`/research` starts it (`QueryEngine._to_research`); the button on the page only writes that prefix, so
+drafts, queues and edits need nothing of their own. What the model gets are passages in the pages' own
+words, never longer than `QueryEngine.room_for_result()`, or the middle is cut out before it is sent. The
+list under a report comes from the tool's result (`with_sources`), never from the model, and numbers go on
+counting through one chat.
 
 ### Staying resident
 
@@ -415,7 +446,8 @@ unknown stays unknown, never guessed) feeding `model_hub.recommend()`. `hardware
 only rule for what fits, everywhere and for both engines: "Runs well" is a model that fits the
 graphics card, or a mixture of experts that fits card and memory together. What Magnitude would run says so
 (`fitName` on the page, `local_models.fit_words` in the terminal), and what has no room in memory is slow
-with it, not too big (`with_magnitude`, an estimate: it decides itself before a download). `model_hub.identity()`
+with it, not too big (`with_magnitude`, an estimate). Its own answer, once it has given one, stands before ours
+(`magnitude_verdicts`, `local_models.as_told`). `model_hub.identity()`
 compares models across names and engines. Hugging Face results pass through `group_repos()`, which folds re-uploads of one model (same
 `base_model:quantized:` tag, or names that differ only by packaging) into one row with the rest
 under `variants`.
@@ -474,6 +506,16 @@ routines and helpers are `hang_up.Errand`s (`Gateway._errand`), and a learning p
 request to this computer goes through `loopback.py`: no proxy, and no two seconds per request on
 Windows for `localhost`.
 
+`picture_part.py` leaves the part of an Ollama model that sees pictures out of memory until a chat has
+one (`ollama.pictures_on_demand`, off by default). Ollama has no switch for it, so there is a second entry
+of the same file, `cagentic-without-pictures:<digest>`. Only `OllamaClient` knows of it: `_as_loaded` puts it
+into a request, `list_models_detailed` and `loaded_models` take it out again. Say how big a model is in
+memory with `loads_size(row)`, not `size`, and tell the client with `expect_pictures` before a reply loads.
+
+How much memory Ollama keeps the context in (Settings > Tuning, `ollama_env.py`) is no dial: Ollama reads
+it from its environment when it starts. The system's own record (the registry, launchd) is the only one,
+our config has none, and a change restarts Ollama. An Ollama we start gets it through `hand_on`.
+
 ### Two local engines, one list
 
 `local_models.py` makes Ollama and Magnitude one thing to the person: one list, one set of routes
@@ -489,6 +531,13 @@ as the first step of the first download that needs it, after a yes (`needs_setup
 refuses goes to Ollama if that can run it. It also lists the files in Ollama's folder; those copies
 are hidden while Ollama lists them (`installed()`), so read models from `Gateway.installed_models`.
 
+One file, either engine: `local_models.take_over` has Magnitude run a model of Ollama's from the file
+where it is, and `give_back` undoes that (`POST /api/models/engine`, offered by `can_take`). Its row is
+Magnitude's then, with Ollama's names for it under `shared`, and every list leaves Ollama's row out. A name
+that comes out of a chat or a setting goes through `as_run()` first, since it can be the other engine's.
+The file stays Ollama's: deleting it happens there, under all its names, because `magnitude models rm`
+only hides it.
+
 ### Magnitude, the second local engine
 
 `magnitude.py` installs, starts and manages Magnitude (Apache 2.0), which runs mixture-of-experts
@@ -499,10 +548,13 @@ because the HTTP API has no public route for them. Rules that matter:
 
 - Only a file in its own format asks for an update of an older Magnitude (`needs`, after a yes);
   `Engine._update` waits until ours is idle and never ends somebody else's.
+- `magnitude_verdicts.py` asks `magnitude models show` what fits before a download, only for the one
+  repository whose page is open (Hugging Face answers 429 after a few dozen, and then refuses downloads
+  too), and keeps the answer for a week and this computer. Nobody waits for it.
 - Nothing is installed without a click, and the version is pinned (`TESTED_VERSION`): it is 0.3.x
   with near-daily releases. Retest chat, a tool call and `simplify()` before raising it.
-- We stop only the `magnitude serve` this process started. Listing models never starts it;
-  picking, loading, messaging or deleting one of its models does, and so does a download.
+- We stop only the `magnitude serve` this process started. Listing models never starts it; an opened model
+  page does while nothing is in memory, and picking, moving, loading, messaging or deleting one of its models does, and so does a download.
 - With nothing loaded, the one we started ends after some minutes (`Engine._rest`): it kept 900 MB.
   Its list shows a load only once it has taken the order, so ours are counted (`Engine.at_work`).
 - A load frees the other engine first and waits until it has left the memory
@@ -602,6 +654,8 @@ cookie from `/api/pair`, then the page with the phone's own key in it; the cooki
 Where `tailscale serve --tcp` holds the port already, calls come in on 127.0.0.1 with that address as Host: that counts too.
 Another computer is another address (`/api/computers`, the sidebar's `#computerBtn`, on a phone only): it asks the
 person's own Tailscale devices for `/api/presence`, which tells the network a name and nothing more.
+What the page says about the computer comes from it (`computer` in the bootstrap, `theComputer` in `app.js`),
+never from `navigator`: that is the phone.
 `discovery.py` is a hand-rolled mDNS *responder* only (IPv4, `_cagentic._tcp.local.`)
 so a LAN client can find the gateway (it was built for the shelved iOS app, and runs only
 in LAN mode); it never browses.

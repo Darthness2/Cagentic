@@ -46,7 +46,8 @@ from . import (
 )
 from .model_hub import clean_model_name
 from .model_memory import model_key
-from .ollama_client import can_chat
+from .ollama_client import can_chat, names_of
+from .picture_part import loads_size
 from .providers import (
     CLOUD,
     PATIENCE,
@@ -203,9 +204,15 @@ def local(cfg: dict, *, wake: bool = False) -> tuple[list[Model], Unusable | Non
                 here = on_this_computer(cfg)
                 problem, stopped = here.problem, False
         about = _Here(cfg)
+        moved = {
+            n
+            for m in here.magnitude
+            for name in m.get("shared") or ()
+            for n in names_of(client.host, name)
+        }
         models = [
             *_magnitudes(here.magnitude, about),
-            *_ollamas(client, here.ollama, about),
+            *_ollamas(client, [m for m in here.ollama if m["name"] not in moved], about),
         ]
         specs = [m.spec for m in models]
         where = local_models.whereabouts(
@@ -269,7 +276,7 @@ def _ollamas(client: Any, rows: list[dict], here: _Here) -> list[Model]:
                 size,
                 where="runs on Ollama's servers" if away else "",
                 cant=cant,
-                notes=() if away else here.notes(name, family, size),
+                notes=() if away else here.notes(name, family, loads_size(row)),
                 row=row,
             )
         )
@@ -433,7 +440,7 @@ def resolve(
     *exact*: with `qwen3:8b` gone, answering with `qwen3:8b-q8_0` instead would be another model
     than the one that was chosen.
     """
-    typed = typed.strip()
+    typed = local_models.as_run(typed.strip())
     provider, name = parse_model(typed)
     if provider in CLOUD:
         return _cloud_model(provider, name, cfg, look=not exact)

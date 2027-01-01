@@ -236,9 +236,11 @@ def build_request(
     # The instructions take about a thousand tokens.
     room = max(600, (window or 8192) - ANSWER_TOKENS - 1000)
     chat = excerpt(messages, min(EXCERPT_TOKENS, room * 2 // 3))
-    memories = "\n".join(
-        f"- [{m.id}] {m.text}" for m in _known(chat, workspace, min(KNOWN_TOKENS, room // 3))
-    )
+    limit = min(KNOWN_TOKENS, room // 3)
+    profile = _profile(limit // 2)
+    limit -= text_tokens(profile)
+    memories = "\n".join(f"- [{m.id}] {m.text}" for m in _known(chat, workspace, limit))
+    memories = "\n".join(part for part in (profile, memories) if part)
     skill = ""
     if sum(1 for m in messages if m.get("role") == "tool") >= SKILL_TOOL_CALLS:
         try:
@@ -255,6 +257,25 @@ def build_request(
         skill=skill,
         chat=chat,
     )
+
+
+def _profile(limit: int) -> str:
+    """The lines of the person's own profile that fit: known as well, and not to be kept twice."""
+    from . import notes
+
+    out = []
+    try:
+        note = notes.profile()
+    except OSError:
+        note = None
+    for line in note.body.splitlines() if note else []:
+        if not (line := line.strip(" -*#\t")):
+            continue
+        limit -= text_tokens(line) + 2
+        if limit < 0:
+            break
+        out.append(f"- {line}")
+    return "\n".join(out)
 
 
 def _known(chat: str, workspace: Path | None, limit: int) -> list[Any]:
