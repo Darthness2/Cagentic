@@ -1060,9 +1060,19 @@ class Listings:
         self._at_it = False
         self._rests_until = 0.0
 
-    def about(self, rows: Iterable[dict], hw: hardware.Hardware) -> bool:
+    def known(self) -> frozenset[str]:
+        """The repositories whose sizes are known, to be handed to `about` after a search."""
+        return frozenset(_smallest.copy())
+
+    def about(
+        self, rows: Iterable[dict], hw: hardware.Hardware, known: frozenset[str] | None = None
+    ) -> bool:
         """Look into those of *rows* (see `find`) that need it; they replace the ones of the search
-        before. Whether there may be more to say about them in a moment."""
+        before. Whether there may be more to say about them in a moment.
+
+        *known* is what `known` said before the search. A size that came in after its row was judged
+        is more to say too: without it the page stopped asking, and the row stayed without a word.
+        """
         if hardware.fit(hw, 10**15) != "no":
             return False  # nothing is known about the computer, so sizes would say nothing
         # With those that are known by now: else each answer would bring the next dozen.
@@ -1082,7 +1092,8 @@ class Listings:
             if self._open and not self._at_it:
                 self._at_it = True
                 threading.Thread(target=self._work, name="cagentic-sizes", daemon=True).start()
-            return bool(self._open)
+            news = known is not None and any(r in _smallest and r not in known for r in first)
+            return bool(self._open) or news
 
     def _work(self) -> None:
         while True:

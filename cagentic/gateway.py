@@ -4608,12 +4608,13 @@ class Gateway:
             return model_hub.Here(*self._computer(), cannot_run)
 
         try:
+            listed = self._listings.known()
             found = model_hub.find(query, sort, here)
         except model_hub.HubError as exc:
             return {"error": str(exc), "results": []}
         rows = [row for shown in found["results"] for row in (shown, *shown["variants"])]
         local_models.name_engine(rows, *self._computer())
-        sizes = self._listings.about(found["results"], self._computer()[0])
+        sizes = self._listings.about(found["results"], self._computer()[0], listed)
         if known().late or known().error:
             return {**found, "asking": known().late or sizes}
         kinds = [

@@ -11,6 +11,7 @@ publishes a release.
 - **Large mixture-of-experts models are no longer "Too big"** where Magnitude can read what doesn't fit in
   memory from the disk. They say "Runs slowly with Magnitude" and why. "Too big" stays for what it
   can't run either.
+- **A label no longer goes missing** in a model search when the sizes came in while the list was being made.
 
 ## 0.8.1.1 — 2027-01-01
 
