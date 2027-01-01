@@ -972,9 +972,7 @@ def _about_servers(names: list[str], user_name: str, offered: connected_tools.Of
         out += (
             f"\n  Their tools begin with the name of the service ({first}). Use them on your own"
             f"\n  when {user_name} asks about something that is kept there, one after the other until"
-            "\n  you have what it takes: search, open what you found, then answer or change it. A"
-            "\n  search shows only titles, so open the page that fits in the same turn, without"
-            "\n  asking first. Leave out ids, dates and filters that nobody gave you."
+            "\n  you have what it takes: search, open what you found, then answer or change it."
         )
     if not offered.complete:
         more = f"More than you see: {', '.join(sorted(told))}. " if told else ""

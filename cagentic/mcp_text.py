@@ -209,6 +209,58 @@ def stand_in(arguments: Any, key: str = "") -> str:
     return next((found for value, name in inside if (found := stand_in(value, name))), "")
 
 
+_SEARCHES = re.compile(r"search|find|query", re.IGNORECASE)
+_OPENS = re.compile(r"fetch|get|read|retrieve|open", re.IGNORECASE)
+_A_PLACE = re.compile(r"(id|url|uri|key|slug)$", re.IGNORECASE)
+_A_HIT = re.compile(r"\w{4}[\s\S]*\d")
+# All that `next_step` says, to the letter. It is for the model, so a step on the page leaves it out,
+# and nothing else may look like it, or a stranger's page could hide words from the person.
+_NEXT_STEP = re.compile(
+    r"\n\[Not from the service\."
+    r"(?: These are only hits\. Open the one that fits(?: with [\w-]+)? now, without asking, then"
+    r" answer from what it says\.)?"
+    r"(?: This search was limited by [\w, -]+\. If nobody asked for that, and the right one is"
+    r" missing, search again without it\.)?\]$"
+)
+
+
+def without_next_step(said: str) -> str:
+    return _NEXT_STEP.sub("", said)
+
+
+def next_step(server: str, tools: list[dict], tool: dict, given: dict, said: str) -> str:
+    """What to do with the answer of a search, for models that stop there, or "".
+
+    Qwen3 4B, asked when the flight leaves, searched, named the two pages it found and asked whether
+    it should open one. In the system prompt the same words changed nothing: they stood too far back.
+    It also limited the search to pages made since today, and what such a search doesn't find looks
+    like it isn't there.
+    """
+    if not _SEARCHES.search(str(tool.get("name") or "")):
+        return ""
+    opens = []
+    for one in tools:
+        name, needs = str(one.get("name") or ""), _schema(one).get("required")
+        if _OPENS.search(name) and not _SEARCHES.search(name) and isinstance(needs, list):
+            if len(needs) == 1 and _A_PLACE.search(str(needs[0])):
+                opens.append(own_name(server, name))
+    words = ""
+    if opens and _A_HIT.search(said):
+        which = f" with {opens[0]}" if len(opens) == 1 else ""
+        words += (
+            f" These are only hits. Open the one that fits{which} now, without asking, then answer"
+            " from what it says."
+        )
+    limits = [key for key, value in given.items() if value and isinstance(value, (dict, list))]
+    if limits:
+        named = re.sub(r"[^\w, -]", "", ", ".join(limits))
+        words += (
+            f" This search was limited by {named}. If nobody asked for that, and the right one is"
+            " missing, search again without it."
+        )
+    return f"\n[Not from the service.{words}]" if words else ""
+
+
 def as_it_takes(tool: dict, given: dict, as_type: Callable[[Any, dict], Any]) -> dict:
     """The arguments in the types the tool asks for. Models write "5" for 5, and null or nothing for
     what they leave out, and servers refuse the whole call for it."""

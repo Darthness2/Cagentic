@@ -2990,7 +2990,7 @@ def t_mcp_list_tools(server: Any, args: dict, ctx: ToolContext) -> str:
 @_mcp_tool
 def t_mcp_call(server: Any, args: dict, ctx: ToolContext) -> str:
     from .mcp_client import Refused
-    from .mcp_text import as_it_takes, call_form, read_result
+    from .mcp_text import as_it_takes, call_form, next_step, read_result
 
     if problem := _mcp_problem(server, args, ctx):
         return f"ERROR: {problem}"
@@ -3007,7 +3007,7 @@ def t_mcp_call(server: Any, args: dict, ctx: ToolContext) -> str:
     if said.startswith("ERROR"):
         # Most often an argument is wrong, and now it knows which ones there are.
         return f"{_truncate(said)}\nIt takes: {call_form(tool)}"
-    return _truncate(said)
+    return _truncate(said) + next_step(server.name, server.tools or [], tool, given, said)
 
 
 def _mcp_problem(server: Any, args: dict, ctx: ToolContext) -> str:
@@ -3022,11 +3022,15 @@ def _mcp_problem(server: Any, args: dict, ctx: ToolContext) -> str:
         problem = wrong_call(server.name, tools, name, args.get("arguments") or {})
         if not problem:
             break
-    if not problem and (made_up := stand_in(args.get("arguments"))):
-        problem = (
-            f"'{made_up}' is only a stand-in, nothing of that name is there. Leave it out if the "
-            "tool can do without, or look up the real one first"
-        )
+    given = args.get("arguments")
+    for key, value in given.items() if not problem and isinstance(given, dict) else ():
+        if made_up := stand_in(value, key):
+            tool: dict = next((one for one in tools if one.get("name") == name), {})
+            needs = (tool.get("inputSchema") or {}).get("required") or ()
+            problem = f"'{made_up}' is only a stand-in, there is nothing of that name. " + (
+                "Look up the real one first" if key in needs else f"Call it again without '{key}'"
+            )
+            break
     return problem
 
 
