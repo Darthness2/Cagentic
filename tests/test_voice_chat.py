@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import array
+import ctypes
 import hashlib
 import io
 import struct
@@ -426,3 +428,49 @@ def test_a_spoken_message_is_answered_briefly_and_reads_like_a_typed_one(app) ->
     assert until(lambda: not gw.is_busy())
     asked, think = model.asked[1]
     assert "Said aloud" not in asked and think is None
+
+
+def test_a_word_is_understood_with_the_moment_before_it():
+    """Cut where it was noticed, a "Stop." now and then came back as nothing (seen on a Mac)."""
+    parts: list = []
+
+    class Library:
+        def __getattr__(self, name):
+            return lambda *args: None
+
+        VoiceActivityDetectorEmpty = staticmethod(lambda vad: not parts)
+        VoiceActivityDetectorFront = staticmethod(lambda vad: ctypes.pointer(parts[0]))
+        VoiceActivityDetectorPop = staticmethod(lambda vad: parts.pop(0))
+
+    def part(start: int, count: int):
+        floats = (ctypes.c_float * count)(*range(start, start + count))
+        return voice_worker._Segment(start=start, samples=floats, count=count)
+
+    ears = object.__new__(voice_worker.Ears)
+    ears._lib, ears._vad, ears._sound, ears._since = Library(), None, bytearray(), 0
+    heard: list = []
+    ears._words = lambda sound: heard.append(array.array("f", sound)) or ""
+    second, before = voice_worker.RATE, int(voice_worker._BEFORE * voice_worker.RATE)
+
+    def hear(at: int, **asked) -> None:
+        ears.answer(asked, array.array("f", range(at, at + second)).tobytes())
+
+    hear(0, afresh=True)
+    parts += [part(second + 8000, 100), part(second + 8200, 100)]
+    hear(second)
+    assert list(heard[0]) == list(range(second + 8000 - before, second + 8100))
+    assert list(heard[1]) == list(range(second + 8100, second + 8300)), "nothing is heard twice"
+    for i in range(2, 40):
+        hear(i * second)
+    assert len(ears._sound) <= 25 * second * 4, "it doesn't keep the whole conversation"
+    parts.append(part(39 * second, 100))
+    hear(40 * second)
+    assert heard[2][0] == 39 * second - before
+    # A new conversation counts from nothing again.
+    parts.append(part(10, 100))
+    ears.answer({}, b"")
+    parts.clear()
+    hear(0, afresh=True)
+    parts.append(part(10, 100))
+    hear(second)
+    assert heard[-1][0] == 0

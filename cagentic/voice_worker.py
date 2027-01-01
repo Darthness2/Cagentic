@@ -230,6 +230,11 @@ def _threads() -> int:
     return max(1, min(4, (os.cpu_count() or 2) // 2))
 
 
+# Seconds from before somebody was noticed. Without them a short word had lost its beginning, and
+# nothing at all was understood of a "Stop." now and then.
+_BEFORE = 0.3
+
+
 class Ears:
     """Tells when somebody speaks, and what they said once they pause."""
 
@@ -247,6 +252,7 @@ class Ears:
         self._ear = library.CreateOfflineRecognizer(ctypes.byref(config))
         if not self._vad or not self._ear:
             raise RuntimeError("the speech recognition could not be loaded")
+        self._sound, self._since = bytearray(), 0  # what came last, and where that begins
         self._words(bytes(RATE * 4))  # the first one takes longer, so that is over with
 
     def answer(self, asked: dict, samples: bytes) -> tuple[dict, bytes]:
@@ -255,17 +261,35 @@ class Ears:
             lib.VoiceActivityDetectorReset(self._vad)
             while not lib.VoiceActivityDetectorEmpty(self._vad):
                 lib.VoiceActivityDetectorPop(self._vad)
+            self._sound, self._since = bytearray(), 0
+        self._sound += samples
         lib.VoiceActivityDetectorAcceptWaveform(self._vad, samples, len(samples) // 4)
         said = []
         while not lib.VoiceActivityDetectorEmpty(self._vad):
             part = lib.VoiceActivityDetectorFront(self._vad)
+            start, count = part.contents.start, part.contents.count
             said.append(
-                self._words(ctypes.string_at(part.contents.samples, part.contents.count * 4))
+                self._words(
+                    self._before(start) + ctypes.string_at(part.contents.samples, count * 4)
+                )
             )
+            self._forget(start + count)
             lib.DestroySpeechSegment(part)
             lib.VoiceActivityDetectorPop(self._vad)
         talking = bool(lib.VoiceActivityDetectorDetected(self._vad))
+        # The longest turn is cut at 20 seconds, so nothing older is asked for.
+        self._forget(self._since + len(self._sound) // 4 - 25 * RATE)
         return {"talking": talking, "said": said}, b""
+
+    def _before(self, start: int) -> bytes:
+        """The moment before sample *start*, but nothing that was understood already."""
+        end = max(0, start - self._since)
+        return bytes(self._sound[max(0, end - int(_BEFORE * RATE)) * 4 : end * 4])
+
+    def _forget(self, until: int) -> None:
+        if until > self._since:
+            del self._sound[: (until - self._since) * 4]
+            self._since = until
 
     def _words(self, samples: bytes) -> str:
         lib, stream = self._lib, self._lib.CreateOfflineStream(self._ear)
