@@ -168,6 +168,7 @@ The tests can't show these, so don't call them working, and say so if you get to
 - What 0.8.1.1 made of the phone page, on a real phone: the swipe and the room for the keyboard were
   tried in Chromium with a stand-in for the keyboard. (Pairing and chatting over a real Tailscale
   work on Mete's iPhone.) A second computer in the switcher, and Windows' question about the firewall.
+  Since 0.8.2 the phone names the computer it is on; a real Mac telling its own name hasn't been seen.
 - Signing in at a real service (Notion and the others). What each says about its sign-in was read,
   except for Jira's, and a stand-in does the rest. Taking GitHub's account from Git on Windows.
 - The four search services: their answers are made up after their documentation, as the
