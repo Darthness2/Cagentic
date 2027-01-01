@@ -254,13 +254,21 @@ def test_the_line_under_a_name_helps_to_choose() -> None:
         {"spec": "a", "size": 7.3e9, "fit": "good", "owner": "bartowski", "sees": True},
         {"spec": "b", "size": 226e9, "fit": "no", "owner": "unsloth"},
         {"spec": "c", "remote": True, "sees": True},
+        {"spec": "magnitude:d", "size": 36e9, "fit": "good"},
+        {"spec": "magnitude:e", "size": 105e9, "fit": "slow"},
+        {"spec": "magnitude:f", "size": 105e9, "fit": "unknown"},
+        {"spec": "magnitude:g", "size": 900e9, "fit": "no"},
     ]
-    names = ("modelFacts", "fitWords", "fmtSize", "FIT", "mbKey")
+    names = ("modelFacts", "fitWords", "fitName", "isBig", "fmtSize", "FIT", "mbKey")
     known = "const mm={sees:false,why:''};"
     assert page(f"{json.dumps(models)}.map(modelFacts)", *names, before=known) == [
         "7.3 GB · Runs well · Sees pictures",
         "226 GB · Too big for this computer",
         "",
+        "36 GB · Runs well with Magnitude",
+        "105 GB · Runs slowly with Magnitude",
+        "105 GB · Uses Magnitude",
+        "900 GB · Too big for this computer",
     ]
 
 

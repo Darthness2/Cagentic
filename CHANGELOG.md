@@ -4,6 +4,15 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## 0.8.1.2 — 2027-01-01
+
+- **Models say when Magnitude runs them**: "Runs well with Magnitude", "Runs slowly with Magnitude", in
+  the model menu, the Models window and the terminal.
+- **Large mixture-of-experts models are no longer "Too big"** where Magnitude can read what doesn't fit in
+  memory from the disk. They say "Runs slowly with Magnitude" and why. "Too big" stays for what it
+  can't run either.
+- **A label no longer goes missing** in a model search when the sizes came in while the list was being made.
+
 ## 0.8.1.1 — 2027-01-01
 
 **The page on a phone is made for a phone.** A window on a computer looks as it did.
