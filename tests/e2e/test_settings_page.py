@@ -713,6 +713,7 @@ def test_a_service_is_connected_with_one_click(gw, pg, monkeypatch):
         sync_api.expect(card).to_contain_text("Your pages.")
         card.locator("button").click()
         sync_api.expect(card).to_contain_text("Waiting for you in your browser", timeout=8000)
+        until(lambda: opened)  # a moment after the page says that it waits
         # For a browser that didn't open. Called off, it is as it was before.
         sync_api.expect(card.locator("a")).to_have_attribute("href", opened[0], timeout=8000)
         card.locator("button:has-text('Cancel')").click()
