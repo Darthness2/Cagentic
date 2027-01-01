@@ -2311,6 +2311,10 @@ class QueryEngine:
             unused |= _PANEL_TOOLS
         if connected.complete:
             unused |= connected_tools.GENERAL
+        if 0 < self.context_window(ask=False) < SMALL_WINDOW:
+            # Every tool takes room from the chat there, and this one also fills what is left. Whoever
+            # asks for it by name (/research) gets it all the same.
+            unused.add(research.TOOL)
         schemas = [s for s in schemas if ((s.get("function") or {}).get("name")) not in unused]
         return schemas + connected.schemas
 
@@ -3338,8 +3342,10 @@ class QueryEngine:
     def _why_no_research(self, question: str) -> str:
         if not question:
             return f"Write what to research behind {research.COMMAND}."
-        names = {tool["function"]["name"] for tool in self._tool_schemas()}
-        if research.TOOL not in names:
+        allowed = getattr(self.state, "tool_allowlist", None)
+        if "web" not in self.tool_groups() or (
+            allowed is not None and research.TOOL not in allowed
+        ):
             return (
                 "Deep research needs the web, which is switched off for this chat. Turn on "
                 "\u201cWeb\u201d in Settings > Tools."

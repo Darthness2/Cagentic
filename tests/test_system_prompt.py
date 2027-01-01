@@ -265,7 +265,7 @@ def test_an_8k_model_keeps_the_main_tools_and_half_of_its_window(tmp_path, monke
     events = list(engine.submit_message("hello"))
     names = {t["function"]["name"] for t in engine.client.request["tools"]}
     assert {"read_file", "web_search", "run_bash", "reminder_add"} <= names
-    assert not names & {"git_status", "task_create", "mcp_call"}
+    assert not names & {"git_status", "task_create", "mcp_call", "deep_research"}
     usage = engine.context_usage()
     assert usage["limit"] == 8192 and usage["fewer_tools"]
     assert usage["parts"]["instructions"] + usage["parts"]["tools"] < 8192 / 2
