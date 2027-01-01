@@ -393,8 +393,15 @@ def test_the_page_works_as_narrow_as_chromes_side_panel(page):
         )
 
     assert inside(pg.locator("#headerMenuBtn"), ".hud-header")
-    name = pg.locator("#msName")
-    assert name.evaluate("n => n.scrollWidth <= n.clientWidth"), "there is room for the whole name"
+    # Also beside the longest of what can stand there, which a slow computer brought up by itself.
+    for beside in ("", "Ollama isn’t answering"):
+        whole = pg.evaluate(
+            "said => { const at = document.querySelector('#msState'), n = document.querySelector("
+            "'#msName'); at.textContent = said; at.classList.toggle('hidden', !said);"
+            " return n.scrollWidth <= n.clientWidth; }",
+            beside,
+        )
+        assert whole, "there is room for the whole name"
     pg.locator(".msg-row.user [data-act=edit]").click()
     for word in ("Cancel", "Send"):
         words = pg.locator(".msg-act-btn span", has_text=word)

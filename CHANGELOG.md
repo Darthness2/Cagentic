@@ -38,6 +38,7 @@ publishes a release.
 - **The temperature is automatic.** Every model got 0.4, whatever its makers recommend. Now each gets
   its own, and 0.6 where Ollama knows none. A number you choose goes before it, and Settings > Tuning
   has "Back to automatic". If you had chosen exactly 0.4 yourself, choose it once more.
+- In a narrow window "Ollama isn't answering" no longer cuts off the model's name.
 - **Long chats keep more of what was said:** they are summarized when the context is 75% full, no longer
   at 60%. Cloud models still get 150,000 tokens at most.
 

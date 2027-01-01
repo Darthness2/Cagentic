@@ -1581,6 +1581,9 @@ kbd {
   .hdr-right .toggle-btn { display: inline-flex; }
   .model-switch { max-width: 100%; min-height: 44px; padding-inline: var(--s-2); }
   .ms-name { max-width: none; } /* the chat's title isn't there, so it has the room */
+  /* "Ollama isn’t answering" left "Te…" of the name. The dot and the button's title say it as well. */
+  .ms-name { flex: 0 1 auto; }
+  .ms-state { flex: 0 1000 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .chat-log { padding-top: var(--s-3); }
   .j-thread { padding-inline: var(--s-3); }
   .j-empty { padding: clamp(40px, 9vh, 76px) var(--s-3) var(--s-5); }
