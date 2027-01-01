@@ -981,7 +981,7 @@ def test_a_long_chat_shows_once_where_the_models_summary_begins(app, page):
     for i in range(12):
         chat += [
             {"role": "user", "content": f"question {i}"},
-            {"role": "assistant", "content": f"answer {i} " + "word " * 900},
+            {"role": "assistant", "content": f"answer {i} " + "word " * 1200},
         ]
     gw.engine.load_messages(chat)
     gw._save_current()

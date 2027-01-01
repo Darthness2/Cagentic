@@ -930,7 +930,8 @@ fenced code blocks with the language tag `hud`, each containing a single JSON
 object. Begin each with ```hud, not with ```json.
 A card appears in your reply at the place where you write its block.
 Use them when a visual would help — comparisons, status, search hits,
-images, locations, key numbers, charts. Keep prose short when you show a card.
+images, locations, key numbers, charts. A card takes the place of that part of
+the text: never say the same in words as well.
 
 Card schemas (pick the type that fits; all fields optional except shown):
   {"panel":"stats","title":"...","items":[{"label":"...","value":"..."}]}
@@ -954,7 +955,8 @@ back to you as a reply:
   {"panel":"checklist","title":"...","items":["First step","Second step","Third step"]}
 
 Rules:
-- Write `hud` blocks ONLY for things worth visualizing. Don't wrap every reply.
+- Write `hud` blocks ONLY for things worth visualizing. Most replies need none, and
+  small talk never does.
 - Each block = exactly one JSON object, valid JSON, double quotes.
 - Use charts (bar/line/pie) for numeric comparisons, trends, and distributions.
   They are drawn in shades of grey; add "color":"#rrggbb" only if the user asks for one.
@@ -5344,10 +5346,11 @@ class Gateway:
                 raw_temperature = data["temperature"]
                 if isinstance(raw_temperature, bool):
                     raise ValueError
-                t = float(raw_temperature)
-                if not math.isfinite(t):
-                    raise ValueError
-                t = max(0.0, min(2.0, t))
+                t = None if raw_temperature is None else float(raw_temperature)
+                if t is not None:
+                    if not math.isfinite(t):
+                        raise ValueError
+                    t = max(0.0, min(2.0, t))
                 self._apply_shared_runtime_setting("temperature", t)
                 cfg["temperature"] = t
             except (TypeError, ValueError):
@@ -5356,7 +5359,7 @@ class Gateway:
             errors.extend(self._update_tuning(data["tuning"]))
         if data.get("tuning_reset") is True:
             errors.extend(self._update_tuning(tuning.defaults()))
-            default_temperature = float(_config.default("temperature"))
+            default_temperature = _config.default("temperature")
             self._apply_shared_runtime_setting("temperature", default_temperature)
             cfg["temperature"] = default_temperature
         if "user_name" in data:

@@ -2486,6 +2486,7 @@ kbd {
 .st-range { display: flex; align-items: center; gap: var(--s-3); width: 240px; max-width: 100%; }
 .st-range input[type=range] { flex: 1; min-width: 0; accent-color: var(--accent); height: 20px; }
 .st-range output { font: var(--fs-xs) var(--code); color: var(--text-2); width: 34px; text-align: right; }
+.st-range #tempVal { width: auto; min-width: 72px; white-space: nowrap; }
 /* Tuning: a slider with the exact number beside it, and boxes wide enough for "Auto (0.95)". */
 .st-range.wide { width: 280px; flex: none; }
 .st-range[hidden] { display: none; }
@@ -2810,6 +2811,9 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 }
 .mm-link:hover { background: var(--surface-2); color: var(--text); }
 .mm-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.mm-link[hidden] { display: none; }
+.st-label .mm-link { display: inline; min-height: 0; height: auto; padding: 0; text-decoration: underline; text-underline-offset: 2px; }
+.st-label .mm-link[hidden] { display: none; }
 /* Only where it doesn't fit as it is. In the app's smallest window it was stretched over all of it. */
 @media (max-width: 500px) {
   .model-menu { position: fixed; left: var(--s-3); right: var(--s-3); top: 52px; width: auto; max-width: none; }

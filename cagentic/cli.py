@@ -3380,12 +3380,14 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
     if args.temperature is not None:
         temperature = args.temperature
     else:
-        configured_temperature = cfg.get("temperature", 0.4)
+        configured_temperature = cfg.get("temperature")
         if command_utils.validate_config_value("temperature", configured_temperature):
-            ui.warn(f"ignoring invalid temperature={configured_temperature!r}; using 0.4")
-            temperature = 0.4
+            ui.warn(
+                f"ignoring invalid temperature={configured_temperature!r}; using the model's own"
+            )
+            temperature = None
         else:
-            temperature = float(configured_temperature)
+            temperature = None if configured_temperature is None else float(configured_temperature)
     configured_yolo = cfg.get("yolo", False)
     if not isinstance(configured_yolo, bool):
         ui.warn(f"ignoring invalid yolo={configured_yolo!r}; using false")
@@ -3714,7 +3716,7 @@ def _runtime_options(function: Callable[..., Any]) -> Callable[..., Any]:
             "--temperature",
             type=click.FloatRange(0.0, 2.0),
             metavar="0..2",
-            help="Sampling temperature.",
+            help="Sampling temperature. Without it, the model's own.",
         ),
         click.option(
             "--name",
