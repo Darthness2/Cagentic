@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Support: Cagentic</title>
+  <meta name="description" content="How to connect Cagentic for iPhone to your computer, and what to do when it does not connect.">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/site.css">
+</head>
+<body>
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <symbol id="mark" viewBox="0 0 24 24">
+      <path d="M20.36 12.36A8.37 8.37 0 0 0 15.86 4.58M12.36 3.64A8.37 8.37 0 0 0 4.58 8.14M3.64 11.64A8.37 8.37 0 0 0 8.14 19.42M11.64 20.36A8.37 8.37 0 0 0 19.42 15.86" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+    </symbol>
+  </svg>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <div class="wrap top-row">
+      <a class="brand" href="/" aria-label="Cagentic home">
+        <svg class="brand-mark" aria-hidden="true"><use href="#mark"/></svg>
+        <span>Cagentic</span>
+      </a>
+      <nav class="top-nav" aria-label="Main">
+        <a href="/support">Support</a>
+        <a href="/privacy">Privacy</a>
+        <a class="nav-cta" href="https://github.com/Darthness2/Cagentic">GitHub</a>
+      </nav>
+    </div>
+  </header>
+  <main id="main" class="wrap text-page">
+    <h1>Support</h1>
+    <p class="lede">Most trouble is the phone not reaching the computer. Start here.</p>
+
+    <h2>Connect your iPhone</h2>
+    <ol>
+      <li>Open Cagentic on your computer. If you don't have it yet, <a href="/#install">install it</a>.</li>
+      <li>Go to Settings, Devices, and turn on <strong>Cagentic for iPhone</strong>.</li>
+      <li>Choose <strong>Show QR code</strong>. It works once, for two minutes.</li>
+      <li>In the app on your iPhone, choose <strong>Connect your computer</strong> and scan the code.</li>
+    </ol>
+
+    <h2>The phone can't find the computer</h2>
+    <ul>
+      <li>Cagentic has to be running, and the computer has to be awake. Closing the window is fine.</li>
+      <li>At home, both have to be on the same network. Guest networks often keep devices apart.</li>
+      <li>On the iPhone, open Settings, Apps, Cagentic, and check that <strong>Local Network</strong> is on.</li>
+      <li>Windows may ask whether Cagentic may use the network. Allow it for private networks.</li>
+    </ul>
+
+    <h2>Use it away from home</h2>
+    <p>Install <a href="https://tailscale.com/download">Tailscale</a> on the computer and the iPhone, and sign in to the same account on both. Then add the iPhone again with a new code, so that the phone learns the computer's Tailscale address. Cagentic is never open to the internet.</p>
+
+    <h2>The app says this phone was removed</h2>
+    <p>Somebody removed it on the computer, under Settings, Devices. Add it again with a new code.</p>
+
+    <h2>Just looking?</h2>
+    <p>The app has a demo that needs no computer. Its answers were written beforehand, and the app says so.</p>
+
+    <h2>Something else</h2>
+    <p>Tell us on <a href="https://github.com/Darthness2/Cagentic/issues/new">GitHub</a> what you did, what happened, and the version, which is at the bottom of the app's Settings. What you write there is public, so leave private details out.</p>
+  </main>
+  <footer class="foot">
+    <div class="wrap foot-row">
+      <span class="brand brand-small"><svg class="brand-mark" aria-hidden="true"><use href="#mark"/></svg><span>Cagentic</span></span>
+      <nav class="foot-links" aria-label="Footer">
+        <a href="/support">Support</a>
+        <a href="/privacy">Privacy</a>
+        <a href="https://github.com/Darthness2/Cagentic">Source on GitHub</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>
