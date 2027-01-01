@@ -34,6 +34,7 @@ from . import (
     local_models,
     magnitude,
     magnitude_builds,
+    magnitude_verdicts,
     model_hub,
     model_memory,
     model_names,
@@ -296,6 +297,9 @@ def _yes_or_size(offer: Offer, enter: bool) -> bool | str:
     if not size and re.search(r"\d", said):
         ui.warn(f"It doesn't come as {said}.")
     return size or said in ("y", "yes") or enter and not said
+
+
+ITS_WORD = 20.0  # seconds to wait for Magnitude to say what fits, when it is running
 
 
 def _tags_of(q: dict) -> set[str]:
@@ -634,7 +638,12 @@ class Engines:
         info = model_hub.fit_quants(info, machine, architecture=kind, **about)
         tags = [_tags_of(q) for q in info["quants"]]
         refused = self.big_pulls.refused
-        info = local_models.route_quants(info, kind, machine, have, refused, **about)
+        told: dict[str, dict] = {}
+        routed = local_models.route_quants(info, kind, machine, have, refused, **about)
+        if any(local_models.is_big(q["model"]) for q in routed["quants"]):
+            with busy("asking Magnitude what fits"):
+                told = magnitude_verdicts.asking.now(info["repo"], machine, ITS_WORD)
+        info = local_models.route_quants(info, kind, machine, have, refused, told, **about)
         ollama = self._ollama()
         info = model_hub.mark_unreadable(
             info,

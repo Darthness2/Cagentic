@@ -415,7 +415,8 @@ unknown stays unknown, never guessed) feeding `model_hub.recommend()`. `hardware
 only rule for what fits, everywhere and for both engines: "Runs well" is a model that fits the
 graphics card, or a mixture of experts that fits card and memory together. What Magnitude would run says so
 (`fitName` on the page, `local_models.fit_words` in the terminal), and what has no room in memory is slow
-with it, not too big (`with_magnitude`, an estimate: it decides itself before a download). `model_hub.identity()`
+with it, not too big (`with_magnitude`, an estimate). Its own answer, once it has given one, stands before ours
+(`magnitude_verdicts`, `local_models.as_told`). `model_hub.identity()`
 compares models across names and engines. Hugging Face results pass through `group_repos()`, which folds re-uploads of one model (same
 `base_model:quantized:` tag, or names that differ only by packaging) into one row with the rest
 under `variants`.
@@ -489,6 +490,13 @@ as the first step of the first download that needs it, after a yes (`needs_setup
 refuses goes to Ollama if that can run it. It also lists the files in Ollama's folder; those copies
 are hidden while Ollama lists them (`installed()`), so read models from `Gateway.installed_models`.
 
+One file, either engine: `local_models.take_over` has Magnitude run a model of Ollama's from the file
+where it is, and `give_back` undoes that (`POST /api/models/engine`, offered by `can_take`). Its row is
+Magnitude's then, with Ollama's names for it under `shared`, and every list leaves Ollama's row out. A name
+that comes out of a chat or a setting goes through `as_run()` first, since it can be the other engine's.
+The file stays Ollama's: deleting it happens there, under all its names, because `magnitude models rm`
+only hides it.
+
 ### Magnitude, the second local engine
 
 `magnitude.py` installs, starts and manages Magnitude (Apache 2.0), which runs mixture-of-experts
@@ -499,10 +507,13 @@ because the HTTP API has no public route for them. Rules that matter:
 
 - Only a file in its own format asks for an update of an older Magnitude (`needs`, after a yes);
   `Engine._update` waits until ours is idle and never ends somebody else's.
+- `magnitude_verdicts.py` asks `magnitude models show` what fits before a download, only for the one
+  repository whose page is open (Hugging Face answers 429 after a few dozen, and then refuses downloads
+  too), and keeps the answer for a week and this computer. Nobody waits for it.
 - Nothing is installed without a click, and the version is pinned (`TESTED_VERSION`): it is 0.3.x
   with near-daily releases. Retest chat, a tool call and `simplify()` before raising it.
-- We stop only the `magnitude serve` this process started. Listing models never starts it;
-  picking, loading, messaging or deleting one of its models does, and so does a download.
+- We stop only the `magnitude serve` this process started. Listing models never starts it; an opened model
+  page does while nothing is in memory, and picking, moving, loading, messaging or deleting one of its models does, and so does a download.
 - With nothing loaded, the one we started ends after some minutes (`Engine._rest`): it kept 900 MB.
   Its list shows a load only once it has taken the order, so ours are counted (`Engine.at_work`).
 - A load frees the other engine first and waits until it has left the memory

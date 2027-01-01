@@ -511,6 +511,7 @@ def cli(monkeypatch):
         calls: list[list[str]] = []
         models: list[dict] = []
         picks: list[dict] = []
+        versions: list[dict] = []
         error = ""
         refuse = ""
         memory = ("System", "PhysicalDevice")
@@ -544,6 +545,8 @@ def cli(monkeypatch):
             out["rungs"] = [{"tokens": n, "fits": fits} for n, fits in fake.rungs]
         elif command[1] == "hardware":
             out = {"hardware": {"memoryDomains": [{"kind": k} for k in fake.memory]}}
+        elif command[1:3] == ["models", "show"]:
+            out = {"inspection": {"versions": fake.versions}}
         elif command[1:3] == ["models", "recommend"]:
             out = {"models": [{"model": m} for m in fake.picks]}
         elif command[2] in ("cancel", "rm"):
@@ -1613,3 +1616,30 @@ def test_an_update_is_seen_though_the_programs_date_stays_the_same(monkeypatch, 
         program.chmod(0o755)
         os.utime(program, (0, 0))
         assert magnitude.outdated() is old
+
+
+def test_what_it_says_of_a_files_fit_is_read_before_a_download(cli, monkeypatch):
+    """`models show` answers for every file of a repository, as 0.3.60 was seen to."""
+    monkeypatch.setattr(magnitude, "executable", lambda: Path("/opt/magnitude"))
+    monkeypatch.setattr(magnitude, "alive", lambda _url: True)
+    place = {"deviceBytes": 5, "hostBytes": 6, "diskBytes": 7}
+    fits = {"_tag": "Fits", "residency": {"_tag": "Streamed"}, "placement": place}
+    cli.versions = [
+        {"modelId": "hf:a/B-GGUF/Q4.gguf", "assessment": fits},
+        {"modelId": "hf:a/B-GGUF/Q8.gguf", "assessment": {"_tag": "DoesNotFit", "deficitBytes": 9}},
+        {"modelId": "hf:a/B-GGUF/odd.gguf"},
+        {"assessment": fits},
+    ]
+    told = magnitude.Engine().inspect("a/B-GGUF")
+    assert ["models", "show", "a/B-GGUF", "--json"] in cli.calls
+    small, large, odd = told.values()
+    assert (small["fit"], small["streamed"], small["disk"]) == ("yes", True, 7)
+    assert (large["fit"], large["short_by"]) == ("no", 9)
+    assert odd["fit"] == "checking"
+
+
+@pytest.mark.parametrize("repo", ["--help", "-x/y", "a/b/c", "a", "a/b c"])
+def test_only_a_repository_is_asked_about(cli, repo):
+    with pytest.raises(magnitude.MagnitudeError):
+        magnitude.Engine().inspect(repo)
+    assert cli.calls == []

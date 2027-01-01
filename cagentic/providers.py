@@ -547,10 +547,13 @@ def on_this_computer(cfg: dict, *, hurry: bool = False, patience: float = 12.0) 
     names = {str(m["name"]) for m in rows}
     known = answer.value is not None or desktop.ollama_is_missing(client.host)
     big = local_models.installed(names if known else None, PATIENCE if hurry else patience)
+    moved = {
+        name for m in big for name in m.get("shared") or ()
+    }  # Magnitude runs these: not there twice
     with _MODEL_CACHE_LOCK:
         _MODEL_CACHE = {
             **_MODEL_CACHE,
-            "ollama": [str(m["name"]) for m in rows if can_chat(m)],
+            "ollama": [str(m["name"]) for m in rows if can_chat(m) and m["name"] not in moved],
             "magnitude": [m["name"] for m in big],
         }
     return OnThisComputer(

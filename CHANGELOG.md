@@ -4,6 +4,17 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## Unreleased
+
+- **Run a model you already have in Ollama with Magnitude, without downloading it again.** In Models >
+  Installed, the menu of a model has "Run with Magnitude", and "Run with Ollama" to go back. A
+  mixture-of-experts model that is larger than the graphics card offers it in its row. Chats and settings
+  that name the model go on with it, and it stays one row in every list. Shown where Magnitude is
+  installed and can run the file.
+- **Whether a download fits is Magnitude's own answer.** Opening a model's page asks Magnitude about each
+  size, where it used to be our estimate. The estimate stands for the seconds until the answer is there, and where
+  Magnitude isn't installed.
+
 ## 0.8.1.2 — 2027-01-01
 
 - **Models say when Magnitude runs them**: "Runs well with Magnitude", "Runs slowly with Magnitude", in

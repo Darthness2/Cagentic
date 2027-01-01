@@ -32,6 +32,7 @@ from . import (
     config,
     connections,
     github,
+    local_models,
     mcp_catalog,
     mcp_config,
     model_choice,
@@ -3396,7 +3397,7 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         ui.warn(f"ignoring invalid configured model={model_raw!r}")
         model_raw = None
     if isinstance(model_raw, str):
-        model_raw = model_raw.strip()
+        model_raw = local_models.as_run(model_raw.strip())
         provider, parsed_model = _parse_model_provider(model_raw)
         if not parsed_model:
             ui.warn(f"ignoring invalid configured model={model_raw!r}; model name is missing")
