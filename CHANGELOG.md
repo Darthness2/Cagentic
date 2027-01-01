@@ -12,6 +12,8 @@ publishes a release.
   memory from the disk. They say "Runs slowly with Magnitude" and why. "Too big" stays for what it
   can't run either.
 - **A label no longer goes missing** in a model search when the sizes came in while the list was being made.
+- **The context meter always shows its number.** Under half full it was a bare bar, and "Context 12%" came
+  only with the pointer on it. On a phone it stays in the chat's menu until it is half full.
 
 ## 0.8.1.1 — 2027-01-01
 

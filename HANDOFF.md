@@ -86,6 +86,8 @@ in place of "Too big". Where "Too big" stays is the agent's choice. What changes
   `local_models.fit_words` has the same words for the terminal. Change them together.
 - `local_models.with_magnitude` is the only place that says what Magnitude runs from the disk. It is an
   estimate, and what it lets through is never recommended.
+- Mete wants the context percentage in sight all the time, not under the pointer: don't hide it again on a
+  computer. That a phone has it in the chat's menu until half full is the agent's choice.
 
 From 0.8.1.1:
 
