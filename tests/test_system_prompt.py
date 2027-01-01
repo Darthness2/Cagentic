@@ -183,7 +183,10 @@ def test_what_is_switched_off_is_said_instead_of_promised():
     without = prompt_for(set(DEFAULT_GROUPS) - {"reminders"})
     assert "Switched off right now: keeping notes, setting reminders" in without
     # "What are my open pull requests?" with GitHub off, as it is at first, got made up ones.
-    without = prompt_for(set(DEFAULT_GROUPS) | set(ASSISTANT_GROUPS))
+    # With the services on, it can offer to connect GitHub by itself.
+    with_services = prompt_for(set(DEFAULT_GROUPS) | set(ASSISTANT_GROUPS))
+    assert "Switched off right now" not in with_services and "mcp_connect" in with_services
+    without = prompt_for((set(DEFAULT_GROUPS) | set(ASSISTANT_GROUPS)) - {"mcp"})
     assert "Switched off right now: reading and opening issues" in without
     everything = prompt_for(set(DEFAULT_GROUPS) | set(ASSISTANT_GROUPS) | {"github"})
     assert "Switched off right now" not in everything
@@ -234,12 +237,13 @@ def test_a_model_is_not_told_of_tools_with_nothing_to_work_on(tmp_path, monkeypa
 
     names, prompt = told("hello")
     assert "run_bash" in names
-    assert not [n for n in names if n.startswith(("git_", "mcp_"))]
+    assert not [n for n in names if n.startswith(("git_", "mcp_")) and n != "mcp_connect"]
     assert "**Git**" not in prompt and "working with Git" not in prompt
     if sys.platform != "win32":  # every Windows has a PowerShell
         assert "powershell" not in names and "**Shell** (run_bash):" in prompt
-    # What to say to "connect my Notion" is still in there.
-    assert "None is set up" in prompt and "Settings >\n  Tools > MCP servers" in prompt
+    # What to do about "connect my Notion" is still in there.
+    assert "mcp_connect" in names and "None is set up" in prompt
+    assert "Settings > Connections" in prompt
     assert not engine.context_usage()["fewer_tools"]  # that is said of a window that is too small
 
     # Each is back as soon as there is something for it, also in a chat that is open.

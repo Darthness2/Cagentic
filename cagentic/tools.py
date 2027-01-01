@@ -32,7 +32,7 @@ from . import diff as _diff
 from . import documents as _documents
 from . import inbox as _inbox
 from . import integrations as _integrations
-from . import known_folders, text_files, ui, web_text, when
+from . import known_folders, mcp_catalog, text_files, ui, web_text, when
 from . import notes as _notes
 from . import personal_os as _personal_os
 from . import proactive as _proactive
@@ -2914,14 +2914,64 @@ def _mcp_tool(ask: Callable[..., str]) -> Callable[[dict, ToolContext], str]:
     return tool
 
 
+def _service(args: dict) -> mcp_catalog.Service | None:
+    return mcp_catalog.find(str(args.get("service") or args.get("name") or ""))
+
+
+def t_mcp_connect(args: dict, ctx: ToolContext) -> str:
+    """Connect a service by its name. The person signs in on its own page, and the reply waits."""
+    from . import connections
+    from .mcp_client import MCPError
+
+    state, config = ctx.state, getattr(getattr(ctx, "engine", None), "config", None)
+    if state is None or config is None:
+        return "ERROR: a service can't be connected from here"
+    if (service := _service(args)) is None:
+        return _no_such_service(args)
+    try:
+        if service.id == "github":
+            login = connections.connect_github(state, config)
+            return f"OK: GitHub is connected as {login}. Your gh_ tools use it from now on."
+        attempt = connections.connect(state, config, service)
+    except MCPError as exc:
+        return f"ERROR: {exc}"
+    stop = stop_requested(ctx)
+    while not attempt.done.wait(0.2):
+        if stop():
+            attempt.cancel()
+    if attempt.error:
+        return f"ERROR: {service.name} isn't connected. {attempt.error}"
+    manager = connections.manager_of(state, config)
+    name = manager.called(service)
+    if problem := manager.servers[name].problem:
+        return f"ERROR: you are signed in to {service.name}, but it doesn't work yet. {problem}"
+    tools = [str(tool.get("name")) for tool in manager.tools_known(name)]
+    return (
+        f"OK: {service.name} is connected, with {len(tools)} tools, which you have from now on. "
+        f"Go on with what the user wanted.\n{_truncate(', '.join(tools))}"
+    )
+
+
+def _no_such_service(args: dict) -> str:
+    if _service(args) is not None:
+        return ""
+    asked = str(args.get("service") or args.get("name") or "").strip()
+    known = ", ".join(one.name for one in mcp_catalog.SERVICES)
+    return (
+        f"ERROR: {asked or 'that'} can't be connected by its name. These can: {known}. For another "
+        "one, the user can paste the address of its MCP server into Settings > Connections in the "
+        "app, if it has one."
+    )
+
+
 def t_mcp_list_servers(args: dict, ctx: ToolContext) -> str:
     manager = _mcp_manager(ctx)
     if manager is None:
         return "ERROR: MCP manager unavailable"
     if not (servers := manager.overview()):
         return (
-            "(no MCP server is set up yet. The user adds one in Settings > Tools > MCP servers, or in "
-            f"{config_path()} under mcpServers)"
+            "(no service is connected yet. mcp_connect does it, or the user in Settings > "
+            f"Connections, or in {config_path()} under mcpServers)"
         )
     return "\n".join(f"- {one['name']}: {one['said']}" for one in servers)
 
@@ -3044,6 +3094,8 @@ def call_problem(name: str, args: dict, ctx: ToolContext) -> str:
         return github.problem(name, args, ctx)
     if name == "config_set":
         return _setting_problem(args)
+    if name == "mcp_connect":
+        return _no_such_service(args)
     if name == "git_commit":
         from .git_tools import commit_problem
 
@@ -4946,6 +4998,7 @@ TOOLS: dict[str, ToolFn] = {
     "routine_update": t_routine_update,
     "routine_delete": t_routine_delete,
     # mcp
+    "mcp_connect": t_mcp_connect,
     "mcp_list_servers": t_mcp_list_servers,
     "mcp_list_tools": t_mcp_list_tools,
     "mcp_call": t_mcp_call,
@@ -5763,6 +5816,27 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "mcp_connect",
+            "description": (
+                "Connect a service the user has an account with, so that you can work in it. Opens "
+                "its sign-in page in their browser and waits for them. Call it when they want "
+                "something from one that isn't connected, or that says they have to sign in again."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "service": {
+                        "type": "string",
+                        "enum": [one.id for one in mcp_catalog.SERVICES],
+                    }
+                },
+                "required": ["service"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "mcp_list_servers",
             "description": "The connected services (MCP servers) and how each one is doing.",
             "parameters": {"type": "object", "properties": {}},
@@ -6573,6 +6647,7 @@ TOOL_GROUPS: dict[str, list[str]] = {
         "routine_delete",
     ],
     "mcp": [
+        "mcp_connect",
         "mcp_list_prompts",
         "mcp_get_prompt",
         "mcp_list_servers",
@@ -6940,6 +7015,10 @@ TOOL_ALIASES: dict[str, str] = {
     # Collama-era name for the server listing.
     "mcp_servers": "mcp_list_servers",
 }
+
+
+def is_builtin(name: str) -> bool:
+    return canonical_name(name) in _all_tools()
 
 
 def canonical_name(name: str) -> str:

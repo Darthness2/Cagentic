@@ -15,6 +15,7 @@ import logging
 import os
 import posixpath
 import re
+import subprocess
 import tempfile
 import types
 from pathlib import Path
@@ -23,7 +24,7 @@ from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 import requests
 
-from . import documents, hang_up, text_files, web, when
+from . import documents, hang_up, processes, text_files, web, when
 from .tools import MAX_OUTPUT_CHARS, ToolContext, ToolError, _count, _numbered, _truncate
 
 logger = logging.getLogger(__name__)
@@ -33,7 +34,7 @@ UA = "cagentic/0.1"
 _SECONDS = 60.0  # for one answer, all of it
 _BIGGEST = 20_000_000  # bytes of a file
 
-_WHERE = "Settings > Tools > GitHub in the app, or /login github in the terminal"
+_WHERE = "Settings > Connections in the app, or /login github in the terminal"
 
 # --------------------------------------------------------------- whose repository ----
 
@@ -119,6 +120,55 @@ def _token(ctx: Any) -> str | None:
     if ctx.github_token:
         return ctx.github_token
     return os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+
+
+def has_token(state: Any) -> bool:
+    return bool(_token(state))
+
+
+def account_here() -> str:
+    """The token of the GitHub account that Git on this computer uses, or "".
+
+    Most people who have something on GitHub are signed in here already, through GitHub Desktop,
+    their editor or Git itself. Only asked for when somebody connects GitHub. None of the programs
+    may open a window of its own or wait for an answer.
+    """
+    quiet = {
+        **os.environ,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GCM_INTERACTIVE": "never",
+        "GIT_ASKPASS": "",
+        "SSH_ASKPASS": "",
+        "GH_PROMPT_DISABLED": "1",
+    }
+
+    def ask(name: str, *args: str, tell: str = "") -> str:
+        if not (program := processes.program(name)):
+            return ""
+        try:
+            done = subprocess.run(
+                [program, *args],
+                input=tell,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                env=quiet,
+                cwd=Path.home(),  # not in a repository, whose settings could name a program
+            )
+        except (OSError, subprocess.SubprocessError, ValueError):
+            logger.info("could not ask %s for the GitHub account", name, exc_info=True)
+            return ""
+        return done.stdout if done.returncode == 0 else ""
+
+    if token := ask("gh", "auth", "token", "--hostname", "github.com").strip():
+        return token if token.isascii() and not re.search(r"\s", token) else ""
+    told = ask(
+        "git",
+        *("-c", "credential.interactive=false", "credential", "fill"),
+        tell="protocol=https\nhost=github.com\n\n",
+    )
+    found = re.search(r"^password=(\S+)$", told, re.M)
+    return found[1] if found else ""
 
 
 def _headers(tok: str | None) -> dict[str, str]:

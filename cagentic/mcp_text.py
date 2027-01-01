@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import difflib
 import json
+import re
 from collections.abc import Callable
 from typing import Any
 
+from . import mcp_catalog
 from .fmt import fmt_bytes
 
 # All of a server's tools at once, in characters. Some have a hundred, with a page about each, and
@@ -60,7 +62,7 @@ def _fields(schema: dict, root: dict, deep: int) -> str:
 def _type(spec: Any, root: dict, deep: int) -> str:
     """A JSON schema the way TypeScript writes it, which models know and which is short."""
     if isinstance(spec, dict) and isinstance(spec.get("$ref"), str):
-        spec, deep = _defined(spec["$ref"], root), deep - 1
+        spec, deep = defined(spec["$ref"], root), deep - 1
     if not isinstance(spec, dict) or deep < 0:
         return "any"
     if "const" in spec:
@@ -82,11 +84,36 @@ def _type(spec: Any, root: dict, deep: int) -> str:
     return str(kind or "any")
 
 
-def _defined(ref: str, root: dict) -> Any:
+def defined(ref: str, root: dict) -> Any:
     at: Any = root
     for part in ref.split("/")[1:]:
         at = at.get(part.replace("~1", "/").replace("~0", "~")) if isinstance(at, dict) else None
     return at
+
+
+def own_name(server: str, tool: str) -> str:
+    """What a tool of a service is called among all the others: notion_search.
+
+    Within what every provider takes as a name. Many services begin each name with their own.
+    """
+
+    def plain(name: str) -> str:
+        return re.sub(r"[^A-Za-z0-9_-]+", "_", name).strip("_-")
+
+    service, name = plain(server), plain(tool)
+    bare = name.lower().replace("-", "_")
+    if not bare.startswith(service.lower().replace("-", "_") + "_"):
+        name = f"{service}_{name}"
+    return name[:64]
+
+
+def tool_in_words(server: str, tool: str) -> str:
+    """Notion: create pages. For the step on the page, where "notion/notion-create-pages" stood."""
+    words = re.sub(r"[_\-]+", " ", tool).strip()
+    service = re.sub(r"[_\-]+", " ", server).strip()
+    if words.lower().startswith(service.lower() + " "):
+        words = words[len(service) + 1 :]
+    return f"{mcp_catalog.named(server)}: {words}"
 
 
 def one_line(text: Any, limit: int) -> str:

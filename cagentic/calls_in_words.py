@@ -38,8 +38,12 @@ def in_code(text: str, at: int) -> bool:
     return len(marks[-1]) < 3 and marks.count(marks[-1]) % 2 == 1
 
 
+# The tools of connected services that a model has been told of, by the names it knows them under.
+CONNECTED: set[str] = set()
+
+
 def is_tool(name: str) -> bool:
-    return canonical_name(name) in _all_tools()
+    return canonical_name(name) in _all_tools() or name in CONNECTED
 
 
 def _ours(obj: object) -> Call | None:
@@ -414,7 +418,7 @@ def _may_begin(rest: str) -> bool:
 
 def _may_name_ours(word: str) -> bool:
     word = word.removeprefix("[")
-    return any(name.startswith(word) for name in _all_tools() if "_" in name)
+    return any(name.startswith(word) for name in {*_all_tools(), *CONNECTED} if "_" in name)
 
 
 def _read(text: str, m: re.Match[str], final: bool) -> _Read | _Unfinished | None:
@@ -537,7 +541,7 @@ _PYTHON_RX = re.compile(r"\[?([a-z]+(?:_[a-z]+)*)\(")
 
 
 def _long_name(name: str) -> bool:
-    return "_" in name and name in _all_tools()
+    return "_" in name and (name in _all_tools() or name in CONNECTED)
 
 
 def _python_line(text: str, m: re.Match[str], final: bool) -> _Read | _Unfinished | None:

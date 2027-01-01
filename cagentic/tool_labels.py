@@ -25,7 +25,7 @@ GROUP_LABELS: dict[str, tuple[str, str]] = {
     "browser": ("Browser", "Read and use pages in your Chrome, signed in as you are there."),
     "github": ("GitHub", "Look through repositories, issues and pull requests."),
     "widgets": ("Charts and tables", "Draw charts, tables and cards in replies."),
-    "mcp": ("MCP servers", "Use other services, such as Notion or Slack."),
+    "mcp": ("Connected services", "Work in Notion, Linear and other services you connect."),
     "tasks": ("Task list", "Keep track of the steps of a longer job."),
     "planning": ("Plans", "Show you a plan before starting on a big job."),
     "interaction": ("Questions", "Ask you when a choice is yours."),
@@ -39,7 +39,6 @@ GROUP_LABELS: dict[str, tuple[str, str]] = {
 # Under "More" on that page: how Cagentic works, not what it is for.
 FOLDED_GROUPS = frozenset(
     (
-        "mcp",
         "tasks",
         "planning",
         "interaction",
@@ -155,6 +154,7 @@ _LABELS: dict[str, tuple[str, str]] = {
     "brief": ("Prepared a briefing", "Prepared {n} briefings"),
     "personal_briefing": ("Prepared your briefing", "Prepared {n} briefings"),
     # -- MCP ---------------------------------------------------------------
+    "mcp_connect": ("Connected a service", "Connected {n} services"),
     "mcp_call": ("Used a connected tool", "Used {n} connected tools"),
     "mcp_list_servers": ("Listed connections", "Listed connections {n} times"),
     "mcp_list_tools": ("Listed connected tools", "Listed connected tools {n} times"),
@@ -365,6 +365,7 @@ _WITH_TARGET: dict[str, tuple[str, str]] = {
     "push_workspace": ("Went to", "go to"),
     "skill": ("Used the skill", "use the skill"),
     "mcp_call": ("Used", "use"),
+    "mcp_connect": ("Connected", "connect"),
     "gh_get_repo": ("Looked at", "look at"),
     "gh_list_issues": ("Listed the issues of", "list the issues of"),
     "gh_list_pulls": ("Listed the pull requests of", "list the pull requests of"),
@@ -501,6 +502,7 @@ _ASKS: dict[str, str] = {
     "set_workspace": "Change the working folder",
     "config_set": "Change a setting",
     "mcp_call": "Use a connected tool",
+    "mcp_connect": "Connect a service",
     "agent_call": "Ask a helper",
     "agent_call_async": "Start a helper",
 }
@@ -552,6 +554,7 @@ _ASK_TITLES: dict[str, str] = {
     "replace_lines": "Make this change?",
     "notebook_edit": "Change this notebook?",
     "web_fetch": "Open this page?",
+    "mcp_connect": "Connect this service?",
     "browser_navigate": "Open this page in the browser?",
     "browser_eval": "Run this script in the page?",
     "browser_download": "Download this file?",
