@@ -139,7 +139,7 @@ def test_the_model_knows_how_excel_reads_a_table_here(monkeypatch, signs, said):
             schema["function"]["name"]: schema["function"]["description"]
             for schema in tools._cached_tool_schemas.__wrapped__(frozenset({"files"}), compact)
         }
-        assert told["write_file"].endswith(f"Asks for approval.{said}")
+        assert told["write_file"].endswith(f"=SUM(B2:B9) in cells.{said}")
         assert "Excel here" not in told["edit_file"]
 
 

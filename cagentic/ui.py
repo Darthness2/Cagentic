@@ -1001,6 +1001,7 @@ _HERE: list[tuple[str, str]] = [
     ("Open its page under Models and pick a size from the list", "Try another size of it"),
     ("Another Cagentic, such as one in a terminal,", "The app, or another terminal,"),
     ("Delete it under Installed", "The app deletes it, under Models"),
+    ("Turn on “Web” in Settings > Tools", "Turn it on: /groups enable web"),
     (
         "Settings > Connections has its switch",
         'To use it, take "enabled": false or "disabled": true out of the file that /config names',

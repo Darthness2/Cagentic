@@ -511,9 +511,8 @@ def simplify(model: dict) -> dict:
     serving = _part(model, "servingState")
     assessment = _part(serving, "assessment")
     metadata = _part(serving, "metadata")
+    fits = judgement(assessment)
     capabilities = _part(serving, "capabilities")
-    placement = _part(assessment, "placement")
-    residency = _part(assessment, "residency")
     held = _part(model, "acquisitionState")
     params = _part(explore, "parameterization")
     progress = _part(held, "progress")
@@ -547,16 +546,13 @@ def simplify(model: dict) -> dict:
         if loaded == "Failed":
             problem = _failure(memory.get("failure"))
 
-    fit = {"Fits": "yes", "DoesNotFit": "no", "Unsupported": "unsupported"}.get(
-        str(assessment.get("_tag")), "checking"
-    )
-    disk = _count(placement.get("diskBytes"))
     return {
         "id": str(model.get("modelId") or ""),
         "name": str(shown.get("displayName") or model.get("modelId") or ""),
         "quant": str(shown.get("variantLabel") or metadata.get("quantizationName") or ""),
         "size": _count(model.get("storageBytes") or metadata.get("storageBytes")),
         "desc": str(shown.get("description") or explore.get("description") or ""),
+        "architecture": str(metadata.get("architecture") or ""),
         "license": str(shown.get("license") or ""),
         "params": _count(params.get("totalParameters")),
         "active_params": _count(params.get("activeParameters")),
@@ -588,15 +584,26 @@ def simplify(model: dict) -> dict:
         "external": tag == "External",
         # Whose folder that is ("Ollama", "LMStudio"…); there `name` is that program's name for it.
         "found_in": str(source.get("_tag") or "") if tag == "External" else "",
-        "fit": fit,
-        "streamed": residency.get("_tag") == "Streamed",
-        "gpu": _count(placement.get("deviceBytes")),
-        "ram": _count(placement.get("hostBytes")),
+        **fits,
         # What a loaded model really takes, where the three around this are the plan for it.
         "memory": sum(
             v for d in held_in for k, v in d.items() if k.endswith("Bytes") and isinstance(v, int)
         ),
-        "disk": disk,
+    }
+
+
+def judgement(assessment: dict) -> dict:
+    """What Magnitude says of one file on this computer: whether it fits, and where it would be."""
+    placement = _part(assessment, "placement")
+    return {
+        "fit": {"Fits": "yes", "DoesNotFit": "no", "Unsupported": "unsupported"}.get(
+            str(assessment.get("_tag")), "checking"
+        ),
+        "streamed": _part(assessment, "residency").get("_tag") == "Streamed",
+        "gpu": _count(placement.get("deviceBytes")),
+        "ram": _count(placement.get("hostBytes")),
+        "disk": _count(placement.get("diskBytes")),
+        "short_by": _count(assessment.get("deficitBytes")),
     }
 
 
@@ -905,13 +912,17 @@ class Engine:
 
     def delete(self, model: str) -> None:
         """Remove a model, freeing its memory first: Windows keeps a file that is still open."""
+        self.let_go(model)
+        self.act("rm", model)
+
+    def let_go(self, model: str) -> None:
+        """Have *model* out of memory, or nearly: this waits for twenty seconds at most."""
         if valid_model(model) and self._in_memory(model):
             with contextlib.suppress(MagnitudeError):
                 self._run("models", "stop", model)
             deadline = time.monotonic() + 20
             while self._in_memory(model) and time.monotonic() < deadline:
                 time.sleep(0.5)
-        self.act("rm", model)
 
     def _in_memory(self, model: str) -> bool:
         try:
@@ -1119,7 +1130,7 @@ class Engine:
         return list(self._known)
 
     def _remember(self, rows: list[dict]) -> None:
-        keep = ("id", "name", "quant", "size", "params", "external", "found_in")
+        keep = ("id", "name", "quant", "size", "params", "external", "found_in", "architecture")
         before = {m["id"]: m for m in self.known_models()}
         known = []
         for m in rows:
@@ -1138,6 +1149,7 @@ class Engine:
                     "vision": sees,
                     "fit": fits.get("fit") or "checking",
                     "streamed": bool(fits.get("streamed")),
+                    **{key: int(fits.get(key) or 0) for key in ("gpu", "ram", "disk")},
                 }
             )
         if known != self.known_models():
@@ -1188,6 +1200,30 @@ class Engine:
         for model in {m["id"] for m in rows if m["state"] in HAVE}.intersection(self.unfinished()):
             self.forget(model)
         return rows
+
+    def inspect(self, repo: str) -> dict[str, dict]:
+        """What it says of each file of a Hugging Face repository that isn't here, by its id. It
+        reads their first bytes for that: a second or three, and minutes when it is busy or Hugging
+        Face is. Raises MagnitudeError."""
+        if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or repo.startswith("-"):
+            raise MagnitudeError("That isn't a repository on Hugging Face.")
+        with self.at_work():
+            told = _part(self._run("models", "show", repo, timeout=90), "inspection")
+            own_memory = self._card_has_memory()
+        return {
+            str(v["modelId"]): _place(judgement(_part(v, "assessment")), own_memory)
+            for v in _records(told, "versions")
+            if v.get("modelId")
+        }
+
+    def forget_found(self, models: Collection[str]) -> None:
+        """Their files have been deleted by the program they belong to. Magnitude sees that for
+        itself once it runs, and what it had last stands in until then."""
+        kept = [m for m in self.known_models() if m["id"] not in models]
+        if len(kept) < len(self.known_models()):
+            self._known = kept
+            storage.put(_NAMESPACE, "models", kept)
+        self.changed()
 
     def picks(self) -> list[dict]:
         """What Magnitude suggests for this computer, as last heard when it isn't running."""
@@ -1252,6 +1288,9 @@ class Engine:
             if wanted():
                 self._install()
         self.changed()
+        from . import magnitude_verdicts  # not at the top, because it imports this file
+
+        magnitude_verdicts.forget()  # the new one may run what the old one couldn't
         if wanted() and outdated():
             raise MagnitudeError(
                 "This model needs a newer Magnitude, and updating it changed nothing. Install the "

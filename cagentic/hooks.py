@@ -71,6 +71,7 @@ _THEIRS = {
     "grep": "Grep",
     "web_fetch": "WebFetch",
     "web_search": "WebSearch",
+    "deep_research": "WebSearch",
     "todo_write": "TodoWrite",
     "agent_call": "Task Agent",
     "agent_call_async": "Task Agent",

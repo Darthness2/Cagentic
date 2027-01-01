@@ -384,3 +384,21 @@ def test_a_paired_device_key_opens_the_api_until_it_is_removed(tmp_path, monkeyp
         assert status_with("schl\xfcssel") == 403  # was a 500: letters that no key of ours has
     finally:
         gw.stop()
+
+
+def test_a_mac_goes_by_its_own_name_and_not_the_networks(monkeypatch):
+    """A router can give a Mac the host name of the PC that had the address before."""
+    import subprocess
+
+    discovery._name_of_this_mac.cache_clear()
+    monkeypatch.setattr(discovery, "system", lambda: "mac")
+    monkeypatch.setattr(discovery.socket, "gethostname", lambda: "Mete-PC")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_a, **_k: subprocess.CompletedProcess([], 0, "Mete’s MacBook\n".encode()),
+    )
+    try:
+        assert discovery.machine_name() == "Mete’s MacBook"
+    finally:
+        discovery._name_of_this_mac.cache_clear()

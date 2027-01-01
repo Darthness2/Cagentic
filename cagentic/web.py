@@ -12,7 +12,8 @@ stands on the next line (`WebError`).
   along. Antivirus programs, schools and offices read https on its way with a certificate of their
   own, which they add to Windows. Every browser takes it, and here no page and no search worked.
 - A search asks DuckDuckGo first. It takes many programs for bots, so Bing is asked when it does,
-  and when both refuse the model is told to say so rather than to answer as if it had looked.
+  and when both refuse the model is told to say so rather than to answer as if it had looked. A
+  search service that the person chose (`search_services`) comes before both.
 
 What a page says is `web_text`'s work; PDF and Office files go through `documents`.
 """
@@ -31,7 +32,7 @@ from collections import OrderedDict
 from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 from urllib.request import url2pathname
 
@@ -41,6 +42,9 @@ from requests.utils import requote_uri
 
 from . import __version__, documents, hang_up, web_text
 from .fmt import fmt_bytes
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .search_services import Chosen
 
 logger = logging.getLogger(__name__)
 
@@ -813,18 +817,41 @@ class Hit(NamedTuple):
     day: str = ""
 
 
-def search(query: str, limit: int = 10, verify: bool = True) -> str:
+class Found(NamedTuple):
+    hits: list[Hit]
+    source: str  # who found them
+    note: str  # what there is to say about how
+
+
+def search(query: str, limit: int = 10, verify: bool = True, service: Chosen | None = None) -> str:
     """Search the web with automatic fallback when a provider blocks bots."""
     asked = _tidy_query(query)
     if not asked:
         return "ERROR: query must not be empty"
+    limit = max(1, min(limit, 20))
     try:
-        return _searched(asked, max(1, min(limit, 20)), verify)
+        hits, source, note = find(asked, limit, verify, service)
     except WebError as exc:
         return f"ERROR: {exc}"
+    if not hits:
+        return f"(no results for {asked}; try fewer or other words)" + (note and f"\n{note}")
+    rows = "\n".join(_row(hit) for hit in hits)
+    head = f"{len(hits)} result{'s' if len(hits) != 1 else ''} from {source}"
+    return f"{head}\n{note}\n{rows}" if note else f"{head}\n{rows}"
 
 
-def _searched(asked: str, limit: int, verify: bool) -> str:
+def find(query: str, limit: int = 10, verify: bool = True, service: Chosen | None = None) -> Found:
+    """The same for a program: what was found. WebError when nobody could be asked."""
+    asked = _tidy_query(query)
+    unwell = ""
+    if service is not None:
+        hits, unwell = service.find(asked, limit, verify)
+        if hang_up.stopped():
+            raise WebError("the search was stopped.")
+        if hits or not unwell:
+            return Found(hits[:limit], service.name, "")
+        # Said each time: a key that has run out looked like a search that got worse.
+        unwell = f"{unwell}, so DuckDuckGo and Bing were asked instead."
     hits, source, failures = _ask_engines(asked, limit, verify)
     note = ""
     if not hits and len(failures) < 2 and (plain := _loosened(asked)) != asked:
@@ -833,18 +860,21 @@ def _searched(asked: str, limit: int, verify: bool) -> str:
         hits, source, more = _ask_engines(plain, limit, verify)
         note = f"Nothing was found for {asked}, so these are for {plain} without the quotes."
         failures = failures or more
-    if hits:
-        rows = "\n".join(_row(hit) for hit in hits[:limit])
-        count = min(len(hits), limit)
-        head = f"{count} result{'s' if count != 1 else ''} from {source}"
-        return f"{head}\n{note}\n{rows}" if note else f"{head}\n{rows}"
-    if len(failures) < 2:
-        return f"(no results for {asked}; try fewer or other words)"
+    if hits or len(failures) < 2:
+        return Found(hits[:limit], source, " ".join(filter(None, (unwell, note if hits else ""))))
     raise WebError(
         "the web search isn't working right now. It usually does again after a few minutes.",
-        f"{', and '.join(failures)}. {_LOOKED_UP} Do not immediately retry the same search. If "
-        "you know the address of a page, web_fetch can open it.",
+        f"{unwell} {', and '.join(failures)}. {_LOOKED_UP} Do not immediately retry the same "
+        "search. If you know the address of a page, web_fetch can open it.".strip(),
     )
+
+
+def article(url: str, verify: bool = True) -> tuple[str, str, str]:
+    """The title, the day and the whole text of a page, for a program. WebError like `fetch`."""
+    read = _open(address(url), "article", verify, browser=False, plain=False)
+    title, _, rest = read.head.partition("\n")
+    day = re.search(r"^Published (.+)$", rest, re.MULTILINE)
+    return title, day[1] if day else "", read.text
 
 
 def _tidy_query(query: str) -> str:

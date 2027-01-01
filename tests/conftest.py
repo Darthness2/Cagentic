@@ -111,6 +111,29 @@ def _no_real_engine(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
             thread.join(2)
 
 
+@pytest.fixture(autouse=True)
+def system_env(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    """Stands in for the variables the system hands to a new Ollama, which on Windows are in the
+    registry: no test reads the person's, writes them, or ends an Ollama of theirs."""
+    from cagentic import ollama_env
+
+    kept: dict[str, str] = {}
+
+    def write(wanted: dict[str, str]) -> None:
+        kept.update(wanted)
+        for name in [name for name, value in kept.items() if not value]:
+            del kept[name]
+
+    monkeypatch.setattr(ollama_env, "_read", lambda name: kept.get(name, ""))
+    monkeypatch.setattr(ollama_env, "_write_windows", write)
+    monkeypatch.setattr(ollama_env, "_write_mac", write)
+    monkeypatch.setattr(ollama_env, "stop", lambda: None)
+    for name in (ollama_env.KIND, ollama_env.FLASH):
+        monkeypatch.setenv(name, "")  # so that it is put back when a test changed it
+        monkeypatch.delenv(name)
+    return kept
+
+
 @pytest.fixture
 def model_is_there(monkeypatch):
     """For a test whose model is a stand-in: it is installed and in memory. The terminal looks for

@@ -24,9 +24,10 @@ import zipfile
 from datetime import datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
-from typing import IO, Callable, Iterable, Iterator
+from typing import IO, Any, Callable, Iterable, Iterator
 
 from . import aes, text_files
+from .formulas import letters
 
 # Extensions this module knows how to turn into text.
 SUPPORTED = {".pdf", ".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm", ".odt", ".ods", ".odp"}
@@ -391,6 +392,47 @@ def _row(cells: Iterable[tuple[int, str]]) -> str:
     return line
 
 
+_CELL = re.compile(r"(?<![\w.])(\$?)([A-Z]{1,3})(\$?)(\d{1,7})(?![\w(.])")
+_MOST_FORMULAS = 40
+
+
+class _Formulas:
+    """How the numbers of a sheet are worked out, said once for a column that does it in each row.
+
+    The rows show what a formula came to. Without the formula itself, "why is this total wrong?"
+    could only be guessed at.
+    """
+
+    def __init__(self) -> None:
+        # [column, first row, last row, the formula, and the same seen from its own cell]
+        self._runs: list[list[Any]] = []
+        self._last: dict[int, list[Any]] = {}
+
+    def add(self, column: int, row: int, formula: str) -> None:
+        def seen(ref: re.Match[str]) -> str:
+            across = ref[2] if ref[1] else f"<{_column(ref[2]) - column}>"
+            return across + (ref[4] if ref[3] else f"<{int(ref[4]) - row}>")
+
+        # Excel stores a formula that was pulled down only in the first cell, and "" in the rest.
+        alike = _CELL.sub(seen, formula) if formula else None
+        run = self._last.get(column)
+        if run and run[2] == row - 1 and alike in (None, run[4]):
+            run[2] = row
+        elif formula:
+            self._last[column] = run = [column, row, row, formula, alike]
+            self._runs.append(run)
+
+    def said(self) -> str:
+        if not self._runs:
+            return ""
+        out = []
+        for column, first, last, formula, _ in self._runs[:_MOST_FORMULAS]:
+            where = f"{letters(column)}{first}"
+            out.append(f"{where}{f':{letters(column)}{last}' if last > first else ''} ={formula}")
+        more = len(self._runs) - _MOST_FORMULAS
+        return f"[formulas: {'; '.join(out)}{f'; and {more} more' if more > 0 else ''}]"
+
+
 def _xlsx(zf: zipfile.ZipFile) -> Iterator[str]:
     book = "xl/workbook.xml"
     root, parts, dates = _xml(zf, book), _targets(zf, book), _date_styles(zf)
@@ -404,19 +446,26 @@ def _xlsx(zf: zipfile.ZipFile) -> Iterator[str]:
             strings.append("".join(t.text or "" for t in _find(si, "t") if t not in hidden))
     for sheet in _find(root, "sheet"):
         yield f"[sheet: {sheet.get('name') or ''}]"
+        formulas, number = _Formulas(), 0
         with _part(zf, parts[_ref(sheet)]) as f:
             # Row by row: the XML of a big sheet is many times the file, and only its start is read.
             for _event, el in ET.iterparse(f):
                 if _local(el.tag) != "row":
                     continue
                 cells, column = [], 0
+                number = int(el.get("r") or number + 1)
                 for c in _find(el, "c"):
                     column = _column(c.get("r") or "") or column + 1
+                    inside = {_local(part.tag): part.text or "" for part in c}
+                    if "f" in inside and inside.get("v"):  # without a result it stands in its cell
+                        formulas.add(column, number, inside["f"])
                     cells.append((column, _cell(c, strings, dates, epoch)))
                 line = _row(cells)
                 if line:
                     yield line
                 el.clear()
+        if said := formulas.said():
+            yield said
 
 
 def _odf_text(el: ET.Element) -> str:

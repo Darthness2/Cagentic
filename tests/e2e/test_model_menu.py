@@ -619,6 +619,9 @@ def two_chats(pg) -> list[str]:
         pg.fill("#input", "hi there")
         pg.press("#input", "Enter")
         pg.wait_for_selector(".msg-body:has-text('Hello from the fake model.')")
+        # The text is there a moment before the reply has ended. Until then a click on the open chat
+        # reads nothing, and a test that waits for that waited forever, now and then, on a slow machine.
+        until(pg, "!state.busy")
         chats.append(pg.evaluate("state.currentId"))
     return chats
 

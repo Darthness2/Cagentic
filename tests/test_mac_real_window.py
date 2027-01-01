@@ -161,6 +161,9 @@ def look_at(app: Any, seen: dict) -> None:
     window.picture("1-start")
     ready = "!!document.querySelector('#input') && !!window.cagenticUpdate && !!window.cagenticBar"
     seen["the page came"] = until(lambda: window.js(ready), 60)
+    seen["it can listen"] = window.js(
+        "!!(window.isSecureContext && navigator.mediaDevices && window.AudioWorkletNode)"
+    )
     time.sleep(1)
     window.picture("2-open")
     seen["the page begins at"] = window.js("innerHeight") * app._zoom() - window.frame()[3]
@@ -289,6 +292,7 @@ def seen(tmp_path_factory) -> dict:
 def test_the_app_opens_its_page_and_ends_when_asked_to(seen):
     assert seen.get("error") is None
     assert seen["the page came"] is True
+    assert seen["it can listen"] is True  # voice chat: a microphone for this address
     assert seen.get("looked at everything"), "the app stands still: where is in what it printed"
     assert seen["exit code"] == 0
 
