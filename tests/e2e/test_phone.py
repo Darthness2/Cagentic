@@ -20,6 +20,7 @@ def write(phone, text):
     """Return is a new line on a phone, so it is the button that sends."""
     phone.fill("#input", text)
     phone.tap("#send")
+    phone.wait_for_function("state.busy||getThread().querySelector('.msg-row.assistant')")
 
 
 def test_a_phone_pairs_chats_and_is_removed(gw, pg, monkeypatch):  # noqa: F811
@@ -178,6 +179,7 @@ def test_thoughts_stay_the_way_they_were_left(pg):  # noqa: F811
     pg.reload()
     pg.wait_for_selector(".think-box.live[open]")
     assert not opened()  # the first one
+    pg.click("#stopBtn")  # it thinks for eight seconds, and the next test has no use for that
 
 
 @pytest.fixture

@@ -43,6 +43,8 @@ def gw(tmp_path, monkeypatch):
         yield gateway
     finally:
         gateway.stop()
+        # A reply or a name still on its way was saved into the next test's folder, as a chat of its own.
+        until(lambda: not gateway._replying() and not gateway._naming_late, 15)
 
 
 @pytest.fixture()
