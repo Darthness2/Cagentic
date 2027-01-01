@@ -401,6 +401,18 @@ def test_a_model_that_thinks_without_saying_so_still_names_a_chat(server, monkey
     assert all(body["enable_thinking"] is False for body in server.bodies)
 
 
+@pytest.mark.parametrize(
+    "thoughts, name", [("Colour of lemons", "Colour of lemons"), ("Okay.\nLemons, then.", "")]
+)
+def test_a_name_that_is_all_in_the_thoughts(server, thoughts, name):
+    choice = {
+        "message": {"content": None, "reasoning_content": thoughts},
+        "finish_reason": "stop",
+    }
+    server.reply = lambda body: (200, json.dumps({"choices": [choice]}).encode())
+    assert _client(server).short_answer(MODEL, "Name this chat") == name
+
+
 def test_whether_a_model_always_thinks_is_known_from_its_listing(server):
     server.models = [{"id": MODEL, "context_length": 131072, "reasoning": {"mandatory": True}}]
     server.reply = _always_thinks
@@ -503,6 +515,7 @@ def cli(monkeypatch):
         refuse = ""
         memory = ("System", "PhysicalDevice")
         context = ("Auto", 32768)
+        rungs = ((524288, False), (131072, True), (65536, True), (32768, True), (4096, True))
 
         def drop(self, action, model):
             """What "cancel" and "rm" do to a download, as 0.3.51 was seen to."""
@@ -528,6 +541,7 @@ def cli(monkeypatch):
             out = {"initializing": False, "preparation": ready, "models": fake.models}
         elif command[1:3] == ["models", "context"]:
             out = {"current": {"_tag": fake.context[0]}, "autoRung": fake.context[1]}
+            out["rungs"] = [{"tokens": n, "fits": fits} for n, fits in fake.rungs]
         elif command[1] == "hardware":
             out = {"hardware": {"memoryDomains": [{"kind": k} for k in fake.memory]}}
         elif command[1:3] == ["models", "recommend"]:
@@ -762,6 +776,34 @@ def test_a_huge_automatic_context_is_limited_before_the_first_load(
     assert asked == [["models", "context", MODEL, "--json"]] + [change] * limited
     assert cli.calls[-1][1] == "load"
     assert magnitude_client.known_context(MODEL) == (131072 if limited else 786432)
+
+
+def test_the_context_of_a_model_is_one_of_the_sizes_there_is_room_for(cli, monkeypatch):
+    monkeypatch.setattr(magnitude_client, "_contexts", {MODEL: 131072})
+    engine = magnitude.Engine()
+    assert engine.context_sizes(MODEL) == [32768, 65536, 131072]
+    assert magnitude.usual_size([32768, 131072, 786432]) == 131072
+    engine.set_context(MODEL, 65536)
+    assert cli.calls[-1] == ["models", "context", MODEL, "65536", "--json"]
+    assert magnitude_client.known_context(MODEL) == 65536
+    # A choice is no automatic size any more, so nothing limits it before the next message.
+    asked = len(cli.calls)
+    engine.limit_context(MODEL)
+    assert len(cli.calls) == asked
+    for refused in (524288, 4096, 64000):  # no room, too short, none of its sizes
+        with pytest.raises(magnitude.MagnitudeError):
+            engine.set_context(MODEL, refused)
+    # What it said last stands in while it isn't running.
+    monkeypatch.setattr(magnitude, "alive", lambda _url: False)
+    assert magnitude.Engine().context_sizes(MODEL) == [32768, 65536, 131072]
+    assert magnitude.Engine().context_sizes("hf:a/b/other.gguf") == []
+
+
+def test_a_chosen_context_counts_before_magnitude_has_reckoned_with_it():
+    # 0.3.60 went on naming the old size for some seconds, and the meter went back to it.
+    model = record(INSTALLED)
+    model["contextChoice"] = {"_tag": "Fixed", "tokens": 49152}
+    assert magnitude.simplify(model)["context"] == 49152
 
 
 def test_a_model_still_loads_when_its_context_cannot_be_read(cli):

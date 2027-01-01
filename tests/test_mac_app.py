@@ -609,6 +609,24 @@ def test_the_windows_buttons_sit_in_the_middle_of_the_pages_top_row(monkeypatch)
     assert desktop_macos.title_bar_room() == 0
 
 
+def test_the_page_never_hears_of_half_the_windows_buttons(monkeypatch):
+    # Another thread tells the page how much room they take. While they were being placed it read the
+    # end of the first one, and the button for the sidebar lay under the green one (0.7.1.1).
+    window = _mac_window()
+    bar = desktop_macos._TitleBar(window)
+    monkeypatch.setattr(desktop_macos, "_bar", bar)
+    read = []
+    for button in window.buttons:
+        place = button.setFrameOrigin_
+        button.setFrameOrigin_ = lambda origin, place=place: (
+            place(origin),
+            read.append(desktop_macos.title_bar_room()),
+        )
+    bar.lay_out()
+    bar.lay_out()
+    assert set(read[3:]) == {78}
+
+
 def test_the_page_makes_room_only_when_the_window_has_no_bar(monkeypatch):
     monkeypatch.setattr(sys, "platform", "darwin")
     for works in (True, False):

@@ -2,9 +2,9 @@
 
 For an agent (or a person) who has never seen this project and should start working now.
 
-**Current as of 0.7.1.1** (2026-12-31). Everything under [Where it stands](#where-it-stands) is
+**Current as of 0.7.1.2** (2026-12-31). Everything under [Where it stands](#where-it-stands) is
 rewritten with every release; a test fails when the version here isn't the one being released.
-What changed after that is in `git log v0.7.1.1..origin/main` and the open pull requests.
+What changed after that is in `git log v0.7.1.2..origin/main` and the open pull requests.
 
 ## Start here
 
@@ -69,17 +69,19 @@ Mete owns the project. These are settled; don't reopen or work around them witho
 
 ## Where it stands
 
-### What 0.7.1.1 changed
+### What 0.7.1.2 changed
 
-Errors that the bug hunts before 0.7.1 had written down and left, two that Mete found, and
-Magnitude's own versions of models. What changes how you should work here:
+What Mete ran into on the day of 0.7.1.1. What changes how you should work here:
 
-- Ollama's context length says nothing about a Magnitude model: use `local_models.its_context` and
-  `fit_here`, never `ollama.num_ctx`.
-- Files from `magnitudedev`, and any EQ1 to EQ8 file, go to Magnitude (`magnitude_builds.py`). It is
-  pinned to 0.3.60 now, and an older one is updated only after a yes.
-- A card can come in a `json` block. `cards.begins_card` and `withCards` in `app.js` decide that.
-- Changes to a project go through `projects._one_at_a_time`; reading it, then saving it, lost others'.
+- The arrows between versions of a reply stand under its words, or under the line that says how it
+  ended when it has none (`versionsOfReply` in `app.js`).
+- Whether a chat still needs a name is read from its title (`Gateway._still_unnamed`), and it is
+  asked for after up to `NAME_TRIES` replies. In a prompt for a name, what to do comes last.
+- Some models answer inside their thoughts and stop there (Marlin 9B): `reasoning.answer_in`. Muse
+  Glimmer 1.5 can't be kept from thinking, only told to think little (`goes_by_strength` in
+  `ollama_client.py`).
+- The context length on the Tuning page is the chosen model's own. Magnitude's models take only the
+  sizes Magnitude offers (`Engine.context_sizes`, `set_context`), one kept for each model.
 
 The whole list is in [CHANGELOG.md](CHANGELOG.md).
 
@@ -104,8 +106,9 @@ The tests can't show these, so don't call them working, and say so if you get to
   answered on a processor only.
 - Voice input inside the app's own window on Windows, and most of the app on a real Mac.
 - Real OpenAI and Anthropic keys, mailboxes and calendars; Excel; a real OneDrive.
-- The in-app update to 0.7.1.1, the first version with four parts. The comparison of versions is
-  tested; pressing the button isn't.
+- Changing the context length of a large Magnitude model: tried with a 350M model on a processor.
+- The in-app update from one four-part version to the next (0.7.1.1 to 0.7.1.2). The comparison of
+  versions is tested; pressing the button isn't.
 
 ### Known and not fixed
 

@@ -705,6 +705,72 @@ def test_every_version_of_a_reply_is_one_click_away(page, app):
     assert until(lambda: rows(page) == ["one", "re: one", "two", "re: two"])
 
 
+@pytest.mark.parametrize("first", ["stopped", "failed", "stopped in its words", "only a thought"])
+def test_the_way_back_from_a_reply_without_words(page, app, first):
+    # The arrows stood under a reply's words. One that was stopped or failed before its first has
+    # none, so going back to it was a dead end: the good second reply could not be reached any more.
+    gw, _workspace = app
+    client = gw.engine.client
+    if first == "failed":
+        client.down = True
+        say(page, "one")
+    elif first == "only a thought":
+        answer = client.chat_stream_assembled
+
+        def think(**asked):
+            for n in range(60):
+                yield ("thinking", f"Let me see {n}. ")
+                time.sleep(0.05)
+            yield from answer(**asked)
+
+        client.chat_stream_assembled = think
+        say(page, "one", wait=False)
+        assert until(lambda: page.query_selector(".msg-row.assistant.tool-only"))
+        page.click("#stopBtn")
+        assert until(lambda: not busy(page))
+        client.chat_stream_assembled = answer
+    else:
+        client.wait = 0.0 if "words" in first else 1.5
+        say(page, "slow one" if "words" in first else "one", wait=False)
+        if "words" in first:
+            assert until(lambda: page.query_selector(".msg-body:has-text('word3')"))
+        else:
+            assert until(lambda: client.requests)
+        page.click("#stopBtn")
+    assert until(lambda: not busy(page) and page.query_selector(".note-row.ending"))
+    client.down, client.wait, client.reply = False, 0.0, "the good one"
+    if "words" in first:
+        act(page, 1, "regen")
+    else:
+        page.click(".note-act:has-text('Try again')")
+    arrows = "() => [...document.querySelectorAll('.versions')].map(e => e.textContent)"
+    assert until(lambda: page.evaluate(arrows) == ["2/2"] and not busy(page))
+    for _ in range(2):
+        page.click('.versions [aria-label="Earlier reply"]')
+        assert until(lambda: page.evaluate(arrows) == ["1/2"]), page.inner_text(".j-thread")
+        assert page.query_selector(".note-row.ending"), "it still says how it ended"
+        # In sight without pointing at anything, and one key leads on.
+        shown = "() => getComputedStyle(document.querySelector('.versions').parentElement).opacity"
+        assert until(lambda: page.evaluate(shown) == "1")
+        assert page.evaluate("() => document.activeElement.ariaLabel") == "Later reply"
+        page.click('.versions [aria-label="Later reply"]')
+        assert until(lambda: page.evaluate(arrows) == ["2/2"])
+        assert "the good one" in page.inner_text(".msg-row.assistant")
+    # Asked again from there, and again without a word: the arrows come back with the old one.
+    page.click('.versions [aria-label="Earlier reply"]')
+    assert until(lambda: page.evaluate(arrows) == ["1/2"])
+    if "words" not in first:
+        client.down = True
+        page.click(".note-act:has-text('Try again')")
+        assert until(lambda: not busy(page) and page.evaluate(arrows) == ["1/2"])
+        assert page.locator(".note-row.ending").count() == 1
+        client.down = False
+    page.reload()
+    page.wait_for_selector("#input:enabled")
+    page.click('.versions [aria-label="Later reply"]')
+    assert until(lambda: "the good one" in page.inner_text(".j-thread"))
+
+
 def test_editing_an_earlier_question_loses_nothing(page, app):
     # A window asked whether to remove what came after it, and nothing brought that back.
     gw, _workspace = app
@@ -973,11 +1039,17 @@ def test_after_a_restart_the_page_says_to_reload(page, app):
     assert page.evaluate("Object.values(_drafts())") == ["still there?"]
 
 
-def test_a_refused_message_is_not_lost_with_the_page(page, app):
+@pytest.mark.parametrize("known", [False, True])
+def test_a_refused_message_is_not_lost_with_the_page(page, app, known):
     # Reload stood there before the message was back in the box, and took it along.
     gw, _workspace = app
     page.evaluate("newChat()")
     gw.token = "made anew"
+    if known:
+        # Something the page asks by itself was refused first. Sending then cleared the empty chat,
+        # Reload with it, and it was never offered again.
+        page.evaluate("fetch('/api/notices').then(() => {})")
+        page.wait_for_selector(".note-row.err")
     # What came back is still being read.
     page.evaluate("() => { Response.prototype.json = () => new Promise(() => {}); }")
     page.fill("#input", "Is it still raining?")

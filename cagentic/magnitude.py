@@ -51,7 +51,7 @@ import requests
 
 from . import magnitude_builds, magnitude_files, processes, storage
 from .fmt import fmt_bytes
-from .magnitude_client import NOT_RUNNING, explain, note_model
+from .magnitude_client import MIN_CONTEXT, NOT_RUNNING, explain, note_model
 from .model_hub import DAMAGED, IN_THE_WAY, PERHAPS, STAYS, WAIT, PullProblem
 from .model_memory import Answer, Latest
 from .ollama_client import OllamaError
@@ -180,6 +180,18 @@ def needs(model: str) -> str:
     if missing():
         return "install"
     return "update" if magnitude_builds.elastic_bits(model) and outdated() else ""
+
+
+def known_sizes(model: str) -> list[int]:
+    """The context lengths Magnitude last offered for *model*, shortest first. It only says so while
+    it runs, and Settings show them also when it doesn't."""
+    sizes = storage.get(f"{_NAMESPACE}_sizes", model)
+    return [n for n in sizes if isinstance(n, int)] if isinstance(sizes, list) else []
+
+
+def usual_size(sizes: list[int]) -> int:
+    """The one a model gets that nobody chose a size for; see MAX_CONTEXT."""
+    return max((n for n in sizes if n <= MAX_CONTEXT), default=min(sizes, default=0))
 
 
 def _hub() -> Path:
@@ -549,8 +561,11 @@ def simplify(model: dict) -> dict:
         "params": _count(params.get("totalParameters")),
         "active_params": _count(params.get("activeParameters")),
         # The longest chat it takes: as it is loaded, or would be now. 0 while that isn't known.
+        # What was chosen comes before what it reckons with: for some seconds after a change that is
+        # still the old size.
         "context": _count(
             allocation.get("contextWindowTokens")
+            or _part(model, "contextChoice").get("tokens")
             or _part(assessment, "served").get("contextLength")
         ),
         "tools": bool(capabilities.get("tools")),
@@ -917,6 +932,7 @@ class Engine:
             return
         try:
             sizes = self._run("models", "context", model)
+            self._note_sizes(model, sizes)
             chosen = _part(sizes, "current").get("_tag")
             if chosen == "Auto" and int(sizes.get("autoRung") or 0) > MAX_CONTEXT:
                 self._run("models", "context", model, str(MAX_CONTEXT))
@@ -926,6 +942,45 @@ class Engine:
             _log.warning("could not limit the context of %s", model, exc_info=True)
             return
         self._sized.add(model)
+
+    def _note_sizes(self, model: str, answer: dict) -> list[int]:
+        """The sizes in Magnitude's *answer* that this computer has room for. None below the least
+        it serves a model with, unless the model was made for less."""
+        rungs = [r for r in _records(answer, "rungs") if r.get("fits") is True]
+        every = sorted({_count(r.get("tokens")) for r in rungs} - {0})
+        sizes = [n for n in every if n >= MIN_CONTEXT] or every[-1:]
+        if sizes and sizes != known_sizes(model):
+            storage.put(f"{_NAMESPACE}_sizes", model, sizes)
+        return sizes
+
+    def context_sizes(self, model: str) -> list[int]:
+        """The context lengths to choose from, shortest first. Never starts Magnitude: what it said
+        last stands in, and nothing where it hasn't said."""
+        if valid_model(model) and executable() and alive(base_url()):
+            try:
+                return self._note_sizes(model, self._run("models", "context", model))
+            except MagnitudeError:
+                _log.warning("could not read the context sizes of %s", model, exc_info=True)
+        return known_sizes(model)
+
+    def set_context(self, model: str, tokens: int) -> None:
+        """Have *model* loaded with this many tokens from now on, starting Magnitude if need be: only
+        it can write that down. A loaded model leaves the memory for it, after its answer, and the
+        next message brings it back."""
+        if not valid_model(model):
+            raise MagnitudeError("That isn't a model Magnitude can use.")
+        if not self.ensure():
+            raise MagnitudeError(self.trouble)
+        with self.at_work():
+            # It takes its own sizes and no others, and which these are goes by the memory.
+            if tokens not in self.context_sizes(model):
+                raise MagnitudeError("Magnitude can't give this model that context length here.")
+            try:
+                self._run("models", "context", model, str(tokens))
+            finally:
+                self.changed()
+            self._sized.add(model)
+            note_model(model, tokens)
 
     # -- stopped downloads ----------------------------------------------------
 

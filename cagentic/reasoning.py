@@ -360,6 +360,16 @@ def split(text: str, reasoning: str = "") -> tuple[str, str]:
     return splitter.thinking.strip(), splitter.answer.strip()
 
 
+def answer_in(thoughts: object) -> str:
+    """What a model answered inside its thoughts, for a request that brought nothing else and came to
+    its end; "" when they are only thoughts.
+
+    Marlin 9B, asked for a chat's name, thinks "Minecraft Server Crash Fix" and stops (Dec 2026).
+    """
+    text = str(thoughts or "").strip()
+    return "" if "\n" in text else text
+
+
 def answer_of(text: str) -> str:
     """Just what the model said."""
     return split(text)[1]

@@ -4,11 +4,30 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
-## Unreleased
+## 0.7.1.2 — 2026-12-31
 
+- **You can always get back to a regenerated reply.** When the first reply was stopped or failed before
+  its first word, going back to it (1/2) left no arrows to return to the new one. They now stand under
+  the line that says how it ended.
+- **Fewer chats keep your first message as their title.** One unusable answer from the model, a
+  stopped first reply or closing the app was enough for a chat to stay without a name. Now it gets
+  one after a later reply, and so does an older chat you go on with. A copy of your message no longer
+  counts as a name, and a three-word message like "write a poem" is named after its reply.
+- **Marlin 9B names its chats.** It writes a short answer into its thoughts and stops there, and
+  Cagentic took that for no answer.
+- **Muse Glimmer 1.5 names a chat before its first reply in Ollama.** It thought about the name at
+  full strength first, so the name came after the reply.
+- **"Thinking off" is heeded by more models:** Marlin 9B no longer thinks then, and Muse Glimmer 1.5,
+  which can't stop thinking, keeps it as short as it can.
+- **The Reload button stays after Cagentic was restarted.** Sending the first message of a new chat
+  took it away, and nothing said any more why the message didn't go out.
 - **Settings > Tuning shows the context length your model really has.** With a model that runs with
   Magnitude, LM Studio or a cloud service it showed the number saved for Ollama, so it could say 64K
   while the chat said 128K.
+- **The context length of a model that runs with Magnitude can be changed** in Settings > Tuning. It
+  goes for that model alone, and the slider has the sizes Magnitude offers for it on your computer.
+- On a Mac, the button for the sidebar can no longer end up under the window's own three buttons after
+  a change of the page's size.
 
 ## 0.7.1.1 — 2026-12-31
 

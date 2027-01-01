@@ -29,6 +29,7 @@ import requests
 from .fmt import fmt_bytes
 from .ollama_client import SHORT_THOUGHTS, OllamaError, OllamaUnreachableError
 from .openai_client import OpenAIClient, OpenAIError, _make_call_id, read_usage
+from .reasoning import answer_in
 
 _log = logging.getLogger(__name__)
 
@@ -397,10 +398,14 @@ class MagnitudeClient(OpenAIClient):
             text, thoughts = message.get("content") or "", message.get("reasoning_content")
         except (ValueError, KeyError, IndexError, TypeError, AttributeError):
             return ""
-        if thoughts and not text and not thinks and choice.get("finish_reason") == "length":
-            _think_anyway.add(model)  # all it may write went into them
-            return self.short_answer(model, prompt, limit)
-        return str(text)
+        if text or not thoughts:
+            return str(text)
+        if choice.get("finish_reason") != "length":
+            return answer_in(thoughts)
+        if thinks:
+            return ""
+        _think_anyway.add(model)  # all it may write went into them
+        return self.short_answer(model, prompt, limit)
 
     @staticmethod
     def _calls(raw: list[dict]) -> list[dict]:

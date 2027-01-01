@@ -407,7 +407,7 @@ def test_a_chat_that_begins_with_hi_is_named_when_it_is_about_something(tmp_path
     small model it was called "3-6 plain words", because that is what it had been asked for."""
     gw = make_gateway(tmp_path, monkeypatch, 19013)
     asked, titled = [], []
-    answers = iter(["3-6 plain words", "3-6 plain words", "Loud laptop fan"])
+    answers = iter(["3-6 plain words"] * 4 + ["Loud laptop fan"])
 
     def short_answer(_model, prompt):
         asked.append(prompt)
@@ -431,14 +431,19 @@ def test_a_chat_that_begins_with_hi_is_named_when_it_is_about_something(tmp_path
     # "3-6 plain words" isn't a name, so it keeps the first words of what it is about.
     words = "my laptop fan is loud since yesterday, what can I do?"
     assert "laptop fan" in asked[0] and titled == ["hi", words]
-    # A second try after the reply, with that to go by, and no more: no later reply waits for a name.
-    until = time.monotonic() + 5
-    while gw.beside(gw.session["id"])["naming"]:
-        assert time.monotonic() < until
-        time.sleep(0.01)
-    assert len(asked) == 2 and "Hello there." in asked[1].partition("laptop fan")[2]
-    say("it got louder since I opened this window")
-    assert len(asked) == 2 and not gw.beside(gw.session["id"])["naming"]
+
+    # More tries after the replies, with those to go by. No later reply waits for a name.
+    def tried():
+        until = time.monotonic() + 5
+        while gw.beside(gw.session["id"])["naming"]:
+            assert time.monotonic() < until
+            time.sleep(0.01)
+        return len(asked)
+
+    assert tried() == 2 and "Hello there." in asked[1].partition("laptop fan")[2]
+    for number in (3, 4, 4, 4):  # and one that never finds a name is left alone
+        say("it got louder since I opened this window")
+        assert tried() == number
 
     gw.new_chat()
     say("hello")
@@ -450,7 +455,7 @@ def test_a_chat_that_begins_with_hi_is_named_when_it_is_about_something(tmp_path
     say("hey")
     gw.rename_chat(gw.session["id"], "Mine")
     say("how do heat pumps work when it is cold outside?")
-    assert len(asked) == 3 and gw.session["title"] == "Mine"
+    assert len(asked) == 5 and gw.session["title"] == "Mine"
 
 
 def test_a_chat_that_begins_with_a_file_is_not_called_by_its_path(tmp_path, monkeypatch):

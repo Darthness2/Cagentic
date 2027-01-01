@@ -977,6 +977,7 @@ class DesktopApp:
         self._window_hidden = False
         self.no_webview2 = False
         self._page_has_bar = False  # a Mac's window buttons sit in the page's top row
+        self._telling_room = threading.Lock()  # held while the page hears how much they take
         self._blank = ""  # why the window shows nothing, once it does
         self._saying = threading.Lock()  # held while that is on the screen
         self.updates = updater.UpdateManager(
@@ -1141,8 +1142,11 @@ class DesktopApp:
 
         def tell() -> None:
             script = _asset_path("mac_bar.js").read_text(encoding="utf-8")
-            room = desktop_macos.title_bar_room()
-            self._run_js(f"{script}\ncagenticBar.room({json.dumps(room)});")
+            # One after the other, each with what is so now: of two quick changes the older one
+            # could reach the page last.
+            with self._telling_room:
+                room = desktop_macos.title_bar_room()
+                self._run_js(f"{script}\ncagenticBar.room({json.dumps(room)});")
 
         # Off the main thread, which is the one that gets the page's answer.
         threading.Thread(target=tell, name="cagentic-bar", daemon=True).start()
