@@ -4,7 +4,7 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
-## Unreleased
+## 0.8.1.2 — 2027-01-01
 
 - **Models say when Magnitude runs them**: "Runs well with Magnitude", "Runs slowly with Magnitude", in
   the model menu, the Models window and the terminal.
