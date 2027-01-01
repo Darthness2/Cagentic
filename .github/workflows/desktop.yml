@@ -6,8 +6,9 @@ name: Desktop
 # introduces (a data file left behind, a lazily imported module not collected) only show up in
 # the built app, never in the test suite.
 #
-# Publishing (packaging/release/README.md): Actions > Desktop > Run workflow on main with
-# "Publish" ticked, or push a v* tag. Either way the version comes from cagentic/__init__.py and
+# Publishing (packaging/release/README.md): the label "publish" on the merged pull request that raised
+# the version (from-anywhere.yml), or Actions > Desktop > Run workflow on main with "Publish" ticked,
+# or push a v* tag. Either way the version comes from cagentic/__init__.py and
 # the release is v<version>. Unticked, a manual run is a test build: installers land as workflow
 # artifacts and nothing is published. The dispatch route is AnyGear's: it needs nobody's PC to push
 # a tag, only the Actions tab.
@@ -289,6 +290,15 @@ jobs:
         run: |
           shopt -s nullglob
           tag="v$VERSION"
+          # A run can be repeated hours later, by itself too (from-anywhere.yml). It must not bring back
+          # a release that was pulled (marked as a pre-release), nor put an old one on top of a newer.
+          if [ "$(gh release view "$tag" --json isPrerelease -q .isPrerelease 2>/dev/null)" = true ]; then
+            echo "::error::$tag was pulled back (it is a pre-release); ship the fix as a new version"; exit 1
+          fi
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" -q .tag_name)
+          if [ "$(printf '%s\n' "$latest" "$tag" | sort -V | tail -n 1)" != "$tag" ]; then
+            echo "::error::$latest is out already, and $tag is older"; exit 1
+          fi
           gh release view "$tag" >/dev/null 2>&1 || gh release create "$tag" --draft --target "$GITHUB_SHA" --title "Cagentic $VERSION" --notes-file "packaging/release/notes/$VERSION.md"
           gh release upload "$tag" dist/Cagentic-Setup-*.exe dist/Cagentic-*-portable.zip dist/Cagentic-*-mac-*.dmg dist/Cagentic-*-mac-*.zip --clobber
           gh release upload "$tag" dist/latest.json --clobber

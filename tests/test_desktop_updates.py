@@ -968,6 +968,35 @@ def test_a_release_is_published_only_once_whole():
     assert "publish:" in workflow and "type: boolean" in workflow
 
 
+def test_a_repeated_run_never_brings_back_an_old_release():
+    """A publishing run is repeated hours later when GitHub had no Mac for it, by itself. By then a
+    newer version can be out, or this one pulled back (marked as a pre-release)."""
+    workflow = (ROOT / ".github" / "workflows" / "desktop.yml").read_text(encoding="utf-8")
+    attach = workflow[workflow.index("- name: Attach to the release") :]
+    upload = attach.index("gh release upload")
+    assert -1 < attach.find("isPrerelease") < upload
+    assert -1 < attach.find("releases/latest") < upload
+
+
+def test_the_labels_start_workflows_without_running_a_pull_requests_code():
+    """from-anywhere.yml holds a token that may start workflows, also when the pull request comes
+    from a stranger's fork: only the owner's labels count, and nothing of it is checked out or
+    pasted into a script."""
+    folder = ROOT / ".github" / "workflows"
+    workflow = (folder / "from-anywhere.yml").read_text(encoding="utf-8")
+    steps = [line for line in workflow.splitlines() if not line.lstrip().startswith("#")]
+    assert not [line for line in steps if "uses:" in line]
+    assert "github.event.sender.login == github.repository_owner" in workflow
+    scripts = workflow.split("run: |")[1:]
+    assert len(scripts) == 2
+    for script in scripts:
+        body = script.split("\n      - name:")[0].split("\n  no-machine:")[0]
+        assert "${{" not in body
+    for name in ("CI", "Desktop", "Real engines"):
+        files = [path.read_text(encoding="utf-8") for path in folder.glob("*.yml")]
+        assert any(text.startswith(f"name: {name}\n") for text in files), name
+
+
 def test_no_private_key_is_committed():
     for path in ROOT.rglob("*.key"):
         assert ".venv" in path.parts, f"a key file is in the repository: {path}"

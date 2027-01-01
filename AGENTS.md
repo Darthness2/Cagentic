@@ -144,9 +144,9 @@ release if the tag disagrees with `cagentic.__version__`. Bump the version and
 move the `## Unreleased` section under it before tagging, and bring
 [HANDOFF.md](HANDOFF.md) up to date in the same pull request (its last section
 says how; a test fails when its version is behind). The desktop apps are
-published by the *Desktop* workflow: Actions > Desktop > Run workflow on `main`
-with **Publish** ticked (or a `v*` tag); `packaging/release/README.md` is the
-checklist.
+published by the *Desktop* workflow: once Mete said yes to the version, put the
+label `publish` on its merged pull request; `packaging/release/README.md` is
+the checklist.
 
 ## Security & Configuration Tips
 

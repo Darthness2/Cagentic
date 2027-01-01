@@ -3,7 +3,8 @@ name: Real engines
 # The app against a real Ollama and a real Magnitude, on real Windows and Mac machines
 # (tests/real/drive.py). The test suite has stand-ins for both, so it can't show what an installer
 # does, how Windows treats a file that is still open, or what is left of a stopped download.
-# It downloads a few GB, so it runs only when it is started by hand, or when it was changed itself.
+# It downloads a few GB, so it runs only when it is started (the label "real-engines" on a pull request,
+# from-anywhere.yml, or by hand), or when it was changed itself.
 on:
   workflow_dispatch:
   push:

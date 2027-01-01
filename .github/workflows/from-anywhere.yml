@@ -1,0 +1,155 @@
+name: From anywhere
+
+# What used to need a computer that is signed in to GitHub. An agent in the cloud may open, merge and
+# label a pull request, but GitHub refuses it a workflow start and a re-run, so until January 2027
+# each of those went through Mete's PC. Now a label on a pull request does it, set by an agent or by
+# Mete on a phone:
+#
+#   publish        on a merged pull request that raised the version: publish that version
+#   rerun          run what failed or was cancelled again: the pull request's checks, or after the
+#                  merge the checks on main and the publishing run
+#   real-engines   run the "Real engines" workflow on the pull request's branch
+#
+# The label goes away once it was read, so it can be set again. "publish" can't be taken back: it is
+# set after Mete said yes to that version, and merging alone never publishes.
+#
+# The second job needs nobody: GitHub is short of Macs and cancels a job that got none for 15
+# minutes, and a required check that never ran blocks the merge.
+#
+# pull_request_target and workflow_run take this file from main and may start workflows, also for a
+# pull request from a fork. So nothing here ever checks out or runs code of a pull request, and its
+# texts reach the shell as variables only.
+
+on:
+  pull_request_target:
+    types: [labeled]
+  workflow_run:
+    workflows: [CI, Desktop, Real engines]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  label:
+    if: >-
+      github.event_name == 'pull_request_target'
+      && github.event.sender.login == github.repository_owner
+      && contains(fromJSON('["publish", "rerun", "real-engines"]'), github.event.label.name)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: write
+    # One after the other, so that two "publish" can't both find that nothing is running yet.
+    concurrency:
+      group: from-anywhere
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      LABEL: ${{ github.event.label.name }}
+      NUMBER: ${{ github.event.pull_request.number }}
+      MERGED: ${{ github.event.pull_request.merged }}
+      BASE: ${{ github.event.pull_request.base.ref }}
+      HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+      HEAD_REF: ${{ github.event.pull_request.head.ref }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+    steps:
+      - name: Do what the label says
+        run: |
+          stop() { echo "::error::$1"; exit 1; }
+          version_at() {
+            gh api "repos/$REPO/contents/cagentic/__init__.py?ref=$1" -H "Accept: application/vnd.github.raw" \
+              | sed -n 's/^__version__ = "\(.*\)"$/\1/p'
+          }
+          raised_the_version() {
+            [ "$MERGED" = true ] && [ "$BASE" = main ] || return 1
+            gh api --paginate "repos/$REPO/pulls/$NUMBER/files?per_page=100" \
+              -q '.[] | select(.filename == "cagentic/__init__.py") | .patch' | grep -q '^+__version__ = '
+          }
+
+          case "$LABEL" in
+          publish)
+            raised_the_version || stop "publish goes on a merged pull request that raised the version"
+            version=$(version_at "$MERGE_SHA")
+            now=$(version_at main)
+            [ -n "$version" ] && [ "$version" = "$now" ] \
+              || stop "this pull request made $version, but main is at $now by now"
+            running=$(gh api "repos/$REPO/actions/workflows/desktop.yml/runs?event=workflow_dispatch&per_page=20" \
+              -q '[.workflow_runs[] | select(.status != "completed")] | length')
+            [ "$running" = 0 ] || stop "a Desktop run is under way already; wait for its end"
+            gh workflow run desktop.yml --repo "$REPO" --ref main -f publish=true
+            echo "Publishing $version: see Actions > Desktop"
+            ;;
+          rerun)
+            sha=$HEAD_SHA
+            [ "$MERGED" = true ] && sha=$MERGE_SHA
+            # Only the newest run of each workflow: an older one has been replaced.
+            bad='select(.status == "completed" and (.conclusion | IN("failure", "cancelled", "timed_out"))) | .id'
+            runs=$(gh api "repos/$REPO/actions/runs?head_sha=$sha&per_page=100" \
+              -q "[.workflow_runs[] | select(.name | IN(\"CI\", \"Desktop\", \"Real engines\"))]
+                  | group_by([.workflow_id, .event]) | map(max_by(.run_number)) | .[] | $bad")
+            # A publishing run builds main as it is then, which may be a later commit than the merge.
+            if raised_the_version; then
+              last=$(gh api "repos/$REPO/actions/workflows/desktop.yml/runs?event=workflow_dispatch&branch=main&per_page=1" \
+                -q ".workflow_runs[] | select(.head_sha != \"$sha\") | {id, status, conclusion, head_sha} | select(.id == ($bad)) | \"\(.id) \(.head_sha)\"")
+              if [ -n "$last" ] && [ "$(version_at "${last#* }")" = "$(version_at "$sha")" ]; then
+                runs="$runs ${last% *}"
+              fi
+            fi
+            [ -n "${runs// /}" ] || stop "nothing at $sha has failed or was cancelled (a run has to end first)"
+            for run in $runs; do
+              gh api -X POST "repos/$REPO/actions/runs/$run/rerun-failed-jobs" > /dev/null
+              echo "Again: https://github.com/$REPO/actions/runs/$run"
+            done
+            ;;
+          real-engines)
+            ref=main
+            if [ "$MERGED" != true ]; then
+              [ "$HEAD_REPO" = "$REPO" ] || stop "only for a branch of this repository"
+              ref=$HEAD_REF
+            fi
+            gh workflow run real-engines.yml --repo "$REPO" --ref "$ref"
+            echo "Started on $ref: see Actions > Real engines"
+            ;;
+          esac
+      - name: Take the label off again
+        if: always()
+        run: gh api -X DELETE "repos/$REPO/issues/$NUMBER/labels/$LABEL" > /dev/null
+
+  no-machine:
+    if: >-
+      github.event_name == 'workflow_run'
+      && contains(fromJSON('["cancelled", "failure"]'), github.event.workflow_run.conclusion)
+      && github.event.workflow_run.run_attempt < 8
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      RUN: ${{ github.event.workflow_run.id }}
+      ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+      EVENT: ${{ github.event.workflow_run.event }}
+      SHA: ${{ github.event.workflow_run.head_sha }}
+      HEAD: ${{ github.event.workflow_run.head_repository.owner.login }}:${{ github.event.workflow_run.head_branch }}
+    steps:
+      - name: Run a job again that GitHub had no machine for
+        run: |
+          # No machine and no step for a quarter of an hour. One that somebody cancelled, or that a
+          # newer push replaced, has mostly waited for less.
+          waited=$(gh api "repos/$REPO/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" -q '
+            [.jobs[] | select(.conclusion == "cancelled" and .runner_id == 0 and (.steps | length) == 0)
+             | select((.completed_at | fromdate) - (.created_at | fromdate) >= 840) | .name] | join(", ")')
+          [ -n "$waited" ] || { echo "Every job had a machine, or was ended on purpose."; exit 0; }
+          if [ "$EVENT" = pull_request ]; then
+            current=$(gh api -X GET "repos/$REPO/pulls" -f state=open -f head="$HEAD" -q '.[0].head.sha // ""')
+            [ "$current" = "$SHA" ] || { echo "No longer the newest commit of an open pull request."; exit 0; }
+          fi
+          echo "No machine for: $waited"
+          gh api -X POST "repos/$REPO/actions/runs/$RUN/rerun-failed-jobs" > /dev/null
