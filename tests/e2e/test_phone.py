@@ -252,8 +252,8 @@ def test_settings_are_a_list_and_then_a_page(phone):
     phone.tap("#stTab-appearance")
     assert phone.text_content("#stPaneTitle") == "Appearance"
     assert phone.is_visible("#stPane-appearance") and not phone.is_visible(".st-tabs")
-    card = phone.locator(".st-card").bounding_box()
-    assert (card["x"], card["y"], card["width"], card["height"]) == (0, 0, 390, 844)
+    whole = {"x": 0, "y": 0, "width": 390, "height": 844}  # once it has opened, which grows it
+    until(lambda: phone.locator(".st-card").bounding_box() == whole)
     phone.tap("#stBack")
     assert phone.is_visible("#stTab-appearance") and not phone.is_visible("#stBody")
     phone.tap("#closeSettings")
