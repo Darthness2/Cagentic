@@ -1,6 +1,6 @@
 """One product across its surfaces.
 
-The gateway's web page and the browser extension (and, before it was shelved off main, the iOS
+The gateway's web page and the browser extension (and, in its first version, the iOS
 app) are separate codebases that a user experiences as one thing. They already shared a palette and a spacing scale; what made them read
 as different products was the type — the app was set in Space Grotesk and Plus Jakarta Sans while
 both browser surfaces were on system-UI and Inter.

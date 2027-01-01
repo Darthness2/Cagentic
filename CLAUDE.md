@@ -574,7 +574,7 @@ never a paired phone, and opens only what can't run (`open_file.OPENS`).
 Paired devices each hold their own token (`paired_devices.py`, stored as a
 SHA-256 only) so one can be removed alone. LAN exposure is plain HTTP, so the
 app no longer offers to turn it on (`gateway.LAN_PAUSED`); a hand-set
-`gateway.lan` still works until TLS arrives with the phone app.
+`gateway.lan` still works. The iPhone app has its own way in, with TLS.
 The way in for a phone is Tailscale (`tailnet.py`, Settings > Devices, `gateway.tailscale`): a second
 listener on the Tailscale address only, which the Tailscale program names, never guessed from the range.
 A request there has to call us by that address or name: one that says "localhost" is refused, since

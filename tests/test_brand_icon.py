@@ -32,8 +32,7 @@ def canonical_path() -> str:
 
     Read from a committed artifact rather than by running the generator, which needs Pillow —
     a tool dependency, not a project one. What matters here is that every surface carries the
-    same path. (The iOS app's `BrandMarkTests` tied the geometry back to the generator; that app
-    is shelved off main.)
+    same path. (The iPhone app draws its own, in Swift.)
     """
     svg = (GATEWAY_ASSETS / "favicon-dark.svg").read_text(encoding="utf-8")
     match = re.search(r'\sd="(M[^"]+)"', svg)
