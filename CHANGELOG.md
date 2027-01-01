@@ -4,6 +4,12 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## Unreleased
+
+- **A way in for the iPhone app.** Settings > Devices > "Cagentic for iPhone" shows a QR code that the app
+  scans once. The connection is encrypted and goes straight to this computer, on your own Wi-Fi or over
+  Tailscale. It is off until you turn it on. The app itself isn't in the App Store yet.
+
 ## 0.8.1.1 — 2027-01-01
 
 **The page on a phone is made for a phone.** A window on a computer looks as it did.

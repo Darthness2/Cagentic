@@ -62,6 +62,12 @@ jobs:
             -destination "id=$PHONE" -derivedDataPath build -parallel-testing-enabled NO \
             -resultBundlePath "$RUNNER_TEMP/result" 2>&1 | tee "$RUNNER_TEMP/test.log" \
             | grep -E "error:|✘|Test Case.*(passed|failed|skipped)|Test run with|Executed|\*\*"
+      # As it goes to the App Store, where some things are compiled that a test build leaves out.
+      - name: Build it for a real iPhone
+        run: |
+          xcodebuild archive -project iOS/Cagentic.xcodeproj -scheme Cagentic -quiet \
+            -destination generic/platform=iOS -archivePath "$RUNNER_TEMP/Cagentic.xcarchive" CODE_SIGNING_ALLOWED=NO
+          du -sh "$RUNNER_TEMP/Cagentic.xcarchive/Products/Applications/Cagentic.app"
       - name: What went wrong
         if: failure()
         run: |

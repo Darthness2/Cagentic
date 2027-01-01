@@ -9,7 +9,7 @@ open. It is updated with every release, in the same pull request as the version.
 
 Cagentic is a local-first personal assistant: a terminal REPL and a desktop app,
 where the desktop app is also the gateway (for a Chrome extension and, over
-Tailscale, paired phones; a native iOS client is shelved off `main`), all driving
+Tailscale, paired phones) and for the iPhone app, all driving
 one tool-calling loop against Ollama, OpenAI, or Anthropic. It has since absorbed a full coding agent
 (Collama) and a "personal OS" layer — goals, calendar, deadlines, inbox,
 routines.
@@ -32,6 +32,7 @@ cagentic/            the Python package — everything below is under here
   gateway_assets/    the web UI: index.html, app.css, app.js (package-data)
 extension/           unpacked Chrome extension talking to browser.py
 design-system/       brand + gateway design tokens
+iOS/                 the iPhone app (SwiftUI); its project is made by `xcodegen`, its texts for the App Store are in store/
 site/                cagentic.vercel.app: static page that finds a local gateway (/api/presence)
 tests/               pytest suite, ~55 files
 run.py               source-tree launcher: bootstraps .venv, then the REPL (--desktop: the app)
@@ -145,8 +146,8 @@ front end is a renderer of that stream:
   `_internal`, `{app}` on the user's PATH), so one update moves both; an open CLI
   session holds the `CagenticCliRunning` mutex and the updater waits for it.
 - `extension/` talks to `browser.py`, and its side panel shows the gateway's page. It is covered by
-  `tests/e2e/test_extension.py`, which loads it into a real Chromium. (The iOS app is shelved off
-  `main` at the commit after 2378967; restore it with `git checkout 2378967 -- iOS`.)
+  `tests/e2e/test_extension.py`, which loads it into a real Chromium.
+- `iOS/` is the iPhone app: see "The iPhone app" below.
 
 Adding an event kind means touching `EventKind`, `agent.render_event`, and the
 gateway's SSE mapping together.
@@ -583,8 +584,27 @@ Where `tailscale serve --tcp` holds the port already, calls come in on 127.0.0.1
 Another computer is another address (`/api/computers`, the sidebar's `#computerBtn`, on a phone only): it asks the
 person's own Tailscale devices for `/api/presence`, which tells the network a name and nothing more.
 `discovery.py` is a hand-rolled mDNS *responder* only (IPv4, `_cagentic._tcp.local.`)
-so a LAN client can find the gateway (it was built for the shelved iOS app, and runs only
-in LAN mode); it never browses.
+so a client on the network can find the gateway: the iPhone app, once its switch is on, or in LAN mode.
+It never browses.
+
+### The iPhone app
+
+`iOS/` is a native app for one thing: this gateway. It has no model, no tools and no chats of its own.
+`phone_app.py` is its way in, a third listener (Settings > Devices, `phone_app`, off by default): TLS
+with a certificate the computer makes itself (`self_signed.py`), on a port from 8743, answering private
+addresses and Tailscale's only. The QR code (`qr.py`) holds the addresses, the certificate's
+fingerprint and a pairing code that works once; the app accepts that certificate and no other. It
+can't say "localhost" there, and every route needs the phone's own token, `/api/presence` too.
+
+- `iOS/Cagentic/Core` is Foundation only, so it also builds and runs its tests with a Swift for Linux.
+  Everything passes one seam, `Line`: `SecureLine` is a computer, `DemoLine` the demo without one. A new
+  thing the app asks the gateway needs an answer in the demo too: Apple's reviewers see only that.
+- `Transcript` reads the same events and the same saved chats as `app.js`. A new event kind or a new
+  field of a saved message is a change there as well, or the phone shows less than the page.
+- An app in the App Store is older than the gateway for some people and newer for others. So routes
+  and events the app uses (`grep -rho '"/api/[a-z/]*' iOS/Cagentic`) are a contract: add, don't change.
+- The workflow "iPhone app" builds it on a Mac and runs it against a real gateway (`iOS/tests/gateway.py`);
+  its screenshots are in the log as base64. `/testflight` on a merged pull request uploads main.
 
 ## Change recipes
 
