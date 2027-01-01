@@ -16,6 +16,7 @@ import textwrap
 from typing import Any
 
 from . import diff, open_file
+from .mcp_text import without_next_step
 from .permissions import EDIT_TOOLS, SHELL_TOOLS
 from .tasks import checklist
 from .tool_labels import COMMAND_ENDED, HELPER_ENDED, HELPER_UNFINISHED, step_name
@@ -184,6 +185,8 @@ def told(tool: str, args: Any, result: str, about: str = "") -> dict[str, Any]:
     """
     args = args if isinstance(args, dict) else {}
     result = _ALIAS.sub("", str(result or ""))
+    if tool == "mcp_call":
+        result = without_next_step(result)
     if result.endswith((UNDONE, DELETED_AGAIN)):
         gone = result.endswith(DELETED_AGAIN)
         done = result.removesuffix(DELETED_AGAIN if gone else UNDONE).rstrip()

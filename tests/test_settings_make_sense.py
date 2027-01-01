@@ -434,6 +434,7 @@ def test_tools_are_listed_by_what_a_person_gets_and_the_insides_are_folded(make_
         "Browser",
         "GitHub",
         "Charts and tables",
+        "Connected services",  # was folded away, where nobody found Notion
     ]
     assert all(g["hint"].endswith(".") for g in groups)
 

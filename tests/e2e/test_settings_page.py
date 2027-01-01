@@ -624,22 +624,26 @@ def test_a_tool_says_what_it_still_needs(gw, pg, monkeypatch):
         bridge.stop()
 
     pg.click("label.toggle:has(#tg-github)")
+    sync_api.expect(pg.locator("#needs-github")).to_contain_text("isn\u2019t connected yet")
+    pg.click("[data-do='open-connections']")
+    pg.click("#svTokenFold summary")
     box = "#setGithubToken"
     pg.fill(box, "ghp_wrong0000000000")
     pg.press(box, "Enter")
-    pg.wait_for_selector("#needs-github .st-problem:has-text('Not accepted.')", timeout=5000)
+    pg.wait_for_selector("#svGithub .st-problem:has-text('Not accepted.')", timeout=5000)
     assert pg.input_value(box) == ""  # a token never stays in the page
     assert pg.evaluate("document.activeElement.id") == "setGithubToken"
     pg.fill(box, "ghp_good00000001234")
     pg.click("[data-do='github-save']")
-    pg.wait_for_selector("#needs-github:has-text('Signed in as sam')", timeout=5000)
-    assert "ending 1234" in pg.inner_text("#needs-github")
+    pg.wait_for_selector("#svGithub:has-text('Signed in as sam')", timeout=5000)
+    assert "ending 1234" in pg.inner_text("#svGithub")
     pg.click("[data-do='github-remove']")
-    pg.wait_for_selector("#needs-github:has-text('needs an access token')", timeout=5000)
+    pg.wait_for_selector("#svGithub:has-text('No token is saved')", timeout=5000)
+    pg.click("#stTab-tools")
     # The parts of the app that are no tool to anybody are folded away.
     assert not pg.is_visible("#tg-system")
     pg.click("#tgMore summary")
-    assert pg.is_visible("#needs-mcp a")
+    assert pg.is_visible("#tg-system")
 
 
 def test_a_server_is_set_up_and_looked_after_in_settings(gw, pg, tmp_path):
@@ -655,10 +659,10 @@ def test_a_server_is_set_up_and_looked_after_in_settings(gw, pg, tmp_path):
         encoding="utf-8",
     )
     good = {"command": sys.executable, "args": [str(tmp_path / "server.py")]}
-    pg.evaluate("openSettings('tools')")
-    pg.click("#tgMore summary")
-    needs = pg.locator("#needs-mcp")
-    sync_api.expect(needs).to_contain_text("None is set up yet")
+    pg.evaluate("openSettings('connections')")
+    pg.click("#svOwnFold summary")
+    needs = pg.locator("#svOwn")
+    sync_api.expect(needs).to_contain_text("None yet.")
     try:
         pg.click("[data-do='server-add']")
         pg.wait_for_selector("#settingsStatus:has-text('Paste the block first.')", timeout=5000)
@@ -671,8 +675,6 @@ def test_a_server_is_set_up_and_looked_after_in_settings(gw, pg, tmp_path):
         pg.click("[data-do='server-add']")
         rows = needs.locator(".st-mem-row")
         sync_api.expect(rows).to_have_count(2, timeout=8000)
-        # One that somebody set up is no detail any more.
-        assert pg.locator("#stToolGroups #needs-mcp").count() == 1
         sync_api.expect(rows.nth(0)).to_contain_text(
             "no-such-program isn't installed", timeout=8000
         )
@@ -693,6 +695,56 @@ def test_a_server_is_set_up_and_looked_after_in_settings(gw, pg, tmp_path):
         assert pg.input_value("#setServer") == "the next one", "what is typed outlasts all that"
     finally:
         gw.agent.state.mcp.shutdown()
+
+
+def test_a_service_is_connected_with_one_click(gw, pg, monkeypatch):
+    """Notion took a file to edit, a program to install and a key that is hard to find."""
+    from service_stand_in import Service
+
+    from cagentic import mcp_auth, mcp_catalog
+
+    service, opened = Service(), []
+    notion = mcp_catalog.Service("notion", "Notion", service.url, "Your pages.")
+    rest = tuple(one for one in mcp_catalog.SERVICES if one.id != "notion")
+    monkeypatch.setattr(mcp_catalog, "SERVICES", (notion, *rest))
+    monkeypatch.setattr(mcp_auth.webbrowser, "open", opened.append)
+    try:
+        pg.click("#sidebarConnectionsBtn")
+        card = pg.locator(".sv-card:has-text('Notion')")
+        sync_api.expect(card).to_contain_text("Your pages.")
+        card.locator("button").click()
+        sync_api.expect(card).to_contain_text("Waiting for you in your browser", timeout=8000)
+        # For a browser that didn't open. Called off, it is as it was before.
+        sync_api.expect(card.locator("a")).to_have_attribute("href", opened[0], timeout=8000)
+        card.locator("button:has-text('Cancel')").click()
+        sync_api.expect(card.locator("button")).to_have_text("Connect", timeout=8000)
+        assert "mcp" not in gw.config or not gw.config["mcp"].get("servers")
+
+        card.locator("button").click()
+        until(lambda: len(opened) == 2)
+        service.person(opened[1])
+        sync_api.expect(card).to_contain_text("2 tools", timeout=8000)
+        assert pg.locator(".sv-card").first.inner_text().startswith("N\nNotion")
+        names = {s["function"]["name"] for s in gw.engine._tool_schemas()}
+        assert "notion-search" in names
+
+        # Taken back on the service's own page: it says so, and one click is enough again.
+        service.end()
+        gw.agent.state.mcp.check("notion")
+        pg.click("#closeSettings")
+        pg.click("#sidebarConnectionsBtn")
+        sync_api.expect(card.locator("button").first).to_have_text("Sign in", timeout=8000)
+        card.locator("button").first.click()
+        until(lambda: len(opened) == 3)
+        service.person(opened[2])
+        sync_api.expect(card).to_contain_text("2 tools", timeout=8000)
+        card.locator("button").click()
+        pg.click("#confirmModal button:has-text('Disconnect')")
+        sync_api.expect(card.locator("button")).to_have_text("Connect", timeout=8000)
+        assert not mcp_auth.signed_in(service.url)
+    finally:
+        gw.agent.state.mcp.shutdown()
+        service.close()
 
 
 def test_a_mailbox_is_connected_and_looked_after_in_settings(gw, pg):
@@ -1168,7 +1220,7 @@ def test_an_ollama_that_was_never_installed_is_not_called_stopped(gw, pg, monkey
         pg.wait_for_function("p=>ollamaOff()&&mem.problem===p", arg=problem)
         pg.evaluate("openSettings('models')")
         sync_api.expect(row).to_have_text(state)
-        pg.evaluate("closeSettings()")
+        pg.click("#closeSettings")
 
 
 def test_a_provider_row_says_what_is_known_about_its_key(gw, pg, monkeypatch):
@@ -1243,7 +1295,7 @@ def test_a_provider_row_says_what_is_known_about_its_key(gw, pg, monkeypatch):
     assert pg.evaluate("document.activeElement.dataset.act") == "save-base"
     # It is started and closed all day long: opened again, Settings said "Connected" of one that is off.
     known["http://localhost:1234/v1"] = providers.Cloud("unreachable", "Nothing answers there.")
-    pg.evaluate("closeSettings()")
+    pg.click("#closeSettings")
     pg.evaluate("openSettings('models')")
     until(lambda: says.inner_text() == "Can\u2019t be reached")
     # And before its first model it is at the right address.
@@ -1301,7 +1353,7 @@ def test_a_service_of_ones_own_is_called_by_its_name_everywhere(gw, pg, monkeypa
         pg.evaluate("openSettings('models')")
         groups = "[...document.querySelectorAll('#setModel optgroup')].map(g=>g.label)"
         until(lambda: place in pg.evaluate(groups) or pg.evaluate(groups) == [])
-        pg.evaluate("closeSettings()")
+        pg.click("#closeSettings")
 
 
 def test_a_number_in_tuning_changes_only_by_what_is_typed(gw, pg):
@@ -1526,7 +1578,7 @@ def test_an_address_stays_as_it_was_typed_until_it_is_saved(gw, pg):
     assert pg.input_value("#setOpenaiBase") == "router.example/v1"
     assert pg.input_value("#setOllamaHost") == "192.168.1.50"
     # Opened again, the page shows what is saved.
-    pg.evaluate("closeSettings()")
+    pg.click("#closeSettings")
     pg.evaluate("openSettings('models')")
     assert pg.input_value("#setOpenaiBase") == "https://api.openai.com/v1"
     assert pg.input_value("#setOllamaHost") != "192.168.1.50"
@@ -1703,7 +1755,7 @@ def test_an_ollama_on_another_computer_is_not_called_this_one(gw, pg, monkeypatc
         pg.press("#setOllamaHost", "Enter")
         kind = pg.locator("[data-provider=ollama] .st-provider-kind")
         sync_api.expect(kind).to_have_text("On another computer")
-        pg.evaluate("closeSettings()")
+        pg.click("#closeSettings")
         pg.evaluate("openModels('installed')")
         summary = pg.locator(".mb-installed-summary span").first
         sync_api.expect(summary).to_contain_text("GB on another computer")

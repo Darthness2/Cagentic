@@ -533,6 +533,26 @@ There are three lists, and each tool points to the others (`tools._elsewhere`): 
 are reminders without a time, `checklist` is the model's for one chat (`session["todos"]`), `tasks` are
 for longer projects.
 
+### Connected services (MCP)
+
+`connections.py` is the one way to connect and disconnect a service, for the page (Settings >
+Connections), the terminal (`/mcp connect`) and the model (`mcp_connect`). `mcp_catalog.py` lists the
+services with one click: only ones that let a program nobody registered sign in (not Google, Slack or
+Figma). GitHub is in the list but is no MCP server here: it has its own tool group, and
+`github.account_here` finds the account Git is signed in with.
+
+- `mcp_auth.py` is the sign-in (OAuth 2.1 with PKCE, the spec's discovery, registration). Renewal
+  tokens count once with Notion and a second use ends the sign-in, so a renewal is one transaction
+  over all processes. `site/oauth/client.json` is who we are for services that read it from there; a
+  test compares it with the app. Secrets and tokens are sealed by `secret_store` and never shown.
+- `connected_tools.py` puts a service's own tools beside ours (`offer`), as many as `room` allows. What
+  it offers depends on the tools and the room alone, never on the message, since a changed list makes a
+  local model read everything again. The rest stays reachable through `mcp_list_tools` and `mcp_call`.
+- What a server offers is remembered (`storage`, `mcp_tools`), so a chat begins without starting one.
+- A tool a catalog service marks as read-only runs unasked, only at that service's own address, and
+  asks when its arguments hold an address nobody showed. A server somebody added by hand always asks:
+  its marks are its own word.
+
 ### Workspaces, the browser bridge, and discovery
 
 `workspaces.py` enforces canonical, allow-listed workspace roots (the gateway can

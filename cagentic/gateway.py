@@ -52,6 +52,7 @@ from . import (
     background,
     calls_in_words,
     command_utils,
+    connections,
     documents,
     hang_up,
     hardware,
@@ -61,6 +62,8 @@ from . import (
     loopback,
     magnitude,
     magnitude_builds,
+    mcp_auth,
+    mcp_catalog,
     mcp_config,
     model_hub,
     model_memory,
@@ -87,7 +90,7 @@ from . import learn as _learn
 from .browser import bridge_of, extension_origin
 from .fmt import fmt_bytes
 from .github import whose_token
-from .mcp_client import MCPManager
+from .mcp_client import KNOWN, MCPError, MCPManager
 from .ollama_client import (
     OllamaError,
     OllamaUnreachableError,
@@ -289,7 +292,7 @@ GATEWAY_COMMANDS: tuple[tuple[str, str, str], ...] = (
     ("plan", "[on|off]", "Plan first, without changing anything"),
     ("yolo", "[on|off]", "Act without asking you first"),
     ("notes", "[name]", "List your notes, or show one"),
-    ("mcp", "[server]", "List connected MCP servers and their tools"),
+    ("mcp", "[name]", "List connected services, or one's tools"),
     ("name", "[name]", "Show or set your name"),
     ("host", "[url]", "Show or change the Ollama address"),
     ("token", "[off]", "Pair a phone with this computer"),
@@ -1149,6 +1152,7 @@ class Gateway:
         # Replies that were stopped before their message got here, see `abort_generation`.
         self._stopped: deque[str] = deque(maxlen=50)
         self._names: deque[str] = deque(maxlen=500)  # of the replies that were begun
+        self._github_refused = ""  # why the account on this computer couldn't be used
         self._github_said: dict[str, str] = {}  # about the token saved last: see _use_github_token
         self._connecting: list[hang_up.Call] = []  # calendars and mailboxes: see change_account
         self._late_dials: set[str] = set()  # changed during a reply, and used from its end on
@@ -4039,9 +4043,68 @@ class Gateway:
                 "from_env": bool(from_env) and not state.github_token,
                 **self._github_said,
             },
-            "mcp": {"servers": self._mcp().overview(), "problem": self._mcp().file_problem},
+            **self._services(bool(token)),
             "life": self._accounts() if "life" in active_groups(state.tool_groups) else {},
         }
+
+    def _services(self, github: bool) -> dict:
+        """The services that can be connected by their name, how each is doing, and the servers
+        that somebody set up by hand."""
+        manager, groups = self._mcp(), active_groups(self.agent.state.tool_groups)
+        rows = {row["name"]: row for row in manager.overview()}
+        services = []
+        for one in mcp_catalog.SERVICES:
+            row: dict = {"state": "", "said": "", "tools": None}
+            name = manager.called(one) if one.url else ""
+            if one.id == "github":
+                if github and "github" in groups:
+                    login = self._github_said.get("login")
+                    row = {"state": "ready", "said": f"Signed in as {login}" if login else ""}
+                row["problem"] = self._github_refused
+            elif name in rows:
+                row = rows.pop(name)
+                row["problem"] = manager.refused.get(name, "")
+            else:
+                row["problem"] = manager.refused.get(one.id, "")
+            services.append({**row, "id": one.id, "title": one.name, "about": one.about})
+        return {
+            "services": services,
+            "mcp": {"servers": list(rows.values()), "problem": manager.file_problem},
+        }
+
+    def change_service(self, what: str, service: mcp_catalog.Service) -> dict:
+        """Connect a service, call that off, or disconnect it."""
+        state, manager = self.agent.state, self._mcp()
+        if service.id == "github":
+            self._github_refused = ""
+            if what == "connect":
+                try:
+                    login = connections.connect_github(state, self.config)
+                    self._github_said = {"login": login}
+                except MCPError as exc:
+                    # The box for a token is on the same page, and has just opened.
+                    self._github_refused = (
+                        str(exc)
+                        .replace(
+                            "Settings > Connections (/login github in the terminal)",
+                            "the box below",
+                        )
+                        .replace("Settings > Connections", "the box below")
+                    )
+            elif what == "disconnect":
+                self._use_github_token(None)
+                self._update_tool_groups({"github": False})
+                self._persist_command_config()
+        elif what == "connect":
+            connections.connect(state, self.config, service)
+        elif name := manager.called(service):
+            if what == "cancel" and (attempt := manager.attempts.get(name)):
+                attempt.cancel()
+                attempt.done.wait(3)  # so that the answer says it
+            elif what == "disconnect":
+                connections.disconnect(state, self.config, name)
+        self._refresh_shared_prompts()
+        return self.get_settings()
 
     @staticmethod
     def _accounts() -> dict:
@@ -4128,6 +4191,10 @@ class Gateway:
         one. Only the page on this computer gets here: a server is a program that it starts."""
         what, name, manager = data.get("do"), str(data.get("name") or ""), self._mcp()
         manager.refresh()  # what was written into the file by hand meanwhile stays
+        if what in ("connect", "cancel", "disconnect"):
+            if service := mcp_catalog.find(str(data.get("service") or "")):
+                return self.change_service(what, service)
+            return {"error": "That didn't work. Reload the page and try again."}
         if what == "add":
             try:
                 found = mcp_config.pasted(str(data.get("text") or ""))
@@ -4140,9 +4207,18 @@ class Gateway:
         elif what == "switch":
             mcp_config.switch(self.config, name, data.get("on") is True)
         elif what == "remove":
+            manager.forget(name)
             mcp_config.remove(self.config, name)
+        elif what == "sign-in":
+            try:
+                manager.sign_in(name)
+            except MCPError as exc:
+                return {"error": str(exc)}
+            return self.get_settings()
         elif what != "check":
             return {"error": "That didn't work. Reload the page and try again."}
+        if what == "add":  # whoever adds one wants it used
+            self._update_tool_groups({"mcp": True})
         problem = None if what == "check" else self._persist_command_config()
         manager.refresh()
         manager.check(*(found if what == "add" else [name]))
@@ -5511,6 +5587,9 @@ class Gateway:
                 )
             else:
                 self._use_github_token(token)
+                self._github_refused = ""
+                if token:  # nobody pastes one to leave it unused
+                    self._update_tool_groups({"github": True})
         # Said out loud: this used to go to the log only, so Settings answered "Saved" on a full
         # disk or a read-only folder and the change was gone after a restart.
         not_saved = self._persist_command_config()
@@ -5841,7 +5920,7 @@ class Gateway:
 
     # Namespaces that are credentials, not the person's data: an export is a file
     # people email to themselves and drop into cloud folders.
-    _EXPORT_SKIP = frozenset({paired_devices.NAMESPACE, _UNSEEN})
+    _EXPORT_SKIP = frozenset({paired_devices.NAMESPACE, _UNSEEN, mcp_auth.NAMESPACE, KNOWN})
 
     def export_everything(self) -> dict:
         """The whole local store as one document (Settings > Data > Export everything).
@@ -7414,9 +7493,12 @@ class Gateway:
             manager = self._mcp()
             if not full_arg:
                 if not manager.names() and not mcp_config.servers_in(cfg):
-                    return {"ok": True, "text": "no MCP servers configured"}
+                    return {
+                        "ok": True,
+                        "text": "No service is connected yet. Settings > Connections does it.",
+                    }
                 lines = [f"  {one['name']}: {one['said']}" for one in manager.overview()]
-                return {"ok": True, "text": "MCP servers:\n" + "\n".join(lines)}
+                return {"ok": True, "text": "Connected services:\n" + "\n".join(lines)}
             try:
                 tools = manager.list_tools(full_arg)
             except Exception as exc:

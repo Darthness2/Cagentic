@@ -1,0 +1,16 @@
+{
+  "client_id": "https://cagentic.vercel.app/oauth/client.json",
+  "client_name": "Cagentic",
+  "client_uri": "https://cagentic.vercel.app",
+  "application_type": "native",
+  "redirect_uris": [
+    "http://127.0.0.1:47821/callback",
+    "http://127.0.0.1:47822/callback",
+    "http://127.0.0.1:47823/callback",
+    "http://127.0.0.1:47824/callback",
+    "http://127.0.0.1:47825/callback"
+  ],
+  "grant_types": ["authorization_code", "refresh_token"],
+  "response_types": ["code"],
+  "token_endpoint_auth_method": "none"
+}

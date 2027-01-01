@@ -26,7 +26,9 @@ What people ran into, and what holds now:
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import hashlib
 import itertools
 import json
 import logging
@@ -37,9 +39,9 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import __version__, hang_up, mcp_config, mcp_text
+from . import __version__, hang_up, mcp_auth, mcp_catalog, mcp_config, mcp_text, storage
 from .config import is_secret_key, looks_like_key, reread
-from .mcp_transports import Http, MCPError, Program, SessionOver
+from .mcp_transports import Http, MCPError, NeedsSignIn, Program, SessionOver
 from .steps import STOPPED
 
 logger = logging.getLogger(__name__)
@@ -52,6 +54,10 @@ logger = logging.getLogger(__name__)
 PROTOCOL_VERSION = "2025-06-18"
 FALLBACK_PROTOCOL_VERSION = "2024-11-05"
 CLIENT_INFO = {"name": "cagentic", "version": __version__}
+
+# The namespace for what each server could do when it was last asked. A chat is told its tools before
+# the server has been started, and in the same words every time.
+KNOWN = "mcp_tools"
 
 # npx, uvx and docker fetch the server first, the first time.
 START_SECONDS = 180.0
@@ -94,6 +100,7 @@ class _Start:
     def __init__(self) -> None:
         self.done = threading.Event()
         self.error = ""
+        self.sign_in = False  # that is what it takes
         self.over = False  # somebody stopped the server while it was starting
 
 
@@ -112,12 +119,15 @@ class MCPServer:
     verify: Callable[[], bool] = lambda: True  # its certificate
     # Why it couldn't be started the last time, until it could.
     problem: str = ""
+    wants_sign_in: bool = False  # which is what the problem is
     _program: Program | None = None
     _http: Http | None = None
     _start: _Start | None = None
     _ready: bool = False
     _protocol_version: str = PROTOCOL_VERSION
     tools: list[dict] | None = None  # as far as it has been asked for them
+    known: list[dict] = field(default_factory=list)  # the same from the last time, see KNOWN
+    can: list[str] | None = None  # "prompts", "resources": what it said the last time
     # What the server said it can do at initialize; empty for older ones.
     _capabilities: dict = field(default_factory=dict)
     _waiting: dict[str, _Waiting] = field(default_factory=dict)
@@ -158,7 +168,7 @@ class MCPServer:
             if stopping():
                 raise Stopped()
         if start.error:
-            raise MCPError(start.error)
+            raise (NeedsSignIn if start.sign_in else MCPError)(start.error)
 
     def _connect(self, start: _Start) -> None:
         self._close()  # what is left of the one before
@@ -170,12 +180,14 @@ class MCPServer:
             start.error = ""
         except MCPError as exc:
             start.error = self._clean(str(exc))
+            start.sign_in = isinstance(exc, NeedsSignIn)
         except Exception as exc:
             logger.warning("mcp server '%s' could not be started", self.name, exc_info=True)
             start.error = self._clean(f"{self.name} couldn't be started: {exc}")
         if start.error:
             self._close()
         self.problem = "" if start.over else start.error
+        self.wants_sign_in = start.sign_in and not start.over
         start.done.set()
 
     def _launch(self, start: _Start) -> None:
@@ -285,6 +297,8 @@ class MCPServer:
         if waiting.error is not None:
             error = type(waiting.error)(self._clean(str(waiting.error)))
             error.status = waiting.error.status
+            if isinstance(error, NeedsSignIn):
+                self.problem, self.wants_sign_in = str(error), True
             raise error
         if "error" in waiting.answer:
             raise Refused(self._clean(_protocol_error(waiting.answer["error"])))
@@ -355,6 +369,8 @@ class MCPServer:
             if is_secret_key(name) or looks_like_key(value)
         ]
         keys += [part for value in self.headers.values() for part in value.split()]
+        if self._http is not None and self._http.sign_in is not None:
+            keys.append(self._http.sign_in.last)
         keys += [part for part in re.split(r"[/?&=#]", self.url) if looks_like_key(part)]
         for key in sorted(keys, key=len, reverse=True):
             if len(key) >= 6 and key.lower() not in ("bearer", "basic"):
@@ -370,10 +386,36 @@ class MCPServer:
             except Stopped:
                 raise
             except MCPError as exc:
-                self.problem = str(exc)
+                self.problem, self.wants_sign_in = str(exc), isinstance(exc, NeedsSignIn)
                 raise
-            self.problem = ""
-        return self.tools
+            self.problem, self.wants_sign_in = "", False
+            self._note()
+        return self.tools or []
+
+    def _note(self) -> None:
+        """Keep what it can do for the next start."""
+        can = [what for what in ("prompts", "resources") if self._supports(what)]
+        if self.tools == self.known and can == self.can:
+            return
+        self.known, self.can = list(self.tools or []), can
+        try:
+            # Under what it is started with: another server of the same name has other tools.
+            told = {"from": self._start_with(), "tools": self.known, "can": can}
+            storage.put(KNOWN, self.name, told, time.time())
+        except Exception:  # then it is asked again the next time
+            logger.warning("could not note the tools of '%s'", self.name, exc_info=True)
+
+    def remember(self) -> None:
+        """What was noted the last time. Without a word when there is nothing."""
+        with contextlib.suppress(Exception):
+            told = storage.get(KNOWN, self.name) if mcp_auth.store_is_there() else None
+            if isinstance(told, dict) and told.get("from") == self._start_with():
+                self.known = [one for one in told.get("tools") or [] if isinstance(one, dict)]
+                self.can = told.get("can")
+
+    def _start_with(self) -> str:
+        """Its program or address as a fingerprint: there can be a key in it."""
+        return hashlib.sha256(json.dumps([self.url, self.command]).encode()).hexdigest()
 
     def call_tool(self, name: str, arguments: dict, *, stopping: Stopping = _never) -> dict:
         return self._request(
@@ -455,6 +497,8 @@ class MCPManager:
         self.file_problem = ""  # the settings file itself can't be read
         self._made_from: dict[str, Any] = {}
         self._checking: set[str] = set()
+        self.attempts: dict[str, mcp_auth.Attempt] = {}  # people who are signing in right now
+        self.refused: dict[str, str] = {}  # why the last one of each came to nothing
         self._lock = threading.Lock()
         self.refresh()
 
@@ -485,8 +529,12 @@ class MCPManager:
             self.problems[name] = str(exc)
             logger.warning("mcp server '%s' can't be used: %s", name, exc)
             return
-        server.verify = lambda: not self.config.get("insecure_ssl")
+        server.verify = self._checks_certificates
+        server.remember()
         self.servers[name] = server
+
+    def _checks_certificates(self) -> bool:
+        return not self.config.get("insecure_ssl")
 
     def names(self) -> list[str]:
         """Every server that is switched on, also one that can't be used: asking for it says why."""
@@ -501,9 +549,7 @@ class MCPManager:
         if name in self.problems:
             raise MCPError(f"{name} can't be started. {self.problems[name]}")
         if name in known and name not in self.servers:
-            raise MCPError(
-                f"{name} is switched off. Settings > Tools > MCP servers has its switch."
-            )
+            raise MCPError(f"{name} is switched off. Settings > Connections has its switch.")
         if name not in self.servers:
             there = ", ".join(self.names())
             raise MCPError(
@@ -532,6 +578,9 @@ class MCPManager:
                 state, said = ("failed", wrong) if wrong else ("off", "Switched off")
             elif server.starting or (name in self._checking and not server.running):
                 state, said = "starting", "Starting… The first time can take a few minutes."
+            elif server.wants_sign_in:
+                # It didn't work, and why, is worth more than that it is still needed.
+                state, said = "sign-in", self.refused.get(name) or server.problem
             elif server.problem:
                 state, said = "failed", server.problem
             elif server.running:
@@ -541,8 +590,84 @@ class MCPManager:
                     said = f"{tools} tool{'' if tools == 1 else 's'}"
             else:
                 state, said = "idle", "Starts when it is needed"
-            rows.append({"name": name, "state": state, "said": said, "tools": tools})
+            row = {"name": name, "state": state, "said": said, "tools": tools}
+            if (attempt := self.attempts.get(name)) and not attempt.done.is_set():
+                row |= {"state": "waiting", "said": "Waiting for you in your browser…"}
+                row["open"] = attempt.address
+            rows.append(row)
         return rows
+
+    # ---- services one signs in to -------------------------------------------
+
+    def called(self, service: mcp_catalog.Service) -> str:
+        """The name under which this service is set up here, or "". It may have another one."""
+        for name, entry in mcp_config.servers_in(self.config).items():
+            urls = (
+                [str(entry.get(k) or "") for k in mcp_config.URL_KEYS]
+                if isinstance(entry, dict)
+                else []
+            )
+            if any(mcp_catalog.of_address(url) is service for url in urls):
+                return name
+        return ""
+
+    def add_service(self, service: mcp_catalog.Service) -> str:
+        """Put a service into the settings, if it isn't there, and say under which name."""
+        name = self.called(service)
+        if not name:
+            taken = {one.lower() for one in mcp_config.servers_in(self.config)}
+            name = service.id if service.id not in taken else f"{service.id}-online"
+            mcp_config.put(self.config, name, {"url": service.url, "type": "http"})
+        mcp_config.switch(self.config, name, True)
+        return name
+
+    def sign_in(
+        self,
+        name: str,
+        show: Callable[[str], Any] | None = None,
+        then: Callable[[mcp_auth.Attempt], None] = lambda attempt: None,
+    ) -> mcp_auth.Attempt:
+        """Open the page where the person signs in to a server. Goes on by itself after that."""
+        server = self.get(name)
+        if not server.url:
+            raise MCPError(f"{name} is a program on this computer. There is no signing in to it.")
+        running = self.attempts.get(server.name)
+        if running is not None and not running.done.is_set():
+            return running
+
+        def over(attempt: mcp_auth.Attempt) -> None:
+            self.refused.pop(server.name, None)
+            if attempt.error:
+                if not attempt.cancelled:
+                    self.refused[server.name] = attempt.error
+                if not server.running:
+                    server.wants_sign_in = True
+                    server.problem = server.problem or "Not signed in."
+            else:
+                server.stop()  # it was asked without the key
+                with contextlib.suppress(MCPError):
+                    server.list_tools(force=True)  # what goes wrong is in `server.problem`
+            then(attempt)
+
+        about = mcp_catalog.of_address(server.url)
+        attempt = mcp_auth.Attempt(
+            about.name if about else server.name,
+            server.url,
+            self._checks_certificates(),
+            show=show,
+            then=over,
+        )
+        self.attempts[server.name] = attempt
+        return attempt
+
+    def forget(self, name: str) -> None:
+        """Before a server is removed: sign out of it, and forget its tools."""
+        if attempt := self.attempts.pop(name, None):
+            attempt.cancel()
+        self.refused.pop(name, None)
+        if (server := self.servers.get(name)) and server.url:
+            mcp_auth.forget(server.url)
+        storage.delete(KNOWN, name)
 
     def check(self, *names: str) -> None:
         """Start servers to see whether they work. `overview` tells: this waits only a moment, which
@@ -579,9 +704,14 @@ class MCPManager:
         fitting = {
             (server.name, name)
             for server in self.servers.values()
-            for name in (str(tool.get("name")) for tool in server.tools or [])
+            for name in (str(tool.get("name")) for tool in server.tools or server.known)
             if plain(called)
-            in (plain(name), plain(f"{server.name}_{name}"), plain(f"mcp_{server.name}_{name}"))
+            in (
+                plain(name),
+                plain(f"{server.name}_{name}"),
+                plain(f"mcp_{server.name}_{name}"),
+                plain(mcp_text.own_name(server.name, name)),
+            )
         }
         if not fitting and (parts := re.fullmatch(r"mcp__(.+?)__(.+)", called)):
             # Nobody has asked that server for its tools yet.
@@ -591,14 +721,46 @@ class MCPManager:
     def about(self, server: str, tool: str) -> str:
         """What a server says one of its tools does, if it has been asked for its tools yet."""
         try:
-            tools = self.get(server).tools or []
+            found = self.tool(server, tool)
         except MCPError:
             return ""
-        said = next((one.get("description") for one in tools if one.get("name") == tool), "")
-        return mcp_text.one_line(said, 300)
+        return mcp_text.one_line(found.get("description"), 300)
+
+    def tool(self, server: str, tool: str) -> dict:
+        """What a server says about one of its tools, or {}."""
+        one = self.get(server)
+        tools = one.tools or one.known
+        return next((each for each in tools if each.get("name") == tool), {})
+
+    def tools_known(self, server: str) -> list[dict]:
+        """A server's tools as it told them, now or the last time. Never starts it."""
+        try:
+            one = self.get(server)
+        except MCPError:
+            return []
+        return one.known if one.tools is None else one.tools
+
+    def have(self, what: str) -> bool:
+        """Whether a server has "prompts" or "resources", or may have: it was never asked."""
+        return any(one.can is None or what in one.can for one in self.servers.values())
+
+    def only_looks(self, server: str, tool: str) -> bool:
+        """Whether a tool changes nothing, going by a service that we know at its own address.
+
+        Any server can say that of a tool. Only of one in the catalogue is it worth something.
+        """
+        try:
+            there = self.get(server)
+            hints = self.tool(server, tool).get("annotations")
+        except MCPError:
+            return False
+        ours = mcp_catalog.of_address(there.url) is not None
+        return ours and isinstance(hints, dict) and hints.get("readOnlyHint") is True
 
     def shutdown(self) -> None:
         """Stop them all at once: each can take a moment, and somebody waits for the program."""
+        for attempt in list(self.attempts.values()):
+            attempt.cancel()
         stops = [threading.Thread(target=one.stop, daemon=True) for one in self.servers.values()]
         for stop in stops:
             stop.start()

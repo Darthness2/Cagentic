@@ -40,7 +40,7 @@ from urllib.parse import urljoin, urlsplit
 import requests
 import urllib3
 
-from . import __version__, hang_up, loopback, processes, web
+from . import __version__, hang_up, loopback, mcp_auth, processes, web
 
 _log = logging.getLogger(__name__)
 
@@ -52,6 +52,10 @@ class MCPError(RuntimeError):
     """What went wrong with a server, in words a person can act on."""
 
     status = 0  # what an address answered with, if that was it
+
+
+class NeedsSignIn(MCPError):
+    """The person has to sign in on the service's own page, for the first time or again."""
 
 
 class SessionOver(MCPError):
@@ -272,6 +276,8 @@ class Http:
         self.protocol_version = ""
         self.running = True
         self._own_headers = headers
+        # Unless its settings hold a key already.
+        self.sign_in = None if headers else mcp_auth.SignIn(url, verify)
         self._hear, self._fail, self._verify = hear, fail, verify
         self._post_to = url
         self._session = requests.Session()  # for the cookies: some hosts find us again by one
@@ -415,17 +421,25 @@ class Http:
         """
         if method == "GET":
             patience = (_PATIENCE[0], None)  # silent for as long as there is nothing to say
-        for _ in range(4):
+        token, renewed = self.sign_in.token() if self.sign_in else "", False
+        for _ in range(5):
             response = self._session.request(
                 method,
                 url,
                 data=body,
-                headers=self._headers(method),
+                headers=self._headers(method, token),
                 timeout=patience,
                 verify=self._verify(),
                 stream=True,
                 allow_redirects=False,
             )
+            if response.status_code == 401 and token and self.sign_in and not renewed:
+                # It ran out early, or the other Cagentic on this computer has renewed it.
+                renewed = True
+                if another := self.sign_in.another(token):
+                    response.close()
+                    token = another
+                    continue
             if not response.is_redirect:
                 return response
             response.close()
@@ -437,7 +451,7 @@ class Http:
                 )
         raise MCPError(f"{self.name} sends us round in circles.")
 
-    def _headers(self, method: str) -> dict[str, str]:
+    def _headers(self, method: str, token: str = "") -> dict[str, str]:
         headers = {
             # `requests` calls itself python-requests, which many sites keep out as a bot.
             "User-Agent": f"Cagentic/{__version__}",
@@ -452,6 +466,8 @@ class Http:
             headers["Mcp-Session-Id"] = self.session_id
         if self.protocol_version:
             headers["MCP-Protocol-Version"] = self.protocol_version
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
         return {**headers, **self._own_headers}
 
     def _here(self, address: str) -> str:
@@ -487,12 +503,24 @@ class Http:
             self.session_id = None
             return SessionOver(f"{self.name} was started anew.")
         quote = f' It says: "{said}"' if said else ""
-        if code in (401, 403) and not self._own_headers:
-            about = (
-                f'{self.name} wants a key. Put it into its settings as "headers": '
-                '{"Authorization": "Bearer …"}. If it has only a page to sign in on, the program '
-                'mcp-remote does that: "command": "npx", "args": ["-y", "mcp-remote", "<address>"].'
-            )
+        asks = response.headers.get("WWW-Authenticate") or ""
+        if self.sign_in and (code == 401 or "insufficient_scope" in asks):
+            if code == 401 and not asks.lower().startswith("bearer"):
+                about = (
+                    f'{self.name} wants a key. Put it into its settings as "headers": '
+                    '{"Authorization": "Bearer …"}. If it has a page to sign in on, press Sign in.'
+                )
+            else:
+                again = " again" if self.sign_in.last else ""
+                about = (
+                    f"{self.name} wants you to sign in{again}: Settings > Connections in the app, "
+                    f"/mcp connect {self.name} in the terminal."
+                )
+            error: MCPError = NeedsSignIn(about)
+            error.status = code
+            return error
+        if code == 403 and self.sign_in and self.sign_in.last:
+            about = f"{self.name} doesn't let your account do that.{quote}"
         elif code in (401, 403):
             about = f'{self.name} doesn\'t accept the key under its "headers".{quote}'
         elif code == 404:

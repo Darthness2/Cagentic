@@ -30,6 +30,9 @@ from . import (
     background,
     command_utils,
     config,
+    connections,
+    github,
+    mcp_catalog,
     mcp_config,
     model_choice,
     processes,
@@ -676,6 +679,62 @@ def _apply_to_agent(agent: Agent, cfg: dict) -> None:
         yolo=_configured_bool(cfg, "yolo", agent.state.yolo),
         insecure_ssl=_configured_bool(cfg, "insecure_ssl", False),
     )
+
+
+def _connect_service(agent: Agent, cfg: dict, manager: Any, what: str, name: str) -> None:
+    """/mcp connect notion, and /mcp disconnect notion."""
+    service, state = mcp_catalog.find(name), agent.state
+    there = {one.lower(): one for one in mcp_config.servers_in(cfg)}
+    called = (manager.called(service) if service and service.url else "") or there.get(name.lower())
+    title = service.name if service else called or name
+    try:
+        if service is not None and service.id == "github":
+            if what == "connect":
+                login = connections.connect_github(state, cfg)
+                ui.info(f"GitHub is connected as {login}")
+            elif github.has_token(state):
+                config.set_value(cfg, "github.token", None)
+                state.update(github_token=None)
+                config.save(cfg)
+                ui.info("GitHub is disconnected")
+            else:
+                ui.info("GitHub isn't connected")
+            return
+        if what == "disconnect":
+            if not called:
+                ui.info(f"{title or 'that'} isn't connected")
+                return
+            connections.disconnect(state, cfg, called)
+            ui.info(f"{title} is disconnected")
+            return
+        if service is None and not called:
+            names = ", ".join(one.id for one in mcp_catalog.SERVICES)
+            ui.warn(f"usage: /mcp connect <name>, with one of: {names}")
+            return
+        attempt = (
+            connections.connect(state, cfg, service)
+            if service is not None
+            else manager.sign_in(called)
+        )
+        told = False
+        try:
+            with ui.Spinner(f"waiting for you to sign in to {title}"):
+                while not attempt.done.wait(0.2):
+                    if attempt.address and not told:
+                        told = True
+                        ui.info(f"Sign in in your browser. If it didn't open: {attempt.address}")
+        except KeyboardInterrupt:
+            attempt.cancel()
+            attempt.done.wait(5)
+            print()
+        if attempt.error:
+            (ui.info if attempt.cancelled else ui.error)(f"{title}: {attempt.error}")
+            return
+        called = manager.called(service) if service is not None else called
+        tools = manager.tools_known(called)
+        ui.info(f"{title} is connected, with {len(tools)} tools")
+    except Exception as exc:
+        ui.error(str(exc))
 
 
 def _activate_model(agent: Agent, cfg: dict, model_spec: str) -> None:
@@ -1988,30 +2047,23 @@ def repl(
                 if agent.state.mcp is None:
                     agent.state.update(mcp=MCPManager(cfg))
                 mgr = cast(MCPManager, agent.state.mcp)
+                if arg1 in ("connect", "disconnect"):
+                    _connect_service(agent, cfg, mgr, arg1, arg2)
+                    continue
                 if not full_arg:
                     if not mgr.names() and not mcp_config.servers_in(cfg):
-                        ui.info("no MCP server is set up yet.")
+                        ui.info("no service is connected yet.")
                         if mgr.file_problem:
                             ui.warn(mgr.file_problem)
-                        ui.info(
-                            "put the block from the server's own page into "
-                            f"{config.config_path()}, for example:"
+                        known = ", ".join(one.id for one in mcp_catalog.SERVICES)
+                        ui.info(f"/mcp connect <name> connects one of these: {known}")
+                        ui.meta(
+                            "any other MCP server: paste the block from its own page in the desktop "
+                            f"app (Settings > Connections), or put it into {config.config_path()}"
                         )
-                        ui.code_block(
-                            "{\n"
-                            '  "mcpServers": {\n'
-                            '    "notion": {\n'
-                            '      "command": "npx",\n'
-                            '      "args": ["-y", "@notionhq/notion-mcp-server"],\n'
-                            '      "env": {"NOTION_TOKEN": "ntn_..."}\n'
-                            "    }\n"
-                            "  }\n"
-                            "}"
-                        )
-                        ui.meta("or paste it in the desktop app: Settings > Tools > MCP servers")
                     else:
                         print()
-                        ui.heading("MCP servers")
+                        ui.heading("Connected services")
                         print()
                         for one in mgr.overview():
                             ui.list_item(
@@ -2022,7 +2074,7 @@ def repl(
                             )
                         if mgr.file_problem:
                             ui.warn(mgr.file_problem)
-                        ui.meta("/mcp <server> starts one and lists its tools")
+                        ui.meta("/mcp <name> lists its tools. /mcp connect <name> adds one")
                 else:
                     slow = f"starting {full_arg}. The first time can take a few minutes"
                     try:

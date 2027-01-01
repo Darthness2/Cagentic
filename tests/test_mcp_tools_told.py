@@ -284,7 +284,7 @@ def test_a_connected_tool_called_by_its_own_name_is_called(notes, name):
     # And the chat, opened again, shows the same row.
     at = next(i for i, m in enumerate(engine.messages) if m.get("tool_calls"))
     again = _tool_details(engine.messages[at]["tool_calls"], engine.messages, at + 1)[0]
-    assert again["summary"] == "notes/search_notes"
+    assert again["summary"] == "notes: search notes"
     for key in ("label", "step", "outcome", "body"):
         assert again.get(key) == came[0].get(key), key
 

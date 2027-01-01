@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import difflib
 import json
+import re
 from collections.abc import Callable
 from typing import Any
 
+from . import mcp_catalog
 from .fmt import fmt_bytes
 
 # All of a server's tools at once, in characters. Some have a hundred, with a page about each, and
@@ -60,7 +62,7 @@ def _fields(schema: dict, root: dict, deep: int) -> str:
 def _type(spec: Any, root: dict, deep: int) -> str:
     """A JSON schema the way TypeScript writes it, which models know and which is short."""
     if isinstance(spec, dict) and isinstance(spec.get("$ref"), str):
-        spec, deep = _defined(spec["$ref"], root), deep - 1
+        spec, deep = defined(spec["$ref"], root), deep - 1
     if not isinstance(spec, dict) or deep < 0:
         return "any"
     if "const" in spec:
@@ -82,11 +84,36 @@ def _type(spec: Any, root: dict, deep: int) -> str:
     return str(kind or "any")
 
 
-def _defined(ref: str, root: dict) -> Any:
+def defined(ref: str, root: dict) -> Any:
     at: Any = root
     for part in ref.split("/")[1:]:
         at = at.get(part.replace("~1", "/").replace("~0", "~")) if isinstance(at, dict) else None
     return at
+
+
+def own_name(server: str, tool: str) -> str:
+    """What a tool of a service is called among all the others: notion_search.
+
+    Within what every provider takes as a name. Many services begin each name with their own.
+    """
+
+    def plain(name: str) -> str:
+        return re.sub(r"[^A-Za-z0-9_-]+", "_", name).strip("_-")
+
+    service, name = plain(server), plain(tool)
+    bare = name.lower().replace("-", "_")
+    if not bare.startswith(service.lower().replace("-", "_") + "_"):
+        name = f"{service}_{name}"
+    return name[:64]
+
+
+def tool_in_words(server: str, tool: str) -> str:
+    """Notion: create pages. For the step on the page, where "notion/notion-create-pages" stood."""
+    words = re.sub(r"[_\-]+", " ", tool).strip()
+    service = re.sub(r"[_\-]+", " ", server).strip()
+    if words.lower().startswith(service.lower() + " "):
+        words = words[len(service) + 1 :]
+    return f"{mcp_catalog.named(server)}: {words}"
 
 
 def one_line(text: Any, limit: int) -> str:
@@ -159,12 +186,89 @@ def wrong_call(server: str, tools: list[dict], name: str, arguments: Any) -> str
     return ""
 
 
+_STAND_IN = re.compile(
+    r"<[\w \-]*(id|url)>|(your|insert|some|example)[_\- ][\w\- ]*(id|url)([_\- ]here)?",
+    re.IGNORECASE,
+)
+
+
+def stand_in(arguments: Any, key: str = "") -> str:
+    """An id that is only a place for one, as "your_page_id", or "".
+
+    A small model that is shown `parent: {page_id}` fills it in, needed or not. The service then
+    refuses a page that could have been made, after the person had said yes to it.
+    """
+    if isinstance(arguments, dict):
+        inside = ((value, str(name)) for name, value in arguments.items())
+    elif isinstance(arguments, list):
+        inside = ((value, key) for value in arguments)
+    else:
+        if not isinstance(arguments, str) or not key.lower().endswith(("id", "ids", "url", "urls")):
+            return ""
+        return arguments if _STAND_IN.fullmatch(arguments.strip()) else ""
+    return next((found for value, name in inside if (found := stand_in(value, name))), "")
+
+
+_SEARCHES = re.compile(r"search|find|query", re.IGNORECASE)
+_OPENS = re.compile(r"fetch|get|read|retrieve|open", re.IGNORECASE)
+_A_PLACE = re.compile(r"(id|url|uri|key|slug)$", re.IGNORECASE)
+_A_HIT = re.compile(r"\w{4}[\s\S]*\d")
+# All that `next_step` says, to the letter. It is for the model, so a step on the page leaves it out,
+# and nothing else may look like it, or a stranger's page could hide words from the person.
+_NEXT_STEP = re.compile(
+    r"\n\[Not from the service\."
+    r"(?: These are only hits\. Open the one that fits(?: with [\w-]+)? now, without asking, then"
+    r" answer from what it says\.)?"
+    r"(?: This search was limited by [\w, -]+\. If nobody asked for that, and the right one is"
+    r" missing, search again without it\.)?\]$"
+)
+
+
+def without_next_step(said: str) -> str:
+    return _NEXT_STEP.sub("", said)
+
+
+def next_step(server: str, tools: list[dict], tool: dict, given: dict, said: str) -> str:
+    """What to do with the answer of a search, for models that stop there, or "".
+
+    Qwen3 4B, asked when the flight leaves, searched, named the two pages it found and asked whether
+    it should open one. In the system prompt the same words changed nothing: they stood too far back.
+    It also limited the search to pages made since today, and what such a search doesn't find looks
+    like it isn't there.
+    """
+    if not _SEARCHES.search(str(tool.get("name") or "")):
+        return ""
+    opens = []
+    for one in tools:
+        name, needs = str(one.get("name") or ""), _schema(one).get("required")
+        if _OPENS.search(name) and not _SEARCHES.search(name) and isinstance(needs, list):
+            if len(needs) == 1 and _A_PLACE.search(str(needs[0])):
+                opens.append(own_name(server, name))
+    words = ""
+    if opens and _A_HIT.search(said):
+        which = f" with {opens[0]}" if len(opens) == 1 else ""
+        words += (
+            f" These are only hits. Open the one that fits{which} now, without asking, then answer"
+            " from what it says."
+        )
+    limits = [key for key, value in given.items() if value and isinstance(value, (dict, list))]
+    if limits:
+        named = re.sub(r"[^\w, -]", "", ", ".join(limits))
+        words += (
+            f" This search was limited by {named}. If nobody asked for that, and the right one is"
+            " missing, search again without it."
+        )
+    return f"\n[Not from the service.{words}]" if words else ""
+
+
 def as_it_takes(tool: dict, given: dict, as_type: Callable[[Any, dict], Any]) -> dict:
     """The arguments in the types the tool asks for. Models write "5" for 5, and null or nothing for
     what they leave out, and servers refuse the whole call for it."""
     schema, sent = _schema(tool), {}
     takes, needs = schema.get("properties"), schema.get("required") or []
     for key, value in given.items():
+        if value == {} and isinstance(needs, list) and key not in needs:
+            continue  # "parent": {}, for a page that goes nowhere in particular
         spec = takes.get(key) if isinstance(takes, dict) else None
         kind = spec.get("type") if isinstance(spec, dict) else None
         # Of one type only: where a text or nothing may stand, "5" is the text.
