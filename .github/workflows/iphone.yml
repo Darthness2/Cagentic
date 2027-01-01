@@ -19,14 +19,10 @@ permissions:
 
 jobs:
   test:
-    # An Intel Mac takes ten times as long, but GitHub mostly has one free. The other is fast, and
-    # often waited for in vain. Until the app has settled, whichever answers first is looked at.
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [macos-26, macos-26-intel]
-    name: test (${{ matrix.runner }})
-    runs-on: ${{ matrix.runner }}
+    # An Intel Mac is slower, but GitHub mostly has one free, where macos-26 was waited for in vain
+    # for up to an hour. One and not both: all pull requests share the few Macs this project gets.
+    # GitHub takes the Intel ones away in 2027; then this is macos-26.
+    runs-on: macos-26-intel
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -74,6 +70,7 @@ jobs:
             | grep --line-buffered -E "error:|✘|Test Case.*(passed|failed|skipped)|Test run with|Executed|\*\*"
       # As it goes to the App Store, where some things are compiled that a test build leaves out.
       - name: Build it for a real iPhone
+        if: ${{ !cancelled() && env.PHONE }}
         run: |
           xcodebuild archive -project iOS/Cagentic.xcodeproj -scheme Cagentic -quiet \
             -destination generic/platform=iOS -archivePath "$RUNNER_TEMP/Cagentic.xcarchive" CODE_SIGNING_ALLOWED=NO
@@ -82,7 +79,7 @@ jobs:
         if: failure()
         run: |
           tail -50 "$RUNNER_TEMP/gateway.log" || true
-          tail -60 "$RUNNER_TEMP/test.log" || true
+          tail -400 "$RUNNER_TEMP/test.log" || true
       - name: Pictures
         if: always()
         run: |
@@ -95,6 +92,6 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: iphone-pictures-${{ matrix.runner }}
+          name: iphone-pictures
           path: ${{ runner.temp }}/shots
           if-no-files-found: ignore

@@ -12,17 +12,15 @@ final class AppTests: XCTestCase {
     override func setUp() { continueAfterFailure = false }
 
     @MainActor private func see(_ element: XCUIElement, _ seconds: TimeInterval = 15, file: StaticString = #filePath, line: UInt = #line) {
-        XCTAssert(element.waitForExistence(timeout: seconds), "\(element) never came", file: file, line: line)
+        if element.waitForExistence(timeout: seconds) { return }
+        // What was on the screen instead: a run on a Mac is long, so it has to say it the first time.
+        shot("failed-line-\(line)")
+        print(app.debugDescription)
+        XCTFail("\(element) never came", file: file, line: line)
     }
 
     @MainActor private func text(containing words: String) -> XCUIElement {
         app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", words)).firstMatch
-    }
-
-    /// What was on the screen when it went wrong.
-    override func record(_ issue: XCTIssue) {
-        MainActor.assumeIsolated { shot("failed-" + (name.split(separator: " ").last.map { $0.dropLast() }.map(String.init) ?? "")) }
-        super.record(issue)
     }
 
     /// Written to a folder on the Mac; the workflow passes it on.
@@ -77,6 +75,27 @@ final class AppTests: XCTestCase {
         shot("8-settings")
         app.buttons["Leave the demo"].tap()
         see(app.buttons["Connect your computer"])
+    }
+
+    /// Dark, and with the letters of somebody who needs them large.
+    @MainActor func testDarkAndLarge() {
+        XCUIDevice.shared.appearance = .dark
+        defer { XCUIDevice.shared.appearance = .light }
+        app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL"]
+        app.launch()
+        see(app.buttons["Try the demo"])
+        shot("21-large-welcome")
+        app.buttons["Try the demo"].tap()
+        let idea = app.buttons["Tidy up my Downloads folder"]
+        see(idea)
+        shot("22-large-new-chat")
+        idea.tap()
+        see(app.buttons["allow"])
+        shot("23-large-approval")
+        Thread.sleep(forTimeInterval: 1)
+        app.buttons["allow"].tap()
+        see(app.buttons["Answer again"], 30)
+        shot("24-large-reply")
     }
 
     @MainActor func testARealComputer() throws {
