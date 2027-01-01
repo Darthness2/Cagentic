@@ -1,3 +1,4 @@
+#if os(iOS)  // `Core` and the other tests also build on Linux, where there is no SecureLine
 import Foundation
 import Testing
 @testable import Cagentic
@@ -25,3 +26,4 @@ struct SecureLineTests {
         await #expect(throws: LineError.away) { try await line.ask("/api/bootstrap") }
     }
 }
+#endif
