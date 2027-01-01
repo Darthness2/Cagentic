@@ -2021,7 +2021,7 @@ def self_test() -> int:
         failures.append(f"gateway did not start: {gateway.error}")
     else:
         try:
-            for path in ("/", "/app.css", "/app.js", "/favicon.svg"):
+            for path in ("/", "/app.css", "/app.js", "/pictures.js", "/favicon.svg"):
                 with urllib.request.urlopen(
                     f"http://127.0.0.1:{gateway.port}{path}", timeout=10
                 ) as r:

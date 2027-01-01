@@ -4,6 +4,19 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## Unreleased
+
+**Cagentic makes pictures, on your own computer.** Ask for one in any chat.
+
+- **Two models to choose from**, in Models > Pictures: Z-Image Turbo for lifelike pictures, and
+  FLUX.2 Klein 4B, which also changes a picture you attach or one it made before. Both are free to use
+  for anything (Apache 2.0). Cagentic downloads the program they run with (stable-diffusion.cpp) along
+  with the first one.
+- **The picture stands in the reply**, and is saved in the folder Cagentic in your Pictures.
+- **The chat model makes room by itself.** Both rarely fit on a graphics card together, so it leaves the
+  memory while a picture is made and comes back for the rest of the reply.
+- A download that you cancel leaves nothing behind, and Stop ends a picture at once.
+
 ## 0.8.1.2 — 2027-01-01
 
 - **Models say when Magnitude runs them**: "Runs well with Magnitude", "Runs slowly with Magnitude", in

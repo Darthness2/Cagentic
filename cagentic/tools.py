@@ -41,7 +41,7 @@ from . import routines as _routines
 from . import search as _search
 from . import tasks as _task_store
 from . import web as _web
-from .config import config_dir, config_path
+from .config import config_dir, config_path, get_value
 from .fmt import fmt_bytes
 
 logger = logging.getLogger(__name__)
@@ -232,6 +232,8 @@ class ToolContext:
     edit: str = ""
     # Says what a long call is at, to whoever waits for it.
     progress: Callable[[str], None] | None = None
+    # Frees the graphics card for as long as a picture is made: see image_engine.Room.
+    picture_room: Any = None
 
     def confirm(self, action: str, detail: str) -> bool:
         """Approval hook for inside a tool.
@@ -4946,6 +4948,59 @@ def t_show_widget(args: dict, ctx: ToolContext) -> str:
     )
 
 
+NO_PICTURE_MODEL = "there is no model for pictures on this computer yet"
+NO_EDITING_MODEL = "the model for pictures on this computer can only make new ones"
+
+
+def t_create_image(args: dict, ctx: ToolContext) -> str:
+    from . import image_engine, image_files
+
+    prompt = str(args.get("prompt") or "").strip()
+    if not prompt:
+        raise ToolError("missing argument 'prompt': what the picture shows")
+    source = None
+    if given := str(args.get("source") or "").strip():
+        try:
+            source = _contain(_resolve(given, ctx.root), image_engine.folder())
+        except PathEscapeError:
+            source = _resolve_contained(given, ctx.root)
+        if not source.is_file():
+            raise ToolError(f"file not found: {given}")
+        if source.suffix.lower() not in image_engine.READS:
+            raise ToolError(f"{source.name} can't be changed: only PNG, JPEG, WebP and BMP can")
+    if not image_files.supported():
+        raise ToolError("pictures can't be made on this kind of computer")
+    chosen = get_value(getattr(ctx.engine, "config", None) or {}, "images.model")
+    try:
+        made, (wide, high), model = image_engine.draw(
+            prompt,
+            str(args.get("shape") or ""),
+            source,
+            model=str(chosen or ""),
+            say=ctx.progress or (lambda text: None),
+            stopping=stop_requested(ctx),
+            room=ctx.picture_room,
+        )
+    except image_engine.NoModel:
+        edits = image_files.MODELS[-1].name
+        why = f"{NO_EDITING_MODEL}; {edits} changes them" if source else NO_PICTURE_MODEL
+        if not image_files.installed():
+            why = NO_PICTURE_MODEL
+        raise ToolError(
+            f"{why}. The user downloads one in the Cagentic app, under Models > Pictures; you "
+            "can't. Tell them so in one sentence."
+        ) from None
+    except image_engine.Stopped:
+        raise ToolError("stopped by the user") from None
+    except image_engine.ImageError as exc:
+        raise ToolError(str(exc)) from None
+    return (
+        f"OK: made {made} ({wide} \u00d7 {high}, {model.name})\n"
+        "[The user sees the picture here already. You don't, so don't say what it looks like, and "
+        "don't link it. To change it, call create_image again with this path as source.]"
+    )
+
+
 # ============================================================================
 # Registry + schemas
 # ============================================================================
@@ -5057,6 +5112,8 @@ TOOLS: dict[str, ToolFn] = {
     "memory": t_memory,
     # rich cards
     "show_widget": t_show_widget,
+    # pictures
+    "create_image": t_create_image,
 }
 
 
@@ -6453,6 +6510,32 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    # ---------- pictures ----------
+    {
+        "type": "function",
+        "function": {
+            "name": "create_image",
+            "description": (
+                "Make a picture (photo, drawing, logo, poster) from a description, or change one. "
+                "The user sees it in the chat at once. It takes up to a minute or two."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prompt": {
+                        "type": "string",
+                        "description": "In English: what it shows, the setting, style and light.",
+                    },
+                    "shape": {"type": "string", "enum": ["square", "wide", "tall"]},
+                    "source": {
+                        "type": "string",
+                        "description": "Path of a picture to change; prompt says what changes.",
+                    },
+                },
+                "required": ["prompt"],
+            },
+        },
+    },
     # ---------- system ----------
     {
         "type": "function",
@@ -6709,6 +6792,7 @@ TOOL_GROUPS: dict[str, list[str]] = {
     # Rich cards — charts, tables, stat blocks — rendered straight into the
     # gateway web UI by app.js.
     "widgets": ["show_widget"],
+    "images": ["create_image"],
     # off by default
     "teams": [
         "team_create",
@@ -6773,6 +6857,8 @@ DEFAULT_GROUPS: set[str] = {
     # something is actually able to draw the result (see AppState.panels_enabled
     # and QueryEngine._tool_schemas), which in practice means the web UI.
     "widgets",
+    # Also before there is a model for it: asked for a picture, it can say what is missing.
+    "images",
 }
 
 # The assistant surface, switched on wholesale with
@@ -6960,6 +7046,10 @@ def _cached_tool_schemas(
 
 
 TOOL_ALIASES: dict[str, str] = {
+    "generate_image": "create_image",
+    "image_generation": "create_image",
+    "make_image": "create_image",
+    "draw": "create_image",
     # Renamed because the old names claimed a git worktree they never made.
     "enter_worktree": "push_workspace",
     "exit_worktree": "pop_workspace",

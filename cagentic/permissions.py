@@ -141,8 +141,9 @@ CONCURRENT_SAFE: set[str] = set(READ_ONLY)
 # them, "ask for everything" asks, and a deny rule wins. `skill_save` qualifies
 # only for the user's own folder and only for a skill Cagentic wrote (see
 # skills.may_write_unasked); a skill a person wrote, or one a repository ships,
-# is approved like any other change.
-SELF_MANAGED: set[str] = {"memory", "skill_save"}
+# is approved like any other change. `create_image` only ever adds a file, in a folder
+# of its own, and its picture is on the screen the moment it is there.
+SELF_MANAGED: set[str] = {"memory", "skill_save", "create_image"}
 
 
 # A helper can do what its chat may do without asking, and nothing more (`subagent._rules`): every
@@ -167,7 +168,7 @@ OWN_BOOKKEEPING: frozenset[str] = HELPERS | {
 
 
 def _self_managed_ok(name: str, args: dict, state: AppState) -> bool:
-    if name == "memory":
+    if name in ("memory", "create_image"):
         return True
     if name == "skill_save":
         try:

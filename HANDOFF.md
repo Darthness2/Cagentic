@@ -150,6 +150,8 @@ The tests can't show these, so don't call them working, and say so if you get to
   Magnitude" ends and "Too big" begins is reckoned from what its makers published.
 - Magnitude's own versions on a graphics card, and whether they are faster. An EQ2 file has
   answered on a processor only.
+- Making pictures on a real graphics card: how fast it is, and whether the chat model and the one for
+  pictures take turns there without a hitch. GitHub's machines have none.
 - Voice input inside the app's own window on Windows, and most of the app on a real Mac.
 - Real OpenAI and Anthropic keys, mailboxes and calendars; Excel; a real OneDrive.
 - Changing the context length of a large Magnitude model: tried with a 350M model on a processor.

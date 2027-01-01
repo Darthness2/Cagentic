@@ -90,6 +90,11 @@ class ScriptedClient:
             return {"role": "assistant", "thinking": before, "content": f"{after}</think>Hello!"}
         if "reason" in str(last_user) and tool_done:
             return {"role": "assistant", "content": "The folder is empty."}
+        if "draw" in str(last_user) and not tool_done:
+            call = {"name": "create_image", "arguments": {"prompt": "A red fox in the snow"}}
+            return {"role": "assistant", "content": "", "tool_calls": [{"function": call}]}
+        if "draw" in str(last_user):
+            return {"role": "assistant", "content": "Here is your fox."}
         if "picture" in str(last_user):
             return {
                 "role": "assistant",
@@ -794,7 +799,7 @@ def test_a_model_bigger_than_the_card_works_like_any_other(app, page, monkeypatc
     pg.click("#sidebarModelsBtn")
     card = pg.locator(".mb-pick", has_text="Big <b>70B A3B")
     sync_api.expect(card).to_contain_text("Quick.")
-    assert pg.locator(".mb-tab").count() == 4
+    assert pg.locator(".mb-tab").count() == 5
     # The first one brings the program that runs it, and says so before installing anything.
     card.get_by_role("button", name="Download").click()
     sync_api.expect(pg.locator("#confirmMsg")).to_contain_text("Magnitude")

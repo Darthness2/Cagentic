@@ -1968,8 +1968,8 @@ kbd {
 .mb-list > * { flex: none; }
 .mb-detail { min-height: 0; min-width: 0; overflow-y: auto; padding: var(--s-5); }
 /* One pane: what is recommended, and what is installed. */
-.mb-card[data-tab="recommended"] .mb-body, .mb-card[data-tab="installed"] .mb-body { grid-template-columns: minmax(0, 1fr); }
-.mb-card[data-tab="recommended"] :is(.mb-list, .mb-toolbar), .mb-card[data-tab="installed"] .mb-detail { display: none; }
+.mb-card:is([data-tab="recommended"], [data-tab="images"], [data-tab="installed"]) .mb-body { grid-template-columns: minmax(0, 1fr); }
+.mb-card:is([data-tab="recommended"], [data-tab="images"]) :is(.mb-list, .mb-toolbar), .mb-card[data-tab="installed"] .mb-detail { display: none; }
 .mb-card[data-tab="installed"] .mb-list { border-right: 0; padding: var(--s-3) max(var(--s-3), calc(50% - 440px)) var(--s-5); gap: 0; }
 .mb-card[data-tab="installed"] .mb-toolbar { padding-inline: max(var(--s-5), calc(50% - 428px)); }
 .mb-card[data-tab="installed"].mb-none .mb-toolbar { display: none; }
@@ -2137,6 +2137,9 @@ kbd {
 .mb-empty strong { color: var(--text); font: 600 var(--fs-sm) var(--ui); }
 .mb-empty p { margin: 0; max-width: 40ch; font: var(--fs-sm)/1.55 var(--ui); color: var(--text-2); overflow-wrap: anywhere; }
 .mb-empty p:empty { display: none; }
+.picture-acts { display: flex; align-items: center; gap: var(--s-2); }
+.mb-pick .picture-from { flex: none; margin-bottom: var(--s-3); }
+.mb-pick .picture-problem { flex: none; color: var(--text); }
 .mb-empty :is(.mb-btn, .btn-primary) { margin-top: var(--s-2); }
 
 .mb-skel { pointer-events: none; }
@@ -2186,6 +2189,7 @@ kbd {
   .mb-head { padding: var(--s-2) var(--s-2) var(--s-2) var(--s-3); }
   .mb-head h2 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .mb-tabs { margin: 0 auto 0 0; overflow-x: auto; scrollbar-width: none; }
+  .mb-tab { padding-inline: 9px; }
   .mb-toolbar, .mb-downloads { padding-inline: var(--s-3); }
   .mb-card[data-tab="installed"] .mb-toolbar { padding-inline: var(--s-3); }
   .mb-card[data-tab="installed"] .mb-list { padding-inline: 0; }
@@ -2197,7 +2201,7 @@ kbd {
   .mb-back { display: inline-flex; margin: -4px 0 0 -8px; }
 }
 @media (max-width: 620px) {
-  .mb-tab { flex: none; padding-inline: 10px; }
+  .mb-tab { flex: none; }
   .mb-picks { grid-template-columns: minmax(0, 1fr); }
   .mb-quant { grid-template-columns: minmax(0, 1fr) auto; row-gap: var(--s-1); padding-block: var(--s-2); }
   .mb-quant-size { grid-column: 2; }
@@ -2212,7 +2216,7 @@ kbd {
 @media (max-width: 480px) {
   .mb-head { flex-wrap: wrap; row-gap: var(--s-2); }
   .mb-head h2 { position: static; flex: 1; width: auto; height: auto; clip-path: none; }
-  .mb-tabs { order: 1; flex: 1 0 100%; margin: 0; }
+  .mb-tabs { order: 1; flex: 1 0 100%; margin: 0; gap: 0; }
   .mb-tab { flex: 1 1 auto; justify-content: center; padding-inline: 2px; font-size: var(--fs-xs); }
   /* The line above the list says how many there are. Here the number pushed its tab over the edge. */
   .mb-count { display: none; }
@@ -2918,8 +2922,8 @@ a.st-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px
 .msg-row.assistant .assistant-content > * + *, .msg-row.assistant .assistant-content > .hidden:first-child + .thinking-row { margin-top: var(--s-1); }
 .msg-row.assistant .assistant-content > .hidden:first-child + .thinking-row { margin-top: 0; }
 .msg-row.assistant .assistant-content > .msg-body + .msg-body,
-.msg-row.assistant .assistant-content > * + :is(.plan-box, .perm-box, .plan-kept, .made-files),
-.msg-row.assistant .assistant-content > :is(.plan-box, .perm-box, .plan-kept) + .msg-body { margin-top: var(--s-3); }
+.msg-row.assistant .assistant-content > * + :is(.plan-box, .perm-box, .plan-kept, .made-files, .made-picture, .picture-setup),
+.msg-row.assistant .assistant-content > :is(.plan-box, .perm-box, .plan-kept, .made-picture, .picture-setup) + .msg-body { margin-top: var(--s-3); }
 /* The same room below a card, whether it was written into the text or asked for with the tool. */
 .msg-row.assistant .assistant-content > .msg-body:has(> .card-slot:last-child) + * { margin-top: var(--s-4); }
 .msg-row.assistant:not(.live) .msg-actions.reply { animation: revealIn var(--t-slow) var(--ease-out); }
@@ -3169,6 +3173,12 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
 .memory-view .btn-ghost { flex-shrink: 0; }
 
 /* The files a reply wrote, at its end. */
+/* A picture that was made here: as large as the text is wide, no higher than half a window. */
+.made-picture { margin: 0; display: flex; flex-direction: column; align-items: flex-start; gap: var(--s-2); }
+.made-picture .user-picture { max-width: 100%; }
+.made-picture .user-picture img { max-height: min(56vh, 520px); border: 1px solid var(--border); }
+.made-picture figcaption { display: flex; gap: var(--s-4); }
+.made-picture-name { font: var(--fs-sm)/1.5 var(--ui); color: var(--text-dim); }
 .made-files { display: flex; flex-wrap: wrap; gap: var(--s-2); }
 .made-file { display: inline-flex; align-items: stretch; max-width: 100%; height: 32px; border: 1px solid var(--border); border-radius: var(--r-control); overflow: hidden; }
 .made-file button { display: inline-flex; align-items: center; gap: 6px; min-width: 0; padding: 0 var(--s-2); border: 0; background: none; color: var(--text-2); font: var(--fs-sm) var(--ui); cursor: pointer; transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease); }
@@ -3585,6 +3595,7 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
    mouse, keep what they had. `app.js` takes the mouse's `:hover` out on a touch screen, since a phone
    leaves it on whatever was tapped last. */
 @media (hover: none) and (pointer: coarse) {
+  .made-picture figcaption { display: none; }   /* both are about the computer's own screen */
   html { -webkit-tap-highlight-color: transparent; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; overscroll-behavior: none; }
   body { overscroll-behavior: none; }
   button, summary, label, [role="option"], .chat-item-j, .sess-group-head { touch-action: manipulation; }

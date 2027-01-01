@@ -2465,10 +2465,10 @@ function finishToolRow(row,t){
   row.classList.add(went==='ok'?'ok':'bad'); row.classList.toggle('unrun',went==='unrun');
   line.querySelector('.tname').textContent=(known?t.step||tool.label:tool.ask)||tool.label||tool.name||'';
   line.querySelector('.tres').textContent=known?t.outcome||'':'Stopped';
-  row._view=t.body?()=>stepView(t.body,t.edit&&(b=>undoStep(row,t.edit,b))):null;
+  row._view=t.body&&!t.body.needs?()=>stepView(t.body,t.edit&&(b=>undoStep(row,t.edit,b))):null;
   row._made=went==='ok'&&t.body&&t.body.wrote?t.body:null;
   if(row._view) line.replaceWith(stepButton(row,line));
-  syncToolActivity(row.closest('.tool-activity'));
+  syncToolActivity(row.closest('.tool-activity')); showMadePicture(t.body);
 }
 function stepButton(row,line){
   const b=document.createElement('button'); b.type='button'; b.className='tool-line'; b.setAttribute('aria-expanded','false');
@@ -8996,7 +8996,7 @@ function openModels(tab,go){
   openDialog('#modelsModal','#mbSearch');
   // With the keyboard: a line ago the search box was still hidden if "For this PC" was open last.
   mbSelectTab(tab||mb.tab,{go});
-  if(mb.tab==='recommended') requestAnimationFrame(()=>$('#mbTabRec').focus());
+  if(mb.tab==='recommended'||mb.tab==='images') requestAnimationFrame(()=>$('.mb-tab[aria-selected="true"]').focus());
   mbRefreshInstalled();
   mbPoll(); memPoll();
 }
@@ -9042,11 +9042,12 @@ function mbSelectTab(tab,{focus=true,go=''}={}){
   $('#mbSort').hidden=tab!=='hf'; $('#mbOrder').hidden=tab!=='installed';
   $('#modelsModal .mb-card').dataset.tab=tab;
   if(tab==='recommended') mbLoadRecommended();
+  else if(tab==='images') picsShow();
   else if(kept&&kept.query===mb.query[tab]&&(tab==='library'||kept.sort===mb.sort)) mbBringBack(kept);
   else if(tab==='hf') mbSearchHf();
   else if(tab==='library'){ $('#mbList').innerHTML=mbSkeleton(7); mbSearchLibrary(); }
   else { mbShowInstalled(); mbRefreshInstalled(); memPoll(); }
-  if(focus&&tab!=='recommended') search.focus();
+  if(focus&&tab!=='recommended'&&tab!=='images') search.focus();
 }
 function mbBringBack(kept){
   ++mb.seq; mb.results=kept.results; mb.shownFor=kept.query;
@@ -9695,6 +9696,7 @@ function mbRerender(){
   if(!mbIsOpen()) return;
   if(mb.tab==='installed'){ mbShowInstalled(true); return; }
   if(mb.tab==='recommended'){ mbRenderRecommended(); return; }
+  if(mb.tab==='images') return;   // pictures.js draws it, when something there changes
   if(mb.loading) return;
   if(mb.tab==='hf'){ if(!mb.error&&mb.results.length) mbRenderHfList(); if(mb.selected) mbShowFiles(mb.selected); }
   else { mbShowLibrary(); if(mb.selected) mbRenderFamily(); }

@@ -18,6 +18,7 @@ Cagentic **remembers things about you** across sessions, keeps a persistent remi
   you). The protocol revision is negotiated, falling back for older servers.
 - **Controls your browser** — a companion Chrome extension lets Cagentic read pages, open tabs, click links, and fill forms in your actual browser.
 - **Desktop app, and the gateway** — the full assistant in its own window, with tool approvals shown right in the conversation. While it runs (window open or in the tray) it is also the gateway that the Chrome extension's side panel connects to.
+- **Makes pictures** — ask for one in any chat, or attach one and say what to change. It runs on your own computer, with Z-Image Turbo or FLUX.2 Klein 4B from Models > Pictures (7 to 11 GB, once). Needs Windows, Linux or a Mac with an Apple chip, and is slow without a graphics card.
 - **Charts and cards in the answer** — bar, line and pie charts, tables, key numbers, progress bars and the weather are drawn in the reply, where they belong, instead of as an ASCII table.
 - **Personal OS data** — goals, calendar events, deadlines, a unified inbox and scheduled AI routines are stored locally and available to the assistant as tools (the `life` group). Ask for them in chat; there is no separate dashboard to keep in sync.
 - **Conversations persist** — sessions auto-save to `~/.config/cagentic/sessions/`. `/resume` to come back to one.
@@ -564,6 +565,7 @@ Sessions, projects, tasks, and reminders are indexed transactionally in `~/.conf
 ├── projects/            # project folders grouping sessions
 ├── transcripts/         # append-only JSONL of every turn
 ├── tasks/               # background-job tracking
+├── images/              # the models that make pictures, and their program
 ├── teams/               # teammate personas and their mailboxes
 └── skills/              # *.md skills the model can attach
 ```
@@ -644,7 +646,7 @@ Something leaves your computer only in these cases:
 | You pick an OpenAI or Anthropic model (or another OpenAI-compatible address) | The conversation, including files and pages the assistant read for it | That provider |
 | The assistant searches the web | The search words | DuckDuckGo (Bing as a fallback) |
 | The assistant opens a page, or you load an image in a reply | An ordinary request for that address | That site |
-| You browse or download models | Your search words; the download itself | Hugging Face, Ollama |
+| You browse or download models | Your search words; the download itself | Hugging Face, Ollama; GitHub for the program that makes pictures |
 | You dictate a message, or pick a voice marked as online | What you say; the text it reads out | The speech service of your browser or system |
 | The desktop app checks for updates (on start and every 6 hours) | A request for the release list, no identifiers | GitHub |
 | You connect a calendar, email account, GitHub or an MCP server | What that connection needs | The service you connected |

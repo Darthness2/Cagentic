@@ -222,7 +222,7 @@ _NOT_FOR_A_HELPER = frozenset(
     {"bash_async", "config_get", "config_set", "skill_save", "sleep", "tool_search"}
 )
 _GROUPS_NOT_FOR_A_HELPER = frozenset(
-    {"interaction", "planning", "tasks", "teams", "subagent", "memory", "widgets"}
+    {"interaction", "planning", "tasks", "teams", "subagent", "memory", "widgets", "images"}
 )
 
 
