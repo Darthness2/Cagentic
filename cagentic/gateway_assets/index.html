@@ -64,6 +64,8 @@
   <symbol id="i-database" viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="7" ry="2.5"/><path d="M5 6v6c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5V6M5 12v6c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5v-6"/></symbol>
   <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8v.01"/></symbol>
   <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4"/></symbol>
+  <symbol id="i-voice" viewBox="0 0 24 24"><path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4"/></symbol>
+  <symbol id="i-mic-off" viewBox="0 0 24 24"><path d="M9 5.5A3 3 0 0 1 15 6v5M15 14.2A3 3 0 0 1 9 12V9M5 11a7 7 0 0 0 11.6 5.3M19 11a7 7 0 0 1-.6 2.9M12 18v3M4 4l16 16"/></symbol>
   <symbol id="i-chat" viewBox="0 0 24 24"><path d="M5 5h14v10H10l-5 4z"/></symbol>
   <symbol id="i-mark" viewBox="0 0 24 24"><path d="M20.36 12.36A8.37 8.37 0 0 0 15.86 4.58M12.36 3.64A8.37 8.37 0 0 0 4.58 8.14M3.64 11.64A8.37 8.37 0 0 0 8.14 19.42M11.64 20.36A8.37 8.37 0 0 0 19.42 15.86"/></symbol>
 </defs></svg>
@@ -244,6 +246,9 @@
       <button id="micBtn" class="icon-action" type="button" title="Voice input" data-keys="Ctrl M" aria-label="Voice input">
         <svg class="ico" aria-hidden="true"><use href="#i-mic"/></svg>
       </button>
+      <button id="voiceBtn" class="icon-action" type="button" title="Voice chat" aria-label="Start voice chat">
+        <svg class="ico" aria-hidden="true"><use href="#i-voice"/></svg>
+      </button>
       <!-- Before Send, which keeps its place when both are there: while you type during a reply. -->
       <button id="stopBtn" class="exec-btn stop-btn hidden" type="button" title="Stop (Esc)" aria-label="Stop">
         <svg class="ico" aria-hidden="true"><use href="#i-stop"/></svg>
@@ -253,6 +258,15 @@
         <svg class="ico" aria-hidden="true"><use href="#i-send"/></svg>
         <span class="exec-label">Send</span>
       </button>
+    </div>
+    <div id="voiceBar" class="voice-bar hidden" role="group" aria-label="Voice chat" tabindex="-1">
+      <svg id="voiceRing" class="voice-ring" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-mark"/></svg>
+      <div class="voice-words">
+        <p id="voiceState" role="status"></p>
+        <p id="voiceSoFar" dir="auto"></p>
+      </div>
+      <button id="voiceMute" class="icon-action" type="button" aria-pressed="false"><svg class="ico" aria-hidden="true"><use href="#i-mic"/></svg></button>
+      <button id="voiceEnd" class="voice-end" type="button" title="End voice chat">End</button>
     </div>
     <div id="starterPrompts" class="starter-prompts hidden" role="group" aria-labelledby="starterPromptsTitle">
       <p id="starterPromptsTitle" class="starter-prompts-title">Try asking</p>
@@ -705,6 +719,20 @@
         <section class="st-pane" id="stPane-voice" role="tabpanel" aria-labelledby="stTab-voice" data-pane="voice" hidden>
           <div class="st-group">
             <div class="st-row">
+              <div class="st-label"><span id="stVcTitle">Voice chat</span><small id="stVcState" role="status"></small></div>
+              <button id="stVcBtn" class="st-btn" type="button" aria-describedby="stVcTitle">Download</button>
+            </div>
+            <div class="st-row" id="stVcVoices" hidden>
+              <div class="st-label"><label for="setChatVoice">Voice in voice chat</label><small>Each one speaks every language it knows.</small></div>
+              <select id="setChatVoice" class="st-select"></select>
+            </div>
+            <div class="st-row" id="stVcSample" hidden>
+              <div class="st-label"><span>Preview</span><small>Hear that voice at the speed chosen below.</small></div>
+              <button id="stVcPlay" class="st-btn" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-volume"/></svg>Play sample</button>
+            </div>
+          </div>
+          <div class="st-group">
+            <div class="st-row">
               <div class="st-label"><label for="prefVoiceOut">Read replies aloud</label><small>Speak each reply when it finishes. Esc stops it.</small></div>
               <label class="toggle"><input id="prefVoiceOut" type="checkbox" /><span></span></label>
             </div>
@@ -725,7 +753,8 @@
               <button id="stVoiceTest" class="st-btn" type="button"><svg class="ico sm" aria-hidden="true"><use href="#i-volume"/></svg>Play sample</button>
             </div>
           </div>
-          <p class="st-note">Voice input uses the microphone button in the message box. What you say is always shown for review before it is sent. Turning it into text is done by the browser or the system, which may use the internet for it.</p>
+          <p class="st-note">Voice input uses the microphone button in the message box. What you say is always shown for review before it is sent. With voice chat downloaded, it is turned into text on this computer. Without it, the browser or the system does that, which may use the internet for it.</p>
+          <p class="st-note">Voice chat hears with Parakeet by NVIDIA, as tuned by Moondream (<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener">CC BY 4.0</a>), and speaks with Supertonic 3 by Supertone (OpenRAIL-M). Both run with sherpa-onnx.</p>
         </section>
 
         <section class="st-pane" id="stPane-notifications" role="tabpanel" aria-labelledby="stTab-notifications" data-pane="notifications" hidden>
@@ -922,6 +951,30 @@
 </div>
 
 <!-- Confirm modal -->
+<div id="voiceModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="vmTitle" aria-describedby="vmText">
+  <div class="modal-card sm">
+    <div class="modal-head">
+      <span id="vmTitle" class="modal-title">Voice chat</span>
+      <button id="vmClose" class="icon-btn" type="button" aria-label="Close"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </div>
+    <div class="modal-body">
+      <p id="vmText" class="modal-msg">Talk with Cagentic without touching anything. It answers aloud, and stops when you speak.</p>
+      <ul class="vm-list">
+        <li>The sound of your voice never leaves this computer. The model you chat with gets only the words.</li>
+        <li>It understands English and 24 other European languages. Turkish isn’t one of them yet.</li>
+        <li>It leaves your graphics card to the model, and uses about 1&nbsp;GB of memory while you talk.</li>
+      </ul>
+      <p id="vmSize" class="modal-msg"></p>
+      <div id="vmProgress" hidden><div class="mb-bar"><i id="vmBar"></i></div><p id="vmLine" class="vm-line" role="status"></p></div>
+      <p id="vmError" class="vm-error" role="alert" hidden></p>
+    </div>
+    <div class="modal-foot">
+      <button id="vmCancel" class="btn-ghost" type="button">Not now</button>
+      <button id="vmGo" class="btn-primary" type="button">Download</button>
+    </div>
+  </div>
+</div>
+
 <div id="confirmModal" class="modal hidden" role="alertdialog" aria-modal="true" aria-labelledby="confirmTitle" aria-describedby="confirmMsg">
   <div class="modal-card sm">
     <div class="modal-head">
@@ -1010,6 +1063,7 @@
   <button class="ctx-item ctx-danger" type="button" role="menuitem" data-action="delete"><svg class="ico sm" aria-hidden="true"><use href="#i-trash"/></svg> Delete</button>
 </div>
 
+<script src="/voice.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

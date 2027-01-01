@@ -95,7 +95,7 @@ function shortcutKey(e){
 // paired phone and the desktop window share one gateway and should not have to
 // share a text size. Applied as data attributes on <html>, which app.css reads.
 const PREF_DEFAULTS={textSize:'default',width:'default',density:'comfortable',codeWrap:false,
-  showStats:true,reduceMotion:false,sendKey:'enter',starters:true,voiceRate:'1'};
+  showStats:true,reduceMotion:false,sendKey:'enter',starters:true,voiceRate:'1',chatVoice:'Ada'};
 // The browser keeps localStorage per port. After the port was changed in Settings, or on a day another
 // program had it, the app came up with the default theme, text size, send key and voice. A cookie is
 // the same on every port, so these are kept in one as well. It holds the last choice made on any port,
@@ -3060,7 +3060,7 @@ function showQuestion(d,saved){
   field.addEventListener('focus',syncHint); field.addEventListener('blur',syncHint);
   field.addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.isComposing){ e.preventDefault(); submit(); } });
   row.append(field,go,skip); box.appendChild(row);
-  box._refuse=()=>send(SKIPPED);
+  box._refuse=()=>send(SKIPPED); box._say=send;   // said aloud, in a voice chat
 
   placeCard(box,'ask_user_question',t=>{
     if(!box.classList.contains('decided')) settle(t.ok?t.result||t.first_line:'Not answered');
@@ -3550,6 +3550,7 @@ function placeStats(reply,stats){
 }
 function handle(ev){
   const k=ev.kind, d=ev.data||{};
+  if(!_drawing) voiceReads(k,d);
   if(k==='model'){ waitForModel(d); return; }
   if(k==='answered'){
     // In another window, if the card is still open here.
@@ -3583,7 +3584,7 @@ function handle(ev){
     // left out here, and there after a reload.
     const txt=(d.text||'');
     showAnswer(txt);
-    if(state.voiceOut&&!_drawing){ const p=plain(txt); if(p) speak(p); }
+    if(state.voiceOut&&!vc.on&&!_drawing){ const p=plain(txt); if(p) speak(p); }
   } else if(k==='thinking'){
     liveThinking(d);
   } else if(k==='plan'){
@@ -3782,7 +3783,7 @@ function speak(text){
 let _speechRun=0;
 // The voice went on with the last reply after the next message was sent, another chat was opened or
 // Esc was pressed. Only switching the whole setting off ended it.
-function hush(){ _speechRun++; window.__jSpeak=false; if(window.speechSynthesis) speechSynthesis.cancel(); }
+function hush(){ voiceQuiet(); _speechRun++; window.__jSpeak=false; if(window.speechSynthesis) speechSynthesis.cancel(); }
 function populateVoiceSelect(){
   const sel=$('#setVoice'); if(!sel) return;
   // Every voice, this device's language first. Only the English ones used to be listed, so
@@ -3808,12 +3809,14 @@ function setVoiceInputState(active){
   if(active) mic.title='Listening\u2026'; else if(mic.title==='Listening\u2026') keyTitle(mic,'Voice input');
   document.body.classList.toggle('listening',active);
 }
-function announceVoiceError(message){
+function announceVoiceError(message,action){
   const status=$('#responseStatus'); if(status) status.textContent=message;
   // Say it where it can be seen: this used to change only a tooltip.
-  toast(message,true);
+  toast(message,true,action);
   setTimeout(()=>{ if(status&&status.textContent===message) status.textContent=''; },3000);
 }
+// Where the system has no dictation of its own, Cagentic's works after a download.
+function voiceOffer(){ return vc.status&&vc.status.supported&&window.isSecureContext?{label:'Set up',run:voiceSetUp}:undefined; }
 // What to do about it. "Microphone access was denied." left everybody to find out where.
 function micNotAllowed(){
   if(!window.isSecureContext) return 'Your phone\u2019s browser doesn\u2019t allow the microphone at this address. Use the microphone key on its keyboard instead.';
@@ -3841,7 +3844,7 @@ if(SR){
   recog.onerror=e=>{
     setVoiceInputState(false); if(e.error==='aborted') return;   // see dropDictation
     announceVoiceError({'not-allowed':micNotAllowed(),'audio-capture':'No microphone was found.','no-speech':'Nothing was heard. Try again.',
-      'service-not-allowed':noVoiceHere(),'language-not-supported':noVoiceHere(),'network':WINDOWS_APP()?noVoiceHere():'Voice input couldn’t reach the speech service.'}[e.error]||'Voice input stopped. You can keep typing.');
+      'service-not-allowed':noVoiceHere(),'language-not-supported':noVoiceHere(),'network':WINDOWS_APP()?noVoiceHere():'Voice input couldn’t reach the speech service.'}[e.error]||'Voice input stopped. You can keep typing.',/service|language|network/.test(e.error)?voiceOffer():undefined);
     if(WINDOWS_APP()) input.focus();   // where the dictation of Windows writes to
   };
   recog.onresult=e=>{
@@ -3854,9 +3857,16 @@ if(SR){
 }
 // The words still being recognised belong to a message that has gone, or to the chat that was
 // left: they came back into the box after sending.
-function dropDictation(){ if(recognizing) recog.abort(); }
-function toggleMic(){
-  if(!SR){ toast(noVoiceHere(),true); input.focus(); return; }
+function dropDictation(){ if(vc.dictating) voiceEnd(); else if(recognizing&&recog) recog.abort(); }
+// With voice chat on this computer, its own ears write what is said, and nothing goes to anybody.
+async function toggleMic(){
+  if(vc.on) return;
+  if(vc.dictating){ voiceEnd(); return; }
+  if(!recognizing){
+    let s=null; try{ s=await voiceStatus(); }catch(e){}
+    if(s&&s.installed){ voiceDictate(); return; }
+  }
+  if(!SR){ toast(noVoiceHere(),true,voiceOffer()); input.focus(); return; }
   if(recognizing){ recog.stop(); } else {
     _dictationBase=input.value; _dictationStart=input.selectionStart??input.value.length; _dictationEnd=input.selectionEnd??_dictationStart;
     // It always listened for English, whatever the person speaks.
@@ -6203,7 +6213,7 @@ function syncComposerState(){
   const next=state.busy&&something&&!commandIn(typed);
   input.disabled=!state.bootReady;
   $('#attachBtn').disabled=!state.bootReady;
-  $('#micBtn').disabled=state.busy||!state.bootReady;
+  $('#micBtn').disabled=state.busy||!state.bootReady; $('#voiceBtn').disabled=!state.bootReady;
   sendBtn.classList.toggle('hidden',state.busy&&!next);
   $('#stopBtn').classList.toggle('hidden',!state.busy); $('#stopBtn').classList.toggle('aside',next);
   sendBtn.disabled=!state.bootReady||uploading||!something;
@@ -6381,7 +6391,7 @@ async function send(text,presentation={}){
   _underway.set(mine.id,[shown,text,presentation]);
   const chosen=await choiceTaken();   // the model that was just chosen answers, so the gateway knows of it first
   if(chosen) try{
-    res=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text,reply:mine.id,...shown}),signal:ctrl.signal});
+    res=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:text,reply:mine.id,...shown,...(presentation.spoken?{spoken:true}:{})}),signal:ctrl.signal});
     if(!res.ok||!res.body) no=await res.json().catch(()=>({}));
   }catch(e){}
   mine.sending=false; _underway.delete(mine.id);
@@ -7002,7 +7012,9 @@ document.addEventListener('keydown',e=>{
     // With nothing open, Escape ends the reading aloud and, mid-reply, means "stop", as it does in
     // the other chat apps, unless the reply is waiting for a yes or a no. Held down, the no must
     // not become a stop.
-    else if(performance.now()-_escClosed>700&&!refuseByKey(e)){ hush(); if(state.busy&&!e.repeat) abortGeneration(); }
+    else if(performance.now()-_escClosed>700&&!refuseByKey(e)){
+      if(vc.on||vc.dictating){ if(!e.repeat) voiceEsc(); return; }
+      hush(); if(state.busy&&!e.repeat) abortGeneration(); }
   }
 });
 
@@ -7610,7 +7622,7 @@ function stRenderKeys(){
     ['Rename the chat','F2'],
     ['Copy the last reply','Mod Shift C'],
     ['Open settings','Mod ,'],
-    ...(SR?[['Voice input','Ctrl M']]:[]),   // some windows have none
+    ...(SR||(vc.status&&vc.status.installed)?[['Voice input','Ctrl M']]:[]),   // some windows have none
     ['Close a dialog or menu','Esc'],
   ];
   $('#stKeys').innerHTML=keys.map(([what,combo])=>'<div class="st-row"><div class="st-label"><span>'+esc(what)+'</span></div>'+keyCaps(combo)+'</div>').join('');
@@ -7628,7 +7640,7 @@ function openSettings(pane,opts={}){
   try{ remembered=sessionStorage.getItem('cagentic_settings_pane')||'general'; }catch(e){}
   stFieldError($('#setGwPort'),'');  // the field shows the saved port again, so its complaint goes too
   _stTyped.clear(); _stRefused.clear(); tnForget();
-  stStatus(''); stFill(); stRenderKeys(); populateVoiceSelect(); stDesktopFill(); stLoadMemory();
+  stStatus(''); stFill(); stRenderKeys(); populateVoiceSelect(); voiceStatus().catch(()=>{}); stDesktopFill(); stLoadMemory();
   stSelectPane(typeof pane==='string'?pane:remembered);
   if(typeof pane!=='string') stShowAll(true);
   openDialog('#settingsModal',$('#stBack').hidden?'.st-tab.active':'#stBack',returnFocus);
@@ -8433,7 +8445,7 @@ const SEARCH_WORDS={
   'tn-keep_alive':'ram vram unload', 'tn-num_gpu':'gpu vram', 'tn-num_thread':'cpu cores', 'tn-read_timeout':'timeout wait', 'tn-num_predict':'tokens length',
   tools:'permissions abilities plugins', 'tg-web':'internet online', 'tg-reminders':'alarm schedule', setYolo:'permission ask confirm approve approval allow yolo', setWinSandbox:'sandbox',
   'tg-shell':'terminal shell bash powershell', 'tg-browser':'extension websites', 'tg-github':'token', 'tg-mcp':'connect connectors', 'tg-life':'events appointments email mail mailbox google outlook',
-  voice:'speech speak talk sound audio microphone mic dictation', prefVoiceOut:'speak talk sound voice', setVoice:'speaker language', lblRate:'faster slower voice', stVoiceTest:'voice test',
+  voice:'speech speak talk sound audio microphone mic dictation', stVcTitle:'talk speak microphone hands free conversation call download', setChatVoice:'speaker man woman', prefVoiceOut:'speak talk sound voice', setVoice:'speaker language', lblRate:'faster slower voice', stVoiceTest:'voice test',
   notifications:'alerts alarm bell', setProactive:'calendar notifications alarm schedule', setDesktopNotifications:'alerts popups bell quiet mute reminders',
   devices:'phone mobile tablet network tailscale vpn remote', setTailscale:'phone tablet remote vpn away anywhere', setLan:'phone wifi wlan', stPairBtn:'phone tablet connect', stDevicesRemoveAll:'phone tablet remove',
   shortcuts:'keyboard keys hotkeys', data:'privacy backup files', stExport:'save download backup', stExportAll:'save download backup',
@@ -8489,6 +8501,7 @@ function paletteActions(){
     {icon:'i-theme',label:'Switch to '+(theme==='dark'?'light':'dark')+' theme',name:'theme',words:'dark light night mode colours colors',run:()=>applyTheme(theme==='dark'?'light':'dark')},
     {icon:'i-sidebar',label:'Show or hide the sidebar',name:'sidebar',keys:'Mod B',words:'list panel',run:()=>toggleSessions()},
     {icon:'i-folder',label:'New project',words:'create folder',run:()=>showNewProjectModal()},
+    ...($('#voiceBtn').hidden?[]:[{icon:'i-voice',label:vc.on?'End voice chat':'Start voice chat',words:'talk speak microphone hands free call conversation',run:()=>vc.on?voiceEnd():voiceStart()}]),
     {icon:'i-volume',label:(state.voiceOut?'Stop reading':'Read')+' replies aloud',words:'voice speak speech sound',run:()=>toggleVoiceOut()},
   ];
   if(here) acts.push(
@@ -10036,6 +10049,7 @@ try{
   if(localStorage.getItem('cagentic_voiceout')==='1') toggleVoiceOut();
 }catch(e){}
 
+voiceWire();
 syncSidebarUI();
 syncComposerState();
 boot();

@@ -273,6 +273,9 @@ begin
     RegDeleteValue(HKEY_CURRENT_USER, ApprovedKey, 'Cagentic');
     RemoveAppFromPath;
   end;
+  // What voice chat downloaded, 830 MB, is nobody's data.
+  if CurUninstallStep = usPostUninstall then
+    DelTree(ExpandConstant('{%USERPROFILE}') + '\.config\cagentic\voice', True, True, True);
   // Chats, memories and settings live in %USERPROFILE%\.config\cagentic, outside {app},
   // so uninstalling used to leave all of it behind without saying so (Dec 2026 checklist
   // audit, gap 8). Ask, defaulting to keep: a reinstall should find everything where it was.

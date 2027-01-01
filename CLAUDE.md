@@ -304,6 +304,21 @@ local models have no native reasoning knob. Thresholds (`COMPACT_TOKENS`, `LOOP_
 constants at the top of `engine.py`, commented with why they were retuned; read those before
 changing them.
 
+### Voice chat
+
+`voice_files.py` downloads what it needs after a click (the sherpa-onnx library from its PyPI wheel,
+unpacked and never installed; speech recognition, voice and speech detection from Hugging Face; all
+pinned by size and SHA-256). `voice_worker.py` calls the library through ctypes, in two processes
+("ears" and "mouth") that live only as long as the conversation: a crash in there must not take the app
+along, and the memory comes back. Raising the library's version means comparing its structures with
+the C header again. All of it stays on the processor, because the model fills the graphics card.
+`voice.py` decides when somebody has finished (`Listener`). The page (`voice.js`, loaded before `app.js`)
+has the microphone and plays the voice, since only the browser can take its own sound out of what it hears.
+What was said goes out as an ordinary message with `spoken`: a note behind the words (`voice.SPOKEN`),
+no thinking, and the chat's name only afterwards. Nothing else about the request changes, or a local
+model reads the chat again. A yes to a permission is never taken from a voice. `tests/real/voice.py` tries
+the real files on Windows and a Mac (workflow "Real engines").
+
 ### Staying resident
 
 There is no headless daemon, login service or container. The always-on gateway

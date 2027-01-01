@@ -1369,6 +1369,8 @@ class DesktopApp:
             from . import desktop_macos
 
             desktop_macos.set_dock_visible(False)
+        if self.gateway is not None:
+            self.gateway.voice.stop()  # nobody expects a closed window to listen
 
     # -- quitting ----------------------------------------------------------
 
@@ -1911,6 +1913,29 @@ def _whose_messages() -> str:
     return "Cagentic" if desktop_macos._taken else "Script Editor"
 
 
+def _cannot_talk(empty: Path) -> list[str]:
+    """Voice chat is the app once more, started in another way. In a folder without its files the
+    process can only answer that they are missing, which shows that it starts and is understood."""
+    from . import processes, voice, voice_worker
+
+    command = voice._command("ears")
+    command[command.index("ears") + 1] = str(empty)
+    try:
+        done = subprocess.run(
+            command,
+            input=b"",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=60,
+            env=processes.child_environment(),
+            **processes.own_group(),
+        )
+        said, _ = voice_worker.receive(io.BytesIO(done.stdout))
+    except (OSError, EOFError, ValueError, subprocess.TimeoutExpired) as exc:
+        return [f"voice chat doesn't start: {type(exc).__name__}: {exc}"]
+    return [] if "error" in said else [f"voice chat answered {said}"]
+
+
 def self_test() -> int:
     """Check a build without opening a window: assets are present and a gateway serves them.
 
@@ -2008,6 +2033,7 @@ def self_test() -> int:
     (tmp / "work").mkdir()
     os.environ["CAGENTIC_WORKSPACE_ROOTS"] = str(tmp / "work")
     failures += _left_out()
+    failures += _cannot_talk(tmp)
     from .agent import Agent
     from .gateway import Gateway
     from .ollama_client import OllamaClient
@@ -2021,7 +2047,7 @@ def self_test() -> int:
         failures.append(f"gateway did not start: {gateway.error}")
     else:
         try:
-            for path in ("/", "/app.css", "/app.js", "/favicon.svg"):
+            for path in ("/", "/app.css", "/app.js", "/voice.js", "/favicon.svg"):
                 with urllib.request.urlopen(
                     f"http://127.0.0.1:{gateway.port}{path}", timeout=10
                 ) as r:

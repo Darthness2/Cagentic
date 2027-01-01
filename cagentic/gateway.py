@@ -85,6 +85,7 @@ from . import (
     tailnet,
     tuning,
     versions,
+    voice,
     web,
     when,
 )
@@ -495,6 +496,7 @@ class _Chat:
         self.name_tries = 0
         # The name it got while only something short was said, which a longer message may change.
         self.named_early = ""
+        self.spoken = False  # the message being answered was said aloud: see voice.py
 
     @property
     def id(self) -> str:
@@ -1189,6 +1191,8 @@ class Gateway:
             closes="Cagentic",
         )
         self.pulls.recall()
+        self.voice = voice.Voice()
+        self.voice.files.clean_up()
         self.model_memory = model_memory.ModelMemory(
             self._ollama_client,
             make_room=lambda hold, turn: self._make_room("ollama", hold, turn),
@@ -1406,6 +1410,7 @@ class Gateway:
             _log.warning("could not advertise the gateway over mDNS", exc_info=True)
 
     def stop(self) -> None:
+        self.voice.close()
         background.close_all()  # before the errands: a helper is one, and has its own way to end
         self._ahead.stop()
         self._stop_learning()
@@ -2467,7 +2472,7 @@ class Gateway:
         """
         # A restart would kill a model download mid-stream. Ollama keeps the
         # layers, but the user would see their progress bar silently vanish.
-        if self.pulls.active() or self.big_pulls.active():
+        if self.pulls.active() or self.big_pulls.active() or self.voice.files.running():
             return True
         return self._answering() or bool(background.running())
 
@@ -3492,7 +3497,7 @@ class Gateway:
         engine, client, spec = chat.engine, chat.engine.client, self._spec_of(chat.engine)
         model = engine.model
         chat.unnamed = words
-        if spec in self._slow_to_name:
+        if spec in self._slow_to_name or chat.spoken:  # a pause in a conversation is long
             return
         # An attachment by its name. Its whole path ended up in the sidebar.
         said = [
@@ -4736,6 +4741,9 @@ class Gateway:
         night's work used to go that way without a word.
         """
         rows = [*self.pulls.unfinished(), *self.big_pulls.unfinished()]
+        if not rows and self.voice.files.running():
+            lost = "If you quit now, what has arrived is deleted."
+            return f"Voice chat is still downloading. {lost}"
         if not rows:
             return ""
         if not any(p["completed"] for p in rows):
@@ -6766,6 +6774,7 @@ class Gateway:
         emit,
         chat: _Chat | None = None,
         panels: bool | None = None,
+        spoken: bool = False,
     ) -> None:
         """One message and its reply. A caller that names the *chat* holds its lock."""
         if chat is None:
@@ -6775,6 +6784,7 @@ class Gateway:
                 return
         with self._freed_if_it_fails(chat):
             self._catch_up(chat)
+        chat.spoken = spoken
         self._reply_in(chat, message, emit, panels)
 
     @staticmethod
@@ -6820,6 +6830,7 @@ class Gateway:
                 # The lock is given back whatever happens: without that, every message was refused
                 # as "still working on the previous message" until the app was started again.
                 _log.warning("failed to finish a turn", exc_info=True)
+            chat.spoken = False
             chat.lock.release()
             self._let_go(chat)
             self.model_memory.reply_over()
@@ -7106,7 +7117,10 @@ class Gateway:
                 # Refresh the user's live goals/calendar context before every turn.
                 self._rebuild_suffix(chat)
                 with self._chat_settings_applied(chat, panels=panels):
-                    for ev in engine.submit_message(message, display_prompt=message):
+                    # Nobody wants to sit in silence while a model thinks, so it doesn't.
+                    how: dict[str, Any] = {"think": False} if chat.spoken else {}
+                    asked_of_it = f"{message}\n\n{voice.SPOKEN}" if chat.spoken else message
+                    for ev in engine.submit_message(asked_of_it, display_prompt=message, **how):
                         record.note(ev.kind, ev.data)
                         # With "user" the message has joined the chat, unless a hook refused it.
                         asked = ev.kind == "user" and "id" in ev.data
@@ -7995,6 +8009,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_phone_page()
             elif path == "/pair.js":
                 self._send(_PAIR_JS.encode("utf-8"), "application/javascript; charset=utf-8")
+            elif path in _VOICE_JS:
+                self._send(_VOICE_JS[path].encode("utf-8"), "application/javascript; charset=utf-8")
             elif path == "/app-icon.png":
                 self._send(_app_icon(), "image/png")
             elif path == "/":
@@ -8037,6 +8053,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(self._gw().get_settings())
         elif path == "/api/connections":
             self._json(self._gw().connections())
+        elif path == "/api/voice":
+            self._json(self._gw().voice.status())
         elif path == "/api/tuning":
             self._json(self._gw().tuning_status())
         elif path == "/api/chat/events":
@@ -8119,6 +8137,42 @@ class _Handler(BaseHTTPRequestHandler):
         else:
             self._send(b"There is no such page.", "text/plain; charset=utf-8", status=404)
 
+    def _post_voice(self, what: str, ears_and_mouth: voice.Voice) -> None:
+        if what == "hear":
+            # The sound as it is. As JSON it was three times as long, ten times a second.
+            if self._unread > self._MAX_JSON_BODY:
+                raise _Refused(413, TOO_LONG)
+            asked = parse_qs(urlparse(self.path).query)
+            page, afresh = (asked.get("page") or [""])[0], bool(asked.get("afresh"))
+            samples = self._read(self._unread) if self._unread else b""
+            self._json(ears_and_mouth.hear(page, samples, afresh))
+            return
+        b = self._body()
+        page = str(b.get("page") or "")
+        if what == "say":
+            speed = b.get("speed")
+            rate, samples = ears_and_mouth.say(
+                str(b.get("text") or ""),
+                str(b.get("voice") or ""),
+                float(speed) if isinstance(speed, (int, float)) else 1.0,
+                str(b.get("lang") or ""),
+            )
+            self._send(samples, "application/octet-stream", extra_headers={"X-Rate": str(rate)})
+            return
+        if what == "start":
+            ears_and_mouth.start(page, b.get("speaks") is not False)
+        elif what == "stop":
+            ears_and_mouth.stop(page or "-")
+        elif what == "download":
+            ears_and_mouth.files.start()
+        elif what == "cancel":
+            ears_and_mouth.files.cancel()
+        elif what == "remove":
+            ears_and_mouth.remove()
+        else:
+            raise _Refused(404, NO_SUCH_ROUTE)
+        self._json(ears_and_mouth.status())
+
     def _post(self) -> None:
         path = self.path.split("?")[0]
         # Pairing is the single route that cannot carry the token, because
@@ -8153,6 +8207,12 @@ class _Handler(BaseHTTPRequestHandler):
             self._deny()
             return
         gw = self._gw()
+        if path.startswith("/api/voice/"):
+            try:
+                self._post_voice(path.removeprefix("/api/voice/"), gw.voice)
+            except voice.VoiceError as exc:
+                raise _Refused(409, str(exc)) from exc
+            return
         if path == "/api/pair/open":
             self._json(gw.begin_pairing())
             return
@@ -8228,10 +8288,11 @@ class _Handler(BaseHTTPRequestHandler):
             # exist. Absent means "can render them", so existing clients are unaffected.
             raw_panels = b.get("panels")
             panels = raw_panels if isinstance(raw_panels, bool) else None
+            spoken = b.get("spoken") is True
             if chat is None:
-                self._stream_session(session_id, message, panels, name)
+                self._stream_session(session_id, message, panels, name, spoken)
             else:
-                self._stream_chat(message, chat, panels, name)
+                self._stream_chat(message, chat, panels, name, spoken)
             return
         if path == "/api/chat/edit":
             b = self._body()
@@ -8635,6 +8696,7 @@ class _Handler(BaseHTTPRequestHandler):
         chat: _Chat,
         panels: bool | None = None,
         name: str = "",
+        spoken: bool = False,
     ) -> None:
         """Answer a message in a chat whose lock is taken; it is given back in every case."""
         gw = self._gw()
@@ -8643,18 +8705,23 @@ class _Handler(BaseHTTPRequestHandler):
             self._refuse_message("empty message")
             return
         reply = Reply(chat.id, message, name)
-        gw._write_reply(reply, lambda emit: gw.run_turn(message, emit, chat, panels))
+        gw._write_reply(reply, lambda emit: gw.run_turn(message, emit, chat, panels, spoken))
         self._follow(reply)
 
     def _stream_session(
-        self, session_id: str, message: str, panels: bool | None = None, name: str = ""
+        self,
+        session_id: str,
+        message: str,
+        panels: bool | None = None,
+        name: str = "",
+        spoken: bool = False,
     ) -> None:
         """Answer a message of a client that says which chat it is for (a phone)."""
         chat, why = self._gw()._chat_for(session_id)
         if chat is None:
             self._refuse_message(why)
             return
-        self._stream_chat(message, chat, panels, name)
+        self._stream_chat(message, chat, panels, name, spoken)
 
     def _stream_chat_edit(
         self, index: int, message: str, chat: _Chat, message_id: str = "", name: str = ""
@@ -8688,7 +8755,9 @@ _CSS = _asset_text("app.css")
 _JS = _asset_text("app.js")
 _PAIR_HTML = _asset_text("pair.html")
 _PAIR_JS = _asset_text("pair.js")
-_PAGE = ("/", "/app.css", "/app.js", "/pair.js", "/app-icon.png")
+# Voice chat, and the part of it that runs on the browser's own thread for sound.
+_VOICE_JS = {f"/{name}": _asset_text(name) for name in ("voice.js", "voice-mic.js")}
+_PAGE = ("/", "/app.css", "/app.js", "/pair.js", "/app-icon.png", *_VOICE_JS)
 
 
 @functools.lru_cache(maxsize=1)
