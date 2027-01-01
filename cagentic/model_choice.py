@@ -127,20 +127,27 @@ class _Here:
         "unloading": "being unloaded",
         "error": "couldn't be loaded",
     }
-    FIT = {"slow": "runs slowly", "no": "too big for this computer"}
 
     def __init__(self, cfg: dict) -> None:
         self._inside = terminal_models.engines(cfg).in_memory()
         self._machine, self._context = terminal_models.this_computer(cfg)
 
     def notes(self, spec: str, family: str = "", size: int = 0) -> tuple[str, ...]:
-        """*size* 0 is for one this computer doesn't size: a cloud model, or Magnitude's."""
+        """*size* 0 is for one this computer doesn't size, a cloud model."""
         fit, note = hardware.verdict(
             self._machine, size, name=spec, architecture=family, context=self._context
         ).values()
-        words = self.FIT.get(fit)
+        words = local_models.fit_words(fit, False)
         if fit == "no" and note.startswith("With a context length"):
             words = "too big with your context length"
+        return self._said(words, spec)
+
+    def magnitudes(self, row: dict) -> tuple[str, ...]:
+        """The same for one of Magnitude's, which also says that it is."""
+        fit = local_models.fit_installed(row, self._machine, self._context)["fit"]
+        return self._said(local_models.fit_words(fit, True), row["name"])
+
+    def _said(self, words: str, spec: str) -> tuple[str, ...]:
         said = (words, self.MEMORY.get(self._inside.get(model_key(spec), "")))
         return tuple(filter(None, said))
 
@@ -169,7 +176,7 @@ def _magnitudes(rows: list[dict], here: _Here) -> list[Model]:
             m["quant"],
             m["size"],
             cant=m["unsupported"],
-            notes=here.notes(m["name"]),
+            notes=here.magnitudes(m),
         )
         for m in rows
     ]
@@ -561,6 +568,12 @@ def _cloud_model(provider: str, name: str, cfg: dict, *, look: bool = True) -> M
 # ------------------------------------------------------------------------ choosing ----
 
 
+def _engine_note(pick: dict) -> str:
+    """That Magnitude runs a suggestion; for the others it goes without saying how they do."""
+    big = local_models.is_big(pick["model"])
+    return local_models.fit_words(pick["fit"], True) if big else ""
+
+
 def _suggested(cfg: dict) -> list[Model]:
     """What the app's "For this PC" page suggests: `Gateway.model_recommendations`."""
     with terminal_models.busy("looking at this computer"):
@@ -580,6 +593,7 @@ def _suggested(cfg: dict) -> list[Model]:
             p.get("title") or p["model"],
             f"about {size_text(p['size'])} · {p['why']}",
             group=title,
+            notes=tuple(filter(None, [_engine_note(p)])),
         )
         for p in picks
     ]
@@ -599,6 +613,7 @@ def _found(typed: str, cfg: dict) -> list[Model]:
             repos = model_hub.find(typed, here=lambda: here)["results"]
         except model_hub.HubError as exc:
             trouble = str(exc)
+        local_models.name_engine(repos, machine, context)
         repos = [r for r in repos if not r["cannot_chat"] and r["fit"] not in ("no", "none")]
         cannot_run = _kinds_ollama_cannot_run(repos[:6], cfg)
     if trouble:
@@ -613,13 +628,14 @@ def _found(typed: str, cfg: dict) -> list[Model]:
         size = size or next(iter(row["about"]))
         spec = f"{row['name']}:{size}" if size else row["name"]
         facts = " · ".join(filter(None, [f"about {size_text(row['about'][size])}", desc]))
-        notes = tuple(filter(None, [_Here.FIT.get(row["fits"][size])]))
+        notes = tuple(filter(None, [local_models.fit_words(row["fits"][size], False)]))
         found.append(Model(spec, spec, facts, group="Ollama's library", notes=notes))
     for repo in repos[: 3 if its else 6]:
         spec, by = f"hf.co/{repo['id']}", repo["author"]
         facts = f"{by} · {repo['downloads']:,} downloads"
         cannot = repo.get("architecture") in cannot_run
-        notes = tuple(filter(None, ["can't run yet" if cannot else _Here.FIT.get(repo["fit"])]))
+        runs = local_models.fit_words(repo["fit"], repo["big"])
+        notes = tuple(filter(None, ["can't run yet" if cannot else runs]))
         found.append(Model(spec, display_name(spec, ()), facts, group="Hugging Face", notes=notes))
     return found
 

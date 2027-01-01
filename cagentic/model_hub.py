@@ -1122,7 +1122,8 @@ def _judged(rows: list[dict], here: Here) -> list[dict]:
     of that size comes to it, or where the files have been listed already (see `Listings`): then it
     is what the page of the model will say. `unsupported` is why it can't run.
     `fit_guess` is how a decent copy of it probably does, which is only good for an order, and
-    `fit_doubt` whether the files could still turn out to be too big.
+    `fit_doubt` whether the files could still turn out to be too big. `fit_size` is how large the
+    file is that `fit` speaks of, in bytes.
     """
     keys = [_model_key(row) for row in rows]
     weights = [row["weight"]() for row in rows]
@@ -1144,7 +1145,8 @@ def _judged(rows: list[dict], here: Here) -> list[dict]:
         why = here.cannot_run(kind, row["id"]) if kind and row["context_length"] else ""
         # What is too big stays that, also when an update of Ollama brings support for its kind.
         fit, note = "unknown", why
-        verdict = hardware.verdict(here.hw, _smallest.get(row["id"]) or least, **model)
+        measured = _smallest.get(row["id"]) or least
+        verdict = hardware.verdict(here.hw, measured, **model)
         if verdict["fit"] == "no":
             fit, note = "no", re.sub(r"(?<=eeds )about", "at least", verdict["fit_note"])
         if _smallest.get(row["id"]) == 0:
@@ -1167,7 +1169,14 @@ def _judged(rows: list[dict], here: Here) -> list[dict]:
             odd = here.cannot_run(kind, row["id"]) if part else ""
             if told.get("fit") in ("good", "slow") and not odd:
                 fit, note = told["fit"], told["fit_note"]
-        marks = {"fit": fit, "fit_note": note, "unsupported": why, "fit_guess": guess}
+                measured = int(told.get("size") or size)
+        marks = {
+            "fit_size": measured,
+            "fit": fit,
+            "fit_note": note,
+            "unsupported": why,
+            "fit_guess": guess,
+        }
         judged.append({**row, **marks, "fit_doubt": doubt})
     return judged
 
