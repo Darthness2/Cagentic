@@ -627,6 +627,10 @@
                   <div class="st-label"><label for="tn-use_mmap">Memory-map the model file</label><small>On starts faster. Off can help when memory is tight or the disk is slow.</small></div>
                   <select id="tn-use_mmap" class="st-select short" data-tune="use_mmap"><option value="">Automatic</option><option value="true">On</option><option value="false">Off</option></select>
                 </div>
+                <div class="st-row">
+                  <div class="st-label"><label for="tn-pictures_on_demand">Load the picture part only when needed</label><small>Models that see pictures keep a part for that in memory, often 1 to 4 GB. On leaves it out until a chat has a picture. Then the model is loaded again with it, so that reply starts later.</small></div>
+                  <label class="toggle"><input id="tn-pictures_on_demand" type="checkbox" data-tune="pictures_on_demand" /><span></span></label>
+                </div>
               </div>
               <div class="st-section-head"><h4>Word choice</h4></div>
               <div class="st-group">
