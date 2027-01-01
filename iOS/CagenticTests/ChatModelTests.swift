@@ -124,4 +124,35 @@ struct ChatModelTests {
         #expect(chat.transcript.turns[0].answer.hasPrefix("Done."))
         #expect(!chat.isNew)
     }
+
+    @Test func aNewChatStaysTheSameOnceSomethingWasSaid() async {
+        let home = Home(line: DemoLine(pace: 0))
+        let chat = home.newChat()
+        #expect(chat.model.isEmpty)
+        await home.refresh()
+        #expect(chat.model == DemoLine.model)
+        chat.say(DemoLine.ideas[0])
+        #expect(home.chat(chat.id) === chat)
+        #expect(home.newChat() !== chat)
+        await until { !chat.transcript.isAnswering }
+        #expect(chat.model == DemoLine.model)
+    }
+
+    @Test func nothingGoesToACompanyUnasked() async {
+        let line = ScriptedLine([])
+        let (home, chat) = chat(on: line)
+        chat.model = "anthropic:claude"
+        chat.draft = "secret"
+        chat.send()
+        chat.asking = nil  // Cancel
+        chat.say("a button in a card")
+        #expect(chat.asking?.company == "Anthropic")
+        #expect(chat.draft == "secret")
+        #expect(chat.transcript.turns.isEmpty)
+        #expect(await line.asked.isEmpty)
+        home.agreed = ["Anthropic"]
+        chat.asking?.goOn()
+        #expect(chat.transcript.turns.count == 1)
+        chat.leave()
+    }
 }

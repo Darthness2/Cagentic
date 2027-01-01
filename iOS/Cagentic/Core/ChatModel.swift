@@ -7,7 +7,14 @@ final class ChatModel: Identifiable {
     nonisolated let id: String
     @ObservationIgnored unowned let home: Home
     var transcript = Transcript()
-    var model: String
+    /// What answers here. A chat that began on this phone goes by the default until one is chosen,
+    /// which may be known only after the chat is on the screen.
+    var model: String {
+        get { chosen.isEmpty && beganHere ? home.defaultModel : chosen }
+        set { chosen = newValue }
+    }
+    private var chosen = ""
+    @ObservationIgnored private let beganHere: Bool
     var draft = ""
     var files: [Attachment] = []
     private(set) var isNew: Bool
@@ -28,7 +35,7 @@ final class ChatModel: Identifiable {
         self.isNew = isNew
         self.patience = patience
         hasLoaded = isNew
-        model = isNew ? home.defaultModel : ""
+        beganHere = isNew
     }
 
     var canSend: Bool {
@@ -75,15 +82,32 @@ final class ChatModel: Identifiable {
 
     // MARK: - Sending
 
+    /// A company that would get this message, and that the person hasn't agreed to yet.
+    struct Asking { var company: String; var goOn: () -> Void }
+    var asking: Asking?
+
+    /// Every way a message goes out passes here: typed, edited, answered again or a button in a card.
+    private func once(agreed work: @escaping () -> Void) {
+        if let company = Model.company(model), !home.agreed.contains(company) {
+            asking = Asking(company: company, goOn: work)
+        } else {
+            work()
+        }
+    }
+
     func send() {
         guard canSend else { return }
-        say(draft.trimmingCharacters(in: .whitespacesAndNewlines), with: files)
-        draft = ""
-        files = []
+        once { [self] in
+            put(draft.trimmingCharacters(in: .whitespacesAndNewlines), files)
+            draft = ""
+            files = []
+        }
     }
 
     /// A message that isn't typed: a button in a card, an idea in a new chat.
-    func say(_ text: String, with files: [Attachment] = []) {
+    func say(_ text: String) { once { [self] in put(text, []) } }
+
+    private func put(_ text: String, _ files: [Attachment]) {
         guard !transcript.isAnswering else { return }
         let reply = UUID().uuidString.lowercased()
         let message = ([text] + [files.map(\.mention).joined(separator: " ")]).filter { !$0.isEmpty }
@@ -101,7 +125,9 @@ final class ChatModel: Identifiable {
         }
     }
 
-    func edit(_ turn: Turn, to text: String) {
+    func edit(_ turn: Turn, to text: String) { once { [self] in replace(turn, text) } }
+
+    private func replace(_ turn: Turn, _ text: String) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || !turn.attachments.isEmpty else { return }
         let before = transcript

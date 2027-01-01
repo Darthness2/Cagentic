@@ -51,7 +51,9 @@ final class AppModel {
             return
         }
         current = computer
-        home = Home(line: SecureLine(computer, token: token))
+        let home = Home(line: SecureLine(computer, token: token))
+        home.agreed = agreed
+        self.home = home
         store.set(computer.id, forKey: "current")
         store.set(false, forKey: "demo")
     }
@@ -107,6 +109,7 @@ final class AppModel {
 
     func agree(to company: String) {
         agreed.insert(company)
+        home?.agreed = agreed
         store.set(agreed.sorted(), forKey: "agreed")
     }
 

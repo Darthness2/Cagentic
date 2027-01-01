@@ -5,14 +5,12 @@ import UniformTypeIdentifiers
 struct Composer: View {
     @Bindable var chat: ChatModel
     var sent: () -> Void
-    @Environment(AppModel.self) private var app
     @FocusState private var focused: Bool
     @State private var photos: [PhotosPickerItem] = []
     @State private var picksPhotos = false
     @State private var picksFiles = false
     @State private var takesPhoto = false
     @State private var uploading = 0
-    @State private var asksAbout: String?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -62,20 +60,10 @@ struct Composer: View {
             }
             .ignoresSafeArea()
         }
-        .alert("Send this to \(asksAbout ?? "")?", isPresented: Binding(get: { asksAbout != nil }, set: { if !$0 { asksAbout = nil } }), presenting: asksAbout) { company in
-            Button("Send to \(company)") { app.agree(to: company); send() }
-            Button("Cancel", role: .cancel) {}
-        } message: { company in
-            Text("This model runs at \(company), not on your computer. Your messages in this chat and the files you add go there, under your own account with them. You are asked once.")
-        }
     }
 
     private func send() {
         guard chat.canSend else { return }
-        if let company = Model.company(chat.model), !app.agreed.contains(company) {
-            asksAbout = company
-            return
-        }
         chat.send()
         focused = false
         sent()

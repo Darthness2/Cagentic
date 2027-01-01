@@ -19,6 +19,12 @@ final class AppTests: XCTestCase {
         app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", words)).firstMatch
     }
 
+    /// What was on the screen when it went wrong.
+    override func record(_ issue: XCTIssue) {
+        MainActor.assumeIsolated { shot("failed-" + (name.split(separator: " ").last.map { $0.dropLast() }.map(String.init) ?? "")) }
+        super.record(issue)
+    }
+
     /// Written to a folder on the Mac; the workflow passes it on.
     @MainActor private func shot(_ name: String) {
         guard let folder = ProcessInfo.processInfo.environment["CAGENTIC_SHOTS"], folder.hasPrefix("/") else { return }

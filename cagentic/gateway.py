@@ -486,6 +486,9 @@ class _PhoneAppServer(_GatewayHTTPServer):
         secure.settimeout(None)
         try:
             super().finish_request(secure, client_address)
+        except OSError as exc:
+            # The app asks at every address at once and hangs up where it wasn't needed.
+            _log.info("a caller was gone again: %s", exc)
         finally:
             with contextlib.suppress(OSError):
                 secure.close()

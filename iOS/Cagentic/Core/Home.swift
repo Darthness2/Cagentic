@@ -15,6 +15,8 @@ final class Home {
     private(set) var models = ModelList()
     private(set) var memory = Memory()
     private(set) var version = ""
+    /// Companies the person has agreed to send messages to (`AppModel` keeps them).
+    var agreed: Set<String> = []
     /// What a new chat starts with.
     var defaultModel = ""
     var effort = "medium"

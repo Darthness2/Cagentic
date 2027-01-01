@@ -3,7 +3,7 @@ import SwiftUI
 struct ChatView: View {
     @Bindable var chat: ChatModel
     var leave: () -> Void
-    @Environment(\.scenePhase) private var phase
+    @Environment(AppModel.self) private var app
     @State private var position = ScrollPosition(edge: .bottom)
     /// Stays with the end of the reply until somebody scrolls away from it.
     @State private var follows = true
@@ -12,6 +12,8 @@ struct ChatView: View {
     @State private var title = ""
     @State private var deleting = false
     @State private var editing: Turn?
+    /// Sent once the sheet is gone, since sending may ask something and two can't be on top at once.
+    @State private var edited: (turn: Turn, text: String)?
 
     private var home: Home { chat.home }
 
@@ -29,7 +31,10 @@ struct ChatView: View {
             }
             .onChange(of: chat.isGone) { _, gone in if gone { leave() } }
             .sheet(isPresented: $showsModels) { ModelSheet(chat: chat) }
-            .sheet(item: $editing) { turn in EditView(chat: chat, turn: turn) }
+            .sheet(item: $editing) {
+                if let edited { chat.edit(edited.turn, to: edited.text) }
+                edited = nil
+            } content: { turn in EditView(chat: chat, turn: turn) { edited = (turn, $0) } }
             .alert("Rename chat", isPresented: $renaming) {
                 TextField("Name", text: $title)
                 Button("Rename") { run { try await home.rename(chat.id, to: title) } }
@@ -40,6 +45,15 @@ struct ChatView: View {
                     run { try await home.delete(chat.id); leave() }
                 }
             } message: { Text("It is deleted on your computer too. This can’t be undone.") }
+            .alert(
+                "Send this to \(chat.asking?.company ?? "")?",
+                isPresented: Binding(get: { chat.asking != nil }, set: { if !$0 { chat.asking = nil } }), presenting: chat.asking
+            ) { asking in
+                Button("Send to \(asking.company)") { app.agree(to: asking.company); asking.goOn() }
+                Button("Cancel", role: .cancel) {}
+            } message: { asking in
+                Text("This model runs at \(asking.company), not on your computer. Your messages in this chat and the files you add go there, under your own account with them. You are asked once.")
+            }
             .problem($chat.problem)
             .sensoryFeedback(.impact(weight: .light), trigger: chat.transcript.isAnswering) { was, now in was && !now }
             .sensoryFeedback(.warning, trigger: chat.transcript.approval?.id) { _, now in now != nil }
@@ -230,6 +244,7 @@ private struct NewChat: View {
 private struct EditView: View {
     let chat: ChatModel
     let turn: Turn
+    var send: (String) -> Void
     @State private var text = ""
     @FocusState private var focused: Bool
     @Environment(\.dismiss) private var dismiss
@@ -249,7 +264,7 @@ private struct EditView: View {
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) { Button("Cancel", systemImage: "xmark") { dismiss() } }
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("Send", systemImage: "arrow.up") { chat.edit(turn, to: text); dismiss() }
+                        Button("Send", systemImage: "arrow.up") { send(text); dismiss() }
                             .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || chat.transcript.isAnswering)
                     }
                 }

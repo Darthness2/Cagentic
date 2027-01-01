@@ -19,12 +19,12 @@ struct ChatsView: View {
             list
                 .navigationTitle("Chats")
                 .navigationDestination(for: String.self) { id in
-                    ChatView(chat: id.isEmpty ? home.newChat() : home.chat(id)) { path = [] }
+                    ChatView(chat: home.chat(id)) { path = [] }
                 }
                 .searchable(text: $words, prompt: "Search chats")
                 .toolbar { bar }
         }
-        .onAppear { if path.isEmpty, home.chats.isEmpty { path = [""] } }
+        .onAppear { if path.isEmpty, home.chats.isEmpty { path = [home.newChat().id] } }
         .task(id: phase) {
             guard phase == .active else { return }
             await home.refresh()
@@ -165,7 +165,7 @@ struct ChatsView: View {
         DefaultToolbarItem(kind: .search, placement: .bottomBar)
         ToolbarSpacer(.flexible, placement: .bottomBar)
         ToolbarItem(placement: .bottomBar) {
-            Button("New chat", systemImage: "square.and.pencil") { path = [""] }
+            Button("New chat", systemImage: "square.and.pencil") { path = [home.newChat().id] }
         }
     }
 }
