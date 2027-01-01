@@ -1,0 +1,70 @@
+name: Image engine probe
+on:
+  push:
+    branches: [claude/project-thread-krcg9s]
+    paths: [.github/workflows/image-probe.yml]
+permissions:
+  contents: read
+jobs:
+  assets:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api repos/leejet/stable-diffusion.cpp/releases/tags/master-1307-0a45f1e --jq '.assets[]|[.name,.size,.digest]|@tsv'
+  draw:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-latest, want: win-cuda12}
+          - {os: windows-latest, want: win-vulkan}
+          - {os: macos-latest, want: Darwin}
+          - {os: ubuntu-24.04, want: x86_64-vulkan}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - name: Fetch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p eng w && cd w
+          gh release download master-1307-0a45f1e -R leejet/stable-diffusion.cpp -p "*${{ matrix.want }}*.zip"
+          ls -la
+          cd ..
+          python -c "import zipfile,glob;[(print(i.filename,i.file_size,oct(i.external_attr>>16))) for f in glob.glob('w/*.zip') for z in [zipfile.ZipFile(f)] for i in z.infolist()];[zipfile.ZipFile(f).extractall('eng') for f in glob.glob('w/*.zip')]"
+          rm -r w
+          chmod +x eng/sd-cli* || true
+          HF=https://huggingface.co
+          curl -sSLfo d.gguf $HF/leejet/FLUX.2-klein-4B-GGUF/resolve/3b1f5a9dc3abb32238b053aeb3d823c30afdacbd/flux-2-klein-4b-Q4_0.gguf
+          curl -sSLfo l.gguf $HF/unsloth/Qwen3-4B-GGUF/resolve/22c9fc8a8c7700b76a1789366280a6a5a1ad1120/Qwen3-4B-Q4_K_M.gguf
+          curl -sSLfo v.safetensors $HF/Comfy-Org/Flux-2-Klein-4B/resolve/5b3abca5c0dc1ecd4eaf3340868d09063fc1c965/split_files/vae/flux2-vae.safetensors
+          ls -la
+      - name: Draw
+        shell: bash
+        run: |
+          cat > go.py <<'P'
+          import os, subprocess, sys, time
+          exe = os.path.abspath("eng/sd-cli" + (".exe" if os.name == "nt" else ""))
+          def go(*a):
+              t = time.time()
+              p = subprocess.Popen([exe, *a], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+              last = 0
+              while True:
+                  b = os.read(p.stdout.fileno(), 65536)
+                  if not b: break
+                  print(f"{time.time()-t:7.1f}", repr(b)[:1500], flush=True)
+              print("EXIT", p.wait(), f"{time.time()-t:.0f}s", flush=True)
+          go("--version"); go("--list-devices")
+          m = ["--diffusion-model", "d.gguf", "--llm", "l.gguf", "--vae", "v.safetensors", "--cfg-scale", "1", "--steps", "4", "-W", "256", "-H", "256", "--seed", "7"]
+          os.makedirs("out", exist_ok=True)
+          go(*m, "-p", "a red fox in the snow, photo, a sign that says Ağaç", "-o", "out/fox.png")
+          go(*m, "-p", "make the fox blue", "-r", "out/fox.png", "-o", "out/blue.png")
+          P
+          python go.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "draw-${{ matrix.want }}", path: out}
