@@ -632,8 +632,9 @@ before when only one of them did.
   installs it. Set `CAGENTIC_E2E_CHROMIUM` to reuse a local Chromium binary.
 - `tests/real/drive.py` uses the app with a real Ollama and a real Magnitude: installs, downloads,
   cancels, loads, chats, deletes, quits. The workflow "Real engines" runs it on GitHub's Windows and
-  Mac machines, by hand or when the drive itself was changed. It downloads a few GB. Run it after a
-  change to how an engine is found, started or cleaned up after; the stand-ins can't show that.
+  Mac machines, when a pull request gets the label `real-engines` or the drive itself was changed. It
+  downloads a few GB. Run it after a change to how an engine is found, started or cleaned up after;
+  the stand-ins can't show that.
 - `tests/test_polish.py` and the gateway command-matrix tests exist to catch
   half-finished features (a command in one catalog but not the other). If one of
   them fails, the fix is almost never to edit the test.
