@@ -11,6 +11,7 @@ From that one process it serves:
 - the Chrome extension's side panel, which frames the same page;
 - the person's own phone in a browser over Tailscale, opt-in (``gateway.tailscale``,
   Settings > Devices, `tailnet.py`), paired with a short code;
+- the iPhone app, opt-in (``gateway.phone_app``), over TLS and paired with a QR code (`phone_app.py`);
 - phones and other devices on the LAN, opt-in (``gateway.lan``), found over
   mDNS (`discovery.py`) and paired the same way (``/token``). Paused, see LAN_PAUSED.
 
@@ -39,6 +40,7 @@ import secrets
 import select
 import shutil
 import socket
+import ssl
 import threading
 import time
 import unicodedata
@@ -73,9 +75,11 @@ from . import (
     ollama_support,
     paired_devices,
     permissions,
+    phone_app,
     plans,
     proactive,
     projects,
+    qr,
     reasoning,
     reminders,
     routines,
@@ -454,6 +458,37 @@ class _GatewayHTTPServer(loopback.Server):
     # waited a whole second, and Windows turns away what doesn't fit.
     request_queue_size = 128
     on_tailnet = False  # the second one, for the person's phone (see tailnet.Door)
+    for_phone_app = False  # the third, for the iPhone app (see phone_app.Door)
+
+
+class _PhoneAppServer(_GatewayHTTPServer):
+    """The same gateway for the iPhone app, behind TLS."""
+
+    for_phone_app = True
+    _PATIENCE = 10.0  # seconds for a caller to get through the beginning of an encrypted connection
+
+    def __init__(self, port: int, tls: ssl.SSLContext) -> None:
+        self._tls = tls
+        super().__init__(("0.0.0.0", port), _Handler)
+
+    def verify_request(self, _request: Any, client_address: Any) -> bool:
+        return phone_app.may_call(str(client_address[0]))
+
+    def finish_request(self, request: Any, client_address: Any) -> None:
+        # On the thread of this connection: done where connections are accepted, one caller that
+        # says nothing would keep all others out.
+        request.settimeout(self._PATIENCE)
+        try:
+            secure = self._tls.wrap_socket(request, server_side=True)
+        except OSError as exc:  # a scanner, or an app that expects another certificate
+            _log.info("no encrypted connection with a caller: %s", exc)
+            return
+        secure.settimeout(None)
+        try:
+            super().finish_request(secure, client_address)
+        finally:
+            with contextlib.suppress(OSError):
+                secure.close()
 
 
 class _Chat:
@@ -553,7 +588,16 @@ class _Stream:
         connection = self._handler.connection
         try:
             readable, _, _ = select.select([connection], [], [], 0)
-            return bool(readable) and not connection.recv(1, socket.MSG_PEEK)
+            if not readable or not isinstance(connection, ssl.SSLSocket):
+                return bool(readable) and not connection.recv(1, socket.MSG_PEEK)
+            # Encrypted, something can arrive that isn't for us, and there is no looking ahead.
+            connection.settimeout(0)
+            try:
+                return not connection.recv(1)
+            except ssl.SSLWantReadError:
+                return False
+            finally:
+                connection.settimeout(None)
         except OSError:
             return True
         except ValueError:  # select() takes no more than so many connections
@@ -1123,6 +1167,8 @@ class Gateway:
             self._listen_on_tailnet, lambda address: tailnet.leads_here(address, self.port)
         )
 
+        self.phone_app = phone_app.Door(self._listen_for_phone_app)
+
         # Websites allowed to ask "is Cagentic running here?" (GET /api/presence)
         # from a visitor's browser — the cagentic.vercel.app page uses it to hand a
         # visitor who already has Cagentic straight to this local UI. They get
@@ -1370,7 +1416,16 @@ class Gateway:
         self._start_advertising()
         if gw_cfg.get("tailscale") is True:
             self.tailnet.open()
+        if gw_cfg.get("phone_app") is True:
+            # Making the certificate and asking the network needn't hold up the window.
+            threading.Thread(target=self.phone_app.open, daemon=True).start()
         return True
+
+    def _listen_for_phone_app(self, port: int, tls: ssl.SSLContext) -> _GatewayHTTPServer:
+        server = _PhoneAppServer(port, tls)
+        server.gateway = self  # type: ignore[attr-defined]
+        server.daemon_threads = True
+        return server
 
     def _listen_on_tailnet(self, address: str) -> _GatewayHTTPServer:
         server = _GatewayHTTPServer((address, self.port), _Handler)
@@ -1418,6 +1473,7 @@ class Gateway:
         for pulls in (self.pulls, self.big_pulls):
             pulls.stop(0)
         self.tailnet.close()
+        self.phone_app.close()
         if self.advertiser is not None:
             try:
                 self.advertiser.stop()
@@ -4005,6 +4061,7 @@ class Gateway:
             "lan_active": self.lan,
             "lan_url": self.lan_url() if self.lan else "",
             "tailscale": self.tailnet.status(self.port),
+            "phone_app": self.phone_app.status(),
             "workspace": str(self.engine.state.workspace),
             # Where chats work that have no folder of their own, and its name for a sentence.
             "workspace_folder": str(self._default_workspace),
@@ -5249,10 +5306,14 @@ class Gateway:
             self._pair_expires_at = time.monotonic() + self.PAIR_WINDOW_SECONDS
             self._pair_attempts = 0
             self._pair_attempts_by_client = {}
+        name = self.advertised_name()
+        link = self.phone_app.link(name, code) if self.phone_app.port else ""
         return {
             "code": code,
             "expires_in": self.PAIR_WINDOW_SECONDS,
-            "name": self.advertised_name(),
+            "name": name,
+            "link": link,  # for the iPhone app, which reads it off the screen
+            "qr": qr.make(link) if link else [],
             "address": self.tailnet.status(self.port)["url"] or self.lan_url(),
             "lan": self.lan,
             "tailscale": bool(self.tailnet.address),
@@ -5575,6 +5636,14 @@ class Gateway:
                     self.tailnet.open(wait=True)
                 else:
                     self.tailnet.close()
+        if "phone_app" in data:
+            enabled = incoming_bool("phone_app")
+            if enabled is not None:
+                _config.set_value(cfg, "gateway.phone_app", enabled)
+                if enabled:
+                    self.phone_app.open()
+                else:
+                    self.phone_app.close()
         if "ollama_host" in data:
             error = self._update_ollama_host(data["ollama_host"])
             if error:
@@ -7708,9 +7777,15 @@ class _Handler(BaseHTTPRequestHandler):
         Whoever calls from there as "localhost" would be taken for the window of the app and be
         handed its key. And a connection that was kept open ends when the switch goes off.
         """
+        if self._is_phone_app():
+            return self.path.startswith("/api/")
         if not getattr(self.server, "on_tailnet", False):
             return True
         return tailnet.in_range(str(self.client_address[0])) and self._host_is_tailnet()
+
+    def _is_phone_app(self) -> bool:
+        """Whether this came in through the iPhone app's own listener."""
+        return bool(getattr(self.server, "for_phone_app", False))
 
     def _caller_is_here(self) -> bool:
         """Whether the connection comes from this computer itself."""
@@ -7738,6 +7813,11 @@ class _Handler(BaseHTTPRequestHandler):
     def _authorized(self) -> bool:
         """Gate every /api/* request against DNS-rebinding, cross-origin
         (CSRF), and the per-process secret token. Returns True if allowed."""
+        if self._is_phone_app():
+            # Its own key and nothing else. A browser, which alone says where it comes from, has no
+            # business here, and the gateway's own key never leaves this computer.
+            paired = paired_devices.token_is_paired(self.headers.get("X-Cagentic-Token") or "")
+            return paired and not self.headers.get("Origin")
         # In LAN mode (explicit opt-in) the Host header is the PC's LAN
         # address, so the loopback-Host check can't apply — the secret token
         # below is the gate. Loopback mode keeps the anti-rebinding check.
@@ -7813,6 +7893,13 @@ class _Handler(BaseHTTPRequestHandler):
         exactly, so the answer is never readable by a site that isn't listed.
         """
         gw = self._gw()
+        if self._is_phone_app():
+            if self._authorized():
+                version = __import__("cagentic").__version__
+                self._json({"app": "cagentic", "name": gw.advertised_name(), "version": version})
+            else:
+                self._deny()
+            return
         if self._host_is_tailnet() and not self.headers.get("Origin"):
             # Another computer of the person's, which offers this one to their phone. Whoever is in
             # the network can ask, so it hears no more than a name.
@@ -8128,8 +8215,10 @@ class _Handler(BaseHTTPRequestHandler):
         # check as everything else — a page in a browser must not be able to
         # walk codes on the user's behalf.
         if path == "/api/pair":
-            phone = self._host_is_tailnet()
-            if not self._origin_ok() or not (self._gw().lan or self._host_is_local() or phone):
+            app = self._is_phone_app()
+            phone = not app and self._host_is_tailnet()
+            known = app or self._gw().lan or self._host_is_local() or phone
+            if not known or (bool(self.headers.get("Origin")) if app else not self._origin_ok()):
                 self._deny()
                 return
             body = self._body()

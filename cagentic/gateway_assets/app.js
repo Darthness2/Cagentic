@@ -7188,8 +7188,12 @@ function stFill(){
   $('#stTailProblemRow').hidden=!tail.problem;
   $('#stTailProblem').textContent=tail.problem?tail.problem+' Cagentic looks again about once a minute.':'';
   $('#stTailAddressRow').hidden=!tail.url; $('#stTailAddress').textContent=tail.url||'';
-  $('#stPairGroup').hidden=IS_REMOTE||!(tail.url||s.lan_active);
-  if(!_stPairTimer) $('#stPairHint').textContent='Shows a one-time code to enter on the device.';
+  const app=s.phone_app||{};
+  check('setPhoneApp',app.on); $('#setPhoneApp').disabled=IS_REMOTE;
+  $('#stPhoneAppProblemRow').hidden=!app.problem; $('#stPhoneAppProblem').textContent=app.problem||'';
+  $('#stPairGroup').hidden=IS_REMOTE||!(tail.url||s.lan_active||app.ready);
+  $('#stPairBtn').textContent=app.ready?'Show QR code':'Show pairing code';
+  if(!_stPairTimer) $('#stPairHint').textContent=app.ready?'Shows a code for the iPhone app to scan. It works once.':'Shows a one-time code to enter on the device.';
   stLoadDevices(); stRenderPlanned();
   stRenderProviders(); stRenderToolGroups(); stRenderMemory(); tnFill(); stFoldNote();
 }
@@ -7856,6 +7860,11 @@ $('#stWorkspaceChange').onclick=async e=>{
 };
 $('#stOpenData').onclick=()=>{ const open=shellCall('open_data_folder'); if(open) open(); };
 $('#stOpenLogs').onclick=()=>{ const open=shellCall('open_logs'); if(open) open(); };
+// Always black on white, whatever the theme: some cameras don't read it the other way round.
+function qrSVG(rows){
+  const n=rows.length, d=rows.map((row,y)=>[...row.matchAll(/1+/g)].map(run=>'M'+(run.index+4)+' '+(y+4)+'h'+run[0].length+'v1h-'+run[0].length+'z').join('')).join('');
+  return '<svg viewBox="0 0 '+(n+8)+' '+(n+8)+'" role="img" aria-label="QR code for the iPhone app" shape-rendering="crispEdges"><path fill="#fff" d="M0 0h'+(n+8)+'v'+(n+8)+'H0z"/><path fill="#000" d="'+d+'"/></svg>';
+}
 // Pairing: a one-time code, shown with the time it has left.
 function stPairStop(){
   clearInterval(_stPairTimer); _stPairTimer=null;
@@ -7867,7 +7876,12 @@ $('#stPairBtn').onclick=async()=>{
     let left=+r.expires_in||120;
     $('#stPairCode').textContent=String(r.code||'').replace(/(\d{3})(\d{3})/,'$1 $2');
     $('#stPair').classList.remove('hidden'); $('#stPairBtn').classList.add('hidden');
-    $('#stPairHint').textContent=r.tailscale?'Open '+r.address+' on the device and enter the code.':'On the device, choose "'+(r.name||'this computer')+'" and enter the code.';
+    const typed=r.tailscale||r.lan, scanned=!!(r.qr&&r.qr.length);
+    const byHand=r.tailscale?'Open '+r.address+' on the device and enter the code.':'On the device, choose "'+(r.name||'this computer')+'" and enter the code.';
+    $('#stPairHint').textContent=scanned?'Scan this in the iPhone app.'+(typed?' In a browser: '+byHand.charAt(0).toLowerCase()+byHand.slice(1):''):byHand;
+    $('#stPairQr').hidden=!scanned; $('#stPairQr').innerHTML=scanned?qrSVG(r.qr):'';
+    $('#stPairCode').hidden=scanned&&!typed;
+    $('#stPairCopy').hidden=!scanned; $('#stPairCopy').onclick=()=>copyText(r.link).then(()=>toast('Copied. It works once, and for two minutes.'));
     const before=new Set((_devices||[]).map(d=>d.id));
     const tick=()=>{
       if(left%2) stLoadDevices().then(()=>{   // it worked: say so here, too, and put the used code away
@@ -8435,7 +8449,7 @@ const SEARCH_WORDS={
   'tg-shell':'terminal shell bash powershell', 'tg-browser':'extension websites', 'tg-github':'token', 'tg-mcp':'connect connectors', 'tg-life':'events appointments email mail mailbox google outlook',
   voice:'speech speak talk sound audio microphone mic dictation', prefVoiceOut:'speak talk sound voice', setVoice:'speaker language', lblRate:'faster slower voice', stVoiceTest:'voice test',
   notifications:'alerts alarm bell', setProactive:'calendar notifications alarm schedule', setDesktopNotifications:'alerts popups bell quiet mute reminders',
-  devices:'phone mobile tablet network tailscale vpn remote', setTailscale:'phone tablet remote vpn away anywhere', setLan:'phone wifi wlan', stPairBtn:'phone tablet connect', stDevicesRemoveAll:'phone tablet remove',
+  devices:'phone mobile tablet network tailscale vpn remote', setTailscale:'phone tablet remote vpn away anywhere', setPhoneApp:'iphone ios app phone wifi qr', setLan:'phone wifi wlan', stPairBtn:'phone tablet connect', stDevicesRemoveAll:'phone tablet remove',
   shortcuts:'keyboard keys hotkeys', data:'privacy backup files', stExport:'save download backup', stExportAll:'save download backup',
   stOpenData:'files where backup', stOpenLogs:'problem error debug', stDeleteAll:'clear remove history', stEraseAll:'delete clear remove reset wipe',
   about:'version update licence license help open source bug report feedback', 'cu-settings-text':'version upgrade',

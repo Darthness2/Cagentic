@@ -6,7 +6,7 @@ import pytest
 
 sync_api = pytest.importorskip("playwright.sync_api")
 
-from cagentic import tailnet  # noqa: E402
+from cagentic import phone_app, tailnet  # noqa: E402
 
 from .test_browser_smoke import send  # noqa: E402
 from .test_settings_page import gw, pg, until  # noqa: E402, F401
@@ -280,3 +280,16 @@ def test_a_chat_at_the_size_of_a_phone(phone):
     assert phone.evaluate(left) == 0
     phone.tap("#newMissionBtn")
     until(lambda: phone.evaluate("$('#app').classList.contains('empty-chat')"))
+
+
+def test_the_iphone_app_gets_a_code_to_scan(gw, pg, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(tailnet, "look", lambda: tailnet.Found(problem=tailnet.NOT_INSTALLED))
+    monkeypatch.setattr(phone_app.Door, "_advertise", lambda _self, _stop: None)
+    pg.evaluate("openSettings('devices')")
+    assert not pg.is_visible("#stPairBtn")
+    pg.click("label.toggle:has(#setPhoneApp)")
+    pg.click("#stPairBtn:has-text('Show QR code')")
+    pg.wait_for_selector("#stPairQr svg")
+    assert not pg.is_visible("#stPairCode")  # there is nowhere to type it
+    pg.click("label.toggle:has(#setPhoneApp)")
+    until(lambda: not pg.is_visible("#stPairBtn"))

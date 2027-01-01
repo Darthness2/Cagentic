@@ -750,7 +750,16 @@
         <section class="st-pane" id="stPane-devices" role="tabpanel" aria-labelledby="stTab-devices" data-pane="devices" hidden>
           <div class="st-group">
             <div class="st-row">
-              <div class="st-label"><label for="setTailscale">Open Cagentic on your phone</label><small id="stTailHint">Uses Tailscale, a free app that connects your own devices to each other, encrypted. It has to be on this computer and on the phone. Nobody outside your Tailscale network can reach Cagentic.</small></div>
+              <div class="st-label"><label for="setPhoneApp">Cagentic for iPhone</label><small id="stPhoneAppHint">Lets the iPhone app talk to this computer, encrypted. At home it works over your Wi-Fi, and elsewhere if Tailscale is on both. Your system may ask whether to allow Cagentic on your network.</small></div>
+              <label class="toggle"><input id="setPhoneApp" type="checkbox" data-setting="phone_app" /><span></span></label>
+            </div>
+            <div class="st-row" id="stPhoneAppProblemRow" hidden>
+              <div class="st-label"><span>Not reachable yet</span><small class="pending" id="stPhoneAppProblem"></small></div>
+            </div>
+          </div>
+          <div class="st-group">
+            <div class="st-row">
+              <div class="st-label"><label for="setTailscale">Open Cagentic in your phone’s browser</label><small id="stTailHint">Uses Tailscale, a free app that connects your own devices to each other, encrypted. It has to be on this computer and on the phone. Nobody outside your Tailscale network can reach Cagentic.</small></div>
               <label class="toggle"><input id="setTailscale" type="checkbox" data-setting="tailscale" /><span></span></label>
             </div>
             <div class="st-row" id="stTailProblemRow" hidden>
@@ -780,8 +789,9 @@
               <button id="stPairBtn" class="st-btn" type="button">Show pairing code</button>
             </div>
             <div class="st-pair hidden" id="stPair" role="status" aria-live="polite">
+              <div class="st-pair-qr" id="stPairQr" hidden></div>
               <div class="st-pair-code" id="stPairCode"></div>
-              <div class="st-pair-meta"><span id="stPairLeft"></span><button id="stPairCancel" class="st-btn quiet" type="button">Cancel</button></div>
+              <div class="st-pair-meta"><span id="stPairLeft"></span><button id="stPairCopy" class="st-btn quiet" type="button" hidden>Copy link</button><button id="stPairCancel" class="st-btn quiet" type="button">Cancel</button></div>
             </div>
           </div>
           <div class="st-group">
