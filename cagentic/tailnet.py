@@ -1,0 +1,256 @@
+"""The way in over Tailscale: a second listener, on this computer's Tailscale address and no other.
+
+A phone opens http://100.x.y.z:8700 and gets the same page as the window. Network access
+(`gateway.lan`) stays paused because it is plain HTTP on whatever Wi-Fi the computer is in. Here the
+same HTTP travels inside Tailscale's own encryption, and only devices of the person's Tailscale
+network can reach the address at all. That holds only as long as nothing listens anywhere else, so:
+
+- the address comes from the Tailscale program itself. 100.64.0.0/10 alone proves nothing: phone
+  companies give such addresses to a laptop on a hotspot, and that network isn't encrypted;
+- it is never "every interface", and a caller from outside that range is refused;
+- being in the network isn't enough to get in. Others can be invited to one, so each device is
+  paired with a code first and then holds a key of its own (`paired_devices.py`).
+
+Tailscale may start after Cagentic, be signed out, or come back with another address, so a thread
+looks again now and then. The trade: after Tailscale was started it takes up to a minute until the
+phone gets through, and for that nothing has to be restarted or switched on twice.
+"""
+
+from __future__ import annotations
+
+import http.client
+import ipaddress
+import json
+import logging
+import os
+import socket
+import subprocess
+import sys
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass
+from http.server import HTTPServer
+from typing import Any
+
+from . import processes
+
+_log = logging.getLogger(__name__)
+
+_RANGE = ipaddress.ip_network("100.64.0.0/10")
+_PATIENCE = 6.0  # seconds for Tailscale to answer
+
+NOT_INSTALLED = "Tailscale isn’t installed on this computer. Get it from tailscale.com."
+SIGNED_OUT = "Tailscale is signed out on this computer. Sign in there first."
+NOT_RUNNING = "Tailscale isn’t connected on this computer. Turn it on there first."
+NO_ANSWER = "Tailscale doesn’t answer on this computer. Open it and check that it is connected."
+
+PORT_TAKEN = (
+    "Something else uses this port on your Tailscale address. If that is a “tailscale serve” you "
+    "set up, turn it off; otherwise choose another port under General and restart Cagentic."
+)
+
+
+@dataclass(frozen=True)
+class Found:
+    """This computer in its Tailscale network, or why it isn't in one."""
+
+    address: str = ""
+    names: tuple[str, ...] = ()
+    problem: str = ""
+
+
+def _places() -> list[str]:
+    if os.name == "nt":
+        roots = [os.environ.get(name) for name in ("ProgramFiles", "ProgramW6432")]
+        return [os.path.join(root, "Tailscale", "tailscale.exe") for root in roots if root]
+    if sys.platform == "darwin":  # the app has the command inside it, and on no PATH
+        return ["/Applications/Tailscale.app/Contents/MacOS/Tailscale"]
+    return []
+
+
+def program() -> str | None:
+    return next((p for p in _places() if os.path.isfile(p)), None) or processes.program("tailscale")
+
+
+def in_range(address: str) -> bool:
+    try:
+        return ipaddress.ip_address(address) in _RANGE
+    except ValueError:
+        return False
+
+
+def read_status(text: str) -> Found:
+    """What `tailscale status --json` says about this computer."""
+    try:
+        said = json.loads(text)
+    except ValueError:
+        return Found(problem=NO_ANSWER)
+    if not isinstance(said, dict):
+        return Found(problem=NO_ANSWER)
+    state = str(said.get("BackendState") or "")
+    if state in ("NeedsLogin", "NeedsMachineAuth"):
+        return Found(problem=SIGNED_OUT)
+    if state != "Running":
+        return Found(problem=NOT_RUNNING)
+    own = said.get("Self")
+    own = own if isinstance(own, dict) else {}
+    given = own.get("TailscaleIPs") or said.get("TailscaleIPs") or []
+    address = next((str(a) for a in given if in_range(str(a))), "")
+    if not address:
+        return Found(problem=NO_ANSWER)
+    # "mete-pc.tail1234.ts.net.", of which the first part alone works as well.
+    name = str(own.get("DNSName") or "").rstrip(".").lower()
+    return Found(address, tuple(dict.fromkeys(n for n in (name, name.split(".")[0]) if n)))
+
+
+def look() -> Found:
+    """Ask Tailscale for this computer's address. Takes up to some seconds."""
+    command = program()
+    if command is None:
+        return Found(problem=NOT_INSTALLED)
+    try:
+        done = subprocess.run(
+            [command, "status", "--json", "--peers=false"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=_PATIENCE,
+            # Or the Mac's app takes the call for a double click and opens its window.
+            env={**processes.child_environment(), "TAILSCALE_BE_CLI": "1"},
+            creationflags=processes.NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        _log.info("Tailscale can't be asked: %s", exc)
+        return Found(problem=NO_ANSWER)
+    return read_status(done.stdout.decode("utf-8", "replace"))
+
+
+def _still_ours(address: str) -> bool:
+    """Whether *address* is one of this computer's right now. Cheap: nothing is started or sent."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.bind((address, 0))
+        except OSError:
+            return False
+    return True
+
+
+def leads_here(address: str, port: int) -> bool:
+    """Whether Cagentic answers at *address* without a listener of its own there.
+
+    `tailscale serve --tcp=8700` does that. Tailscale then holds the port on that address itself and
+    hands each call on to 127.0.0.1, so ours couldn't be opened, although all was well.
+    """
+    call = http.client.HTTPConnection(address, port, timeout=3)
+    try:
+        call.request("GET", "/api/presence", headers={"Host": "localhost"})
+        said = json.loads(call.getresponse().read(65536))
+        return isinstance(said, dict) and said.get("app") == "cagentic"
+    except (OSError, ValueError, http.client.HTTPException):
+        return False
+    finally:
+        call.close()
+
+
+class Door:
+    """Keeps a listener on the Tailscale address for as long as the person wants one.
+
+    *listen* gets the address and returns a server that is bound to it. *open_already* says whether
+    the gateway can be reached there without one.
+    """
+
+    SOON, LATER = 15.0, 60.0
+
+    def __init__(
+        self, listen: Callable[[str], HTTPServer], open_already: Callable[[str], bool]
+    ) -> None:
+        self._listen, self._open_already = listen, open_already
+        self._lock = threading.Lock()
+        self._server: HTTPServer | None = None
+        self._found = Found()
+        self._stop: threading.Event | None = None  # the watching thread's; None while it's shut
+        self.problem = ""
+
+    @property
+    def wanted(self) -> bool:
+        return self._stop is not None
+
+    @property
+    def address(self) -> str:
+        """Where a phone gets through right now; "" while it can't."""
+        return self._found.address if self.wanted else ""
+
+    @property
+    def names(self) -> frozenset[str]:
+        """What a phone may call this computer in the address it opens."""
+        found = self._found
+        return frozenset((found.address, *found.names)) if self.address else frozenset()
+
+    def open(self, wait: bool = False) -> None:
+        """Let phones in. With *wait* the first look has been taken when this returns."""
+        if self._stop is not None:
+            return
+        stop = self._stop = threading.Event()
+        if wait:
+            self._check(stop)
+        threading.Thread(
+            target=self._watch, args=(stop, wait), name="cagentic-tailscale", daemon=True
+        ).start()
+
+    def close(self) -> None:
+        stop, self._stop = self._stop, None
+        if stop is not None:
+            stop.set()
+        with self._lock:
+            self._shut()
+            self.problem = ""
+
+    def _watch(self, stop: threading.Event, looked: bool) -> None:
+        pause = self.SOON
+        if not looked:
+            self._check(stop)
+        while not stop.wait(pause):
+            self._check(stop)
+            pause = self.SOON if self._found.address else min(pause * 2, self.LATER)
+
+    def _check(self, stop: threading.Event) -> None:
+        now = self._found.address
+        if now and _still_ours(now) and (self._server is not None or self._open_already(now)):
+            return
+        found = look()
+        with self._lock:
+            if stop.is_set():  # switched off while Tailscale was asked
+                return
+            self._shut()
+            self.problem = found.problem
+            if not found.address:
+                return
+            try:
+                self._server = server = self._listen(found.address)
+            except OSError as exc:
+                if not self._open_already(found.address):
+                    _log.warning("can't listen on the Tailscale address: %s", exc)
+                    self.problem = PORT_TAKEN
+                    return
+            else:
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+            self._found = found
+
+    def _shut(self) -> None:
+        server, self._server = self._server, None
+        self._found = Found()
+        if server is not None:
+            try:
+                server.shutdown()
+                server.server_close()
+            except OSError:
+                _log.debug("error closing the Tailscale listener", exc_info=True)
+
+    def status(self, port: int) -> dict[str, Any]:
+        """For the settings page."""
+        address = self.address
+        return {
+            "on": self.wanted,
+            "url": f"http://{address}:{port}" if address else "",
+            "problem": self.problem if self.wanted else "",
+        }

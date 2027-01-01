@@ -4,6 +4,16 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## Unreleased
+
+- **Cagentic on your phone.** Turn on "Open Cagentic on your phone" in Settings > Devices, open the
+  address it shows in the phone's browser, and enter a code once. It goes through
+  [Tailscale](https://tailscale.com), which has to be on the computer and the phone: the
+  connection is encrypted, and Cagentic listens on that address only, not on your Wi-Fi.
+- `/token`, in the app and in the terminal, gives a code for that as well.
+- With `gateway.lan` set by hand, a device on the same network could get the app's own key by calling the
+  computer "localhost". Only this computer gets it now.
+
 ## 0.7.1.2 — 2026-12-31
 
 - **You can always get back to a regenerated reply.** When the first reply was stopped or failed before

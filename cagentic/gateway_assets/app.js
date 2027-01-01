@@ -8,6 +8,8 @@ if(!Object.hasOwn) Object.hasOwn=(thing,key)=>Object.prototype.hasOwnProperty.ca
 const $ = s => document.querySelector(s);
 const log = $('#log'), input = $('#input'), sendBtn = $('#send');
 const _nativeFetch = window.fetch.bind(window);
+// A phone that came in over Tailscale, and not the window or a browser on the computer itself.
+const IS_REMOTE = !['localhost','127.0.0.1','[::1]'].includes(location.hostname);
 const _gatewayToken = document.querySelector('meta[name="cagentic-token"]')?.content || '';
 window.fetch = (resource, options={}) => {
   const target = typeof resource === 'string' ? resource : (resource&&resource.url)||'';
@@ -15,18 +17,28 @@ window.fetch = (resource, options={}) => {
     const headers = new Headers(options.headers || (resource&&resource.headers) || {});
     headers.set('X-Cagentic-Token', _gatewayToken);
     options={...options,headers};
-    return _nativeFetch(resource,options).then(r=>{ if(r.status===403) sayRestarted(); return r; });
+    return _nativeFetch(resource,options).then(r=>{ if(r.status===403) refused(); return r; });
   }
   return _nativeFetch(resource,options);
 };
 // The page's token is made anew each time the app starts. A page left open over a restart was
 // refused everything it asked, as "failed (403)", with no word on what to do.
 let _saidRestarted=null, _saidGone=null;
+// Some things may only be done on the computer itself, and a phone that tries one is refused as well. So
+// one refusal doesn't mean there that the phone was removed: what every key may ask is asked first.
+async function refused(){
+  if(IS_REMOTE){
+    const again=await _nativeFetch('/api/devices',{headers:{'X-Cagentic-Token':_gatewayToken}}).catch(()=>null);
+    if(!again||again.status!==403) return;
+  }
+  sayRestarted();
+}
 function sayRestarted(){
   if(_saidRestarted?.isConnected) return;   // a chat that is cleared or left takes the note along
   _saidGone?.remove();   // it answers again
   setConnectionState('restarted');
-  _saidRestarted=addNote('Cagentic was restarted. Reload this page to go on. What you typed is kept.',{bad:true,actions:[{label:'Reload',run:()=>location.reload()}]});
+  // A phone keeps its key over a restart, so there it is another reason: it was removed in Settings.
+  _saidRestarted=addNote(IS_REMOTE?'This device isn\u2019t paired with your computer any more. Reload to pair it again.':'Cagentic was restarted. Reload this page to go on. What you typed is kept.',{bad:true,actions:[{label:'Reload',run:()=>location.reload()}]});
 }
 let state = {
   chats: [], currentId: null, settings: {}, busy: false, bootReady: false, creatingChat: false,
@@ -2048,7 +2060,7 @@ async function reconcileCurrent(message){
     setConnectionState(_saidRestarted?'restarted':'offline'); setBootReady(false);
     // "Cagentic was restarted" and, below it, "Cagentic isn't responding".
     if(_saidRestarted) return false;
-    if(!_saidGone?.isConnected) _saidGone=addNote('Cagentic isn\u2019t responding. Open the app again, then reload this page.',{bad:true,actions:[{label:'Reload',run:()=>location.reload()}]});
+    if(!_saidGone?.isConnected) _saidGone=addNote(IS_REMOTE?'Your computer isn\u2019t answering. Check that it is awake with Cagentic open, and that Tailscale is on here.':'Cagentic isn\u2019t responding. Open the app again, then reload this page.',{bad:true,actions:[{label:'Reload',run:()=>location.reload()}]});
     if(!mem.failed) mem.failed=1;   // from now on it is asked every few seconds
     clearTimeout(mem.timer); mem.timer=setTimeout(memPoll,memEvery());
     return false;
@@ -3765,6 +3777,7 @@ function announceVoiceError(message){
 }
 // What to do about it. "Microphone access was denied." left everybody to find out where.
 function micNotAllowed(){
+  if(!window.isSecureContext) return 'Your phone\u2019s browser doesn\u2019t allow the microphone at this address. Use the microphone key on its keyboard instead.';
   const where=!IS_DESKTOP?'in your browser, beside this page’s address'
     :IS_MAC?'in System Settings, under Privacy & Security, Microphone'
     :/Win/.test(navigator.platform)?'in Windows Settings, under Privacy & security, Microphone':'in your computer’s settings';
@@ -4612,7 +4625,7 @@ function setConnectionState(kind){
   const states={
     loading:{label:'Starting\u2026',title:'Cagentic is starting'},
     online:{label:'',title:''},
-    offline:{label:'Cagentic isn’t responding',title:'The window lost touch with the app behind it. If this stays, quit Cagentic and open it again.'},
+    offline:IS_REMOTE?{label:'Computer isn’t answering',title:'It may be asleep, or Cagentic or Tailscale is off.'}:{label:'Cagentic isn’t responding',title:'The window lost touch with the app behind it. If this stays, quit Cagentic and open it again.'},
     restarted:{label:'Reload this page',title:'Cagentic was started again, so this page isn’t connected to it any more. Reload the page to go on.'},
   };
   if(!states[kind]) kind='offline';
@@ -6988,10 +7001,14 @@ function stFill(){
     : 'Not encrypted: anyone on the same Wi-Fi could read the key. Turn this off unless you need it.';
   $('#stLanAddressRow').hidden=!s.lan_active;
   $('#stLanAddress').textContent=s.lan_url||'';
-  $('#stPairBtn').disabled=!s.lan_active;
-  if(!_stPairTimer) $('#stPairHint').textContent=s.lan_active
-    ? 'Shows a one-time code to enter on the device.'
-    : 'Turn on network access above and restart Cagentic first.';
+  const tail=s.tailscale||{};
+  check('setTailscale',tail.on); $('#setTailscale').disabled=IS_REMOTE;   // off would shut out the phone that did it
+  if(IS_REMOTE) $('#stTailHint').textContent='This is how you are connected now. It can be turned off on the computer.';
+  $('#stTailProblemRow').hidden=!tail.problem;
+  $('#stTailProblem').textContent=tail.problem?tail.problem+' Cagentic looks again about once a minute.':'';
+  $('#stTailAddressRow').hidden=!tail.url; $('#stTailAddress').textContent=tail.url||'';
+  $('#stPairGroup').hidden=IS_REMOTE||!(tail.url||s.lan_active);
+  if(!_stPairTimer) $('#stPairHint').textContent='Shows a one-time code to enter on the device.';
   stLoadDevices(); stRenderPlanned();
   stRenderProviders(); stRenderToolGroups(); stRenderMemory(); tnFill(); stFoldNote();
 }
@@ -7610,8 +7627,13 @@ $('#stPairBtn').onclick=async()=>{
     let left=+r.expires_in||120;
     $('#stPairCode').textContent=String(r.code||'').replace(/(\d{3})(\d{3})/,'$1 $2');
     $('#stPair').classList.remove('hidden'); $('#stPairBtn').classList.add('hidden');
-    $('#stPairHint').textContent='On the device, choose "'+(r.name||'this computer')+'" and enter the code.';
+    $('#stPairHint').textContent=r.tailscale?'Open '+r.address+' on the device and enter the code.':'On the device, choose "'+(r.name||'this computer')+'" and enter the code.';
+    const before=new Set((_devices||[]).map(d=>d.id));
     const tick=()=>{
+      if(left%2) stLoadDevices().then(()=>{   // it worked: say so here, too, and put the used code away
+        const added=(_devices||[]).find(d=>!before.has(d.id));
+        if(added&&_stPairTimer){ stPairStop(); stFill(); toast(added.name+' is paired'); }
+      });
       if(left<=0){ stPairStop(); stFill(); return; }
       $('#stPairLeft').textContent='Expires in '+Math.floor(left/60)+':'+String(left%60).padStart(2,'0'); left--;
     };
@@ -7882,11 +7904,8 @@ async function stLoadDevices(){
 }
 function stRenderDevices(){
   const list=$('#stDevices'); if(!list) return;
-  const all=_devices||[], s=state.settings||{};
+  const all=_devices||[];
   $('#stDevicesRemoveAll').hidden=all.length<2;
-  // A whole section said that nothing is paired, with no way to pair anything from it. The one
-  // that is open stays until it is left.
-  $('#stTab-devices').hidden=!(all.length||s.lan||s.lan_active||_stPane==='devices');
   list.innerHTML=all.length?all.map(d=>
     '<div class="st-mem-row" data-id="'+esc(d.id)+'"><div class="st-mem-text"><span>'+esc(d.name)+'</span>'+
     '<small>Paired '+esc(d.paired_at?new Date(d.paired_at*1000).toLocaleDateString(UI_LANG,{year:'numeric',month:'short',day:'numeric'}):'')+'</small></div>'+
@@ -8174,7 +8193,7 @@ const SEARCH_WORDS={
   'tg-shell':'terminal shell bash powershell', 'tg-browser':'extension websites', 'tg-github':'token', 'tg-mcp':'connect connectors', 'tg-life':'events appointments email mail mailbox google outlook',
   voice:'speech speak talk sound audio microphone mic dictation', prefVoiceOut:'speak talk sound voice', setVoice:'speaker language', lblRate:'faster slower voice', stVoiceTest:'voice test',
   notifications:'alerts alarm bell', setProactive:'calendar notifications alarm schedule', setDesktopNotifications:'alerts popups bell quiet mute reminders',
-  devices:'phone mobile tablet network', setLan:'phone wifi wlan', stPairBtn:'phone tablet connect', stDevicesRemoveAll:'phone tablet remove',
+  devices:'phone mobile tablet network tailscale vpn remote', setTailscale:'phone tablet remote vpn away anywhere', setLan:'phone wifi wlan', stPairBtn:'phone tablet connect', stDevicesRemoveAll:'phone tablet remove',
   shortcuts:'keyboard keys hotkeys', data:'privacy backup files', stExport:'save download backup', stExportAll:'save download backup',
   stOpenData:'files where backup', stOpenLogs:'problem error debug', stDeleteAll:'clear remove history', stEraseAll:'delete clear remove reset wipe',
   about:'version update licence license help open source bug report feedback', 'cu-settings-text':'version upgrade',

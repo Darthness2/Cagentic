@@ -102,7 +102,7 @@ Nothing. The hunts are over, and Mete asked to stop there: don't start another r
 - The iOS rebuild is next on Mete's list. It moved from 0.6 to 0.7 and hasn't been started. The
   old app is in the history (`git checkout 2378967 -- iOS`).
 - With it comes TLS for phones on the same network; until then the app doesn't offer LAN access
-  (`gateway.LAN_PAUSED`).
+  (`gateway.LAN_PAUSED`). A phone's browser gets in over Tailscale (`tailnet.py`).
 
 ### Never tried for real
 
