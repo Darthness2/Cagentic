@@ -25,7 +25,7 @@ import uuid
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable
+from typing import Any, Callable, cast
 from urllib.parse import unquote, urlsplit
 
 from . import diff as _diff
@@ -3665,8 +3665,34 @@ def _page_room(ctx: ToolContext) -> int:
 
 
 def t_web_search(args: dict, ctx: ToolContext) -> str:
-    limit = _whole(args.get("limit"), 10)
-    return _web.search(str(args["query"]), limit, verify=not ctx.insecure_ssl)
+    from .search_services import chosen
+
+    return _web.search(
+        str(args["query"]),
+        _whole(args.get("limit"), 10),
+        verify=not ctx.insecure_ssl,
+        service=chosen(getattr(ctx.engine, "config", None)),
+    )
+
+
+def t_deep_research(args: dict, ctx: ToolContext) -> str:
+    """Read up on a question; `research` has the how. What comes back is for writing a report."""
+    from . import research
+
+    if ctx.engine is None:
+        raise ToolError("there is no model here to do research with")
+    question = " ".join(str(args["question"]).split())
+    if not question:
+        raise ToolError("question must not be empty")
+    try:
+        return research.run(
+            question,
+            cast(Any, ctx.engine),
+            ctx.progress or (lambda _: None),
+            not ctx.insecure_ssl,
+        )
+    except _web.WebError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 # ============================================================================
@@ -5129,6 +5155,7 @@ TOOLS: dict[str, ToolFn] = {
     # web
     "web_fetch": t_web_fetch,
     "web_search": t_web_search,
+    "deep_research": t_deep_research,
     # shell
     "run_bash": t_run_bash,
     "bash_async": t_bash_async,
@@ -6350,6 +6377,18 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "deep_research",
+            "description": "Read many pages on a question, for a report with sources. Takes minutes: only when the user asks for research or a report.",
+            "parameters": {
+                "type": "object",
+                "properties": {"question": {"type": "string"}},
+                "required": ["question"],
+            },
+        },
+    },
     # ---------- shell ----------
     {
         "type": "function",
@@ -6703,7 +6742,7 @@ TOOL_GROUPS: dict[str, list[str]] = {
         "glob",
         "set_workspace",
     ],
-    "web": ["web_fetch", "web_search"],
+    "web": ["web_fetch", "web_search", "deep_research"],
     "notes": [
         "note_write",
         "note_get",

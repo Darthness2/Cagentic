@@ -323,6 +323,18 @@ no thinking, and the chat's name only afterwards. Nothing else about the request
 model reads the chat again. A yes to a permission is never taken from a voice. `tests/real/voice.py` tries
 the real files on Windows and a Mac (workflow "Real engines").
 
+### Web search and deep research
+
+`search_services.py` is the table of services that can be chosen (`config["search"]`); `web.find()` asks
+the chosen one, then DuckDuckGo and Bing, and says so when it had to. None is ever taken unasked, since
+what is searched for goes there. `research.py` is deep research: the order of the work is code, and the
+model only plans searches, says what is missing and writes the report. A message that begins with
+`/research` starts it (`QueryEngine._to_research`); the button on the page only writes that prefix, so
+drafts, queues and edits need nothing of their own. What the model gets are passages in the pages' own
+words, never longer than `QueryEngine.room_for_result()`, or the middle is cut out before it is sent. The
+list under a report comes from the tool's result (`with_sources`), never from the model, and numbers go on
+counting through one chat.
+
 ### Staying resident
 
 There is no headless daemon, login service or container. The always-on gateway

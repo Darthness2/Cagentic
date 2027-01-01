@@ -80,6 +80,7 @@ from . import (
     reasoning,
     reminders,
     routines,
+    search_services,
     sessions,
     steps,
     storage,
@@ -1169,6 +1170,7 @@ class Gateway:
         self._stopped: deque[str] = deque(maxlen=50)
         self._names: deque[str] = deque(maxlen=500)  # of the replies that were begun
         self._github_refused = ""  # why the account on this computer couldn't be used
+        self._search_said: str | None = None  # "" worked, or why not; None is not asked yet
         self._github_said: dict[str, str] = {}  # about the token saved last: see _use_github_token
         self._connecting: list[hang_up.Call] = []  # calendars and mailboxes: see change_account
         self._late_dials: set[str] = set()  # changed during a reply, and used from its end on
@@ -4073,9 +4075,54 @@ class Gateway:
                 "from_env": bool(from_env) and not state.github_token,
                 **self._github_said,
             },
+            "web": self._search_settings(),
             **self._services(bool(token)),
             "life": self._accounts() if "life" in active_groups(state.tool_groups) else {},
         }
+
+    def _search_settings(self) -> dict:
+        """Who is asked when the web is searched, for the row under "Web". Never the key."""
+        found = search_services.chosen(self.config)
+        needs = found.service.needs if found else ""
+        return {
+            "service": found.service.id if found else "",
+            "services": [
+                {"id": s.id, "title": s.name, "needs": s.needs, "about": s.about, "link": s.link}
+                for s in search_services.SERVICES
+            ],
+            "has": bool(needs and found and found.secret),
+            "hint": self._key_hint(found.secret) if found and needs == "key" else "",
+            "address": found.secret if found and needs == "address" else "",
+            "works": self._search_said == "",
+            "problem": self._search_said or "",
+        }
+
+    def _choose_search(self, data: dict) -> str:
+        """Save which search service is asked, or the key or address of the chosen one, and try
+        it. Returns what is wrong with what was typed.
+
+        One search is made right away: a key with a letter missing would otherwise show only as
+        searches that are no better than before."""
+        if "search_service" in data:
+            wanted = str(data["search_service"] or "")
+            if wanted and wanted not in search_services.BY_ID:
+                return "unknown search service"
+            _config.set_value(self.config, "search.service", wanted)
+        found = search_services.chosen(self.config)
+        if "search_key" in data:
+            if found is None or not found.service.needs:
+                return "Choose a search service first."
+            try:
+                secret = search_services.as_pasted(found.service, str(data["search_key"] or ""))
+            except ValueError as exc:
+                return str(exc)
+            place = search_services.place_of(found.service)
+            _config.set_value(self.config, f"search.{place}", secret or None)
+            found = search_services.chosen(self.config)
+        self._search_said = None
+        if found and (found.secret or not found.service.needs):
+            self._search_said = search_services.check(found, not self.agent.state.insecure_ssl)
+        return ""
 
     def _services(self, github: bool) -> dict:
         """The services that can be connected by their name, how each is doing, and the servers
@@ -5638,6 +5685,9 @@ class Gateway:
                 self._github_refused = ""
                 if token:  # nobody pastes one to leave it unused
                     self._update_tool_groups({"github": True})
+        if "search_service" in data or "search_key" in data:
+            if wrong := self._choose_search(data):
+                errors.append(wrong)
         # Said out loud: this used to go to the log only, so Settings answered "Saved" on a full
         # disk or a read-only folder and the change was gone after a restart.
         not_saved = self._persist_command_config()
@@ -6396,7 +6446,11 @@ class Gateway:
             for name, args, hint in GATEWAY_COMMANDS
             if name != "token" or self.lan or self.tailnet.wanted  # no phone could get here
         ]
-        for name, summary in command_summaries(self.engine.state.workspace).items():
+        own = command_summaries(self.engine.state.workspace)
+        if "research" not in own:
+            hint = "read many pages and write a report with sources"
+            rows.append({"name": "research", "args": "<question>", "hint": hint, "message": True})
+        for name, summary in own.items():
             if name not in GATEWAY_COMMAND_NAMES:
                 hint = f"{summary} (this folder)"
                 rows.append({"name": name, "args": "[text]", "hint": hint, "message": True})
