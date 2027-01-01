@@ -1118,6 +1118,12 @@ def idle_tools(state: AppState, config: dict | None) -> set[str]:
     return idle
 
 
+def too_large_for(window: int) -> set[str]:
+    """Tools that a model with this context isn't told of. Every one takes room from the chat there,
+    and deep research also fills what is left. Whoever asks for it by name (/research) gets it."""
+    return {research.TOOL} if 0 < window < SMALL_WINDOW else set()
+
+
 def _profile_section(user_name: str, groups: set[str], window: int) -> str:
     """The note profile.md, and what it is.
 
@@ -2311,10 +2317,7 @@ class QueryEngine:
             unused |= _PANEL_TOOLS
         if connected.complete:
             unused |= connected_tools.GENERAL
-        if 0 < self.context_window(ask=False) < SMALL_WINDOW:
-            # Every tool takes room from the chat there, and this one also fills what is left. Whoever
-            # asks for it by name (/research) gets it all the same.
-            unused.add(research.TOOL)
+        unused |= too_large_for(self.context_window(ask=False))
         schemas = [s for s in schemas if ((s.get("function") or {}).get("name")) not in unused]
         return schemas + connected.schemas
 
