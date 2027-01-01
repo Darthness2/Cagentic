@@ -416,13 +416,18 @@ def _introduce(found: dict, back_to: str, verify: bool) -> dict:
     """Who we are to this service: {"client_id", "client_secret", "auth_method"}."""
     at, why = found.get("registration_endpoint"), ""
     if at:
+        # A program on somebody's computer can't keep a secret, and says so where it may. Supabase
+        # and Miro want everybody to have one.
+        takes = found.get("token_endpoint_auth_methods_supported")
+        takes = takes if isinstance(takes, list) else ["none"]
+        ways = ("none", "client_secret_post", "client_secret_basic")
         about = {
             "client_name": "Cagentic",
             "client_uri": "https://cagentic.vercel.app",
             "redirect_uris": [back_to],
             "grant_types": ["authorization_code", "refresh_token"],
             "response_types": ["code"],
-            "token_endpoint_auth_method": "none",
+            "token_endpoint_auth_method": next((way for way in ways if way in takes), "none"),
             "application_type": "native",
         }
         if found["scope"]:
@@ -586,7 +591,7 @@ class Attempt:
                     self._say(404, "Nothing to see here", "Go back to Cagentic.")
                     return
                 issuer, said = str(found.get("issuer") or ""), came.get("iss")
-                if said != issuer and (
+                if (said or "").rstrip("/") != issuer.rstrip("/") and (
                     said or found.get("authorization_response_iss_parameter_supported")
                 ):
                     came = {"error": "it", "error_description": "the answer came from elsewhere"}

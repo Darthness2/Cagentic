@@ -94,7 +94,7 @@ COMMAND_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
     (
         "connections",
         [
-            ("/mcp", "[server]", "MCP servers, or one server's tools"),
+            ("/mcp", "[connect|disconnect] [name]", "connect Notion, GitHub and others"),
             ("/browser", "", "Chrome extension status + setup"),
             ("/token", "[off]", "pair a phone with the desktop app (paused for now)"),
             ("/login", "<service>", "save a key using a hidden prompt"),

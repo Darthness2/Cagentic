@@ -77,9 +77,9 @@ def connect_github(state: Any, config: dict) -> str:
     token = github.account_here()
     if not token:
         raise MCPError(
-            "Git on this computer isn't signed in to GitHub. Sign in with GitHub Desktop or "
-            '"gh auth login" and connect again, or paste an access token in Settings > '
-            "Connections (/login github in the terminal)."
+            "Git on this computer isn't signed in to GitHub. Sign in there, for example with GitHub "
+            "Desktop, or paste an access token in Settings > Connections (/login github in the "
+            "terminal)."
         )
     whose = github.whose_token(token, bool(state.insecure_ssl))
     if whose.get("problem"):
@@ -94,15 +94,3 @@ def connect_github(state: Any, config: dict) -> str:
     _switch_on(state, config, "github")
     _save(config)
     return whose["login"]
-
-
-def connected(state: Any, config: dict, service: mcp_catalog.Service) -> bool:
-    """Whether a service is there and waits for nobody."""
-    if service.id == "github":
-        return github.has_token(state) and "github" in (state.tool_groups or ())
-    manager = manager_of(state, config)
-    name = manager.called(service)
-    server = manager.servers.get(name) if name else None
-    return bool(
-        server and not server.wants_sign_in and not server.problem and manager.tools_known(name)
-    )

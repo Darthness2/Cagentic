@@ -44,6 +44,7 @@ class Service:
     def __init__(self) -> None:
         self.tools = [dict(one) for one in TOOLS]
         self.registers, self.says_who = True, True
+        self.wants_secret = False  # as Supabase and Miro do
         self.issuer_told = ""  # instead of its own
         self.lasts = 3600
         self.codes: dict[str, dict] = {}
@@ -92,7 +93,11 @@ class Service:
                     self._call(json.loads(text))
                 elif self.path == "/register":
                     service.asked.append(("register", json.loads(text)))
-                    self._send(201, {"client_id": "client-1"})
+                    made = {"client_id": "client-1"}
+                    if service.wants_secret:
+                        made["client_secret"] = "only-" + "ours"
+                        made["token_endpoint_auth_method"] = "client_secret_post"
+                    self._send(201, made)
                 elif self.path == "/token":
                     form = {name: values[0] for name, values in parse_qs(text).items()}
                     service.asked.append(("token", form))
@@ -136,6 +141,11 @@ class Service:
             "revocation_endpoint": f"{self.at}/revoke",
             "code_challenge_methods_supported": ["S256"],
         }
+        if self.wants_secret:
+            about["token_endpoint_auth_methods_supported"] = [
+                "client_secret_basic",
+                "client_secret_post",
+            ]
         return (
             {**about, "registration_endpoint": f"{self.at}/register"} if self.registers else about
         )

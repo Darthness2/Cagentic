@@ -4,6 +4,24 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## Unreleased
+
+- **Notion, Linear, Todoist and eleven more connect with one click.** Settings has a page for it,
+  Connections, and the sidebar a button that opens it. You sign in on the service's own page in your
+  browser. There is no key to find and nothing to install. In a terminal it is `/mcp connect notion`,
+  and you can also just ask for it in a chat.
+- **GitHub connects with one click where Git or GitHub's own program is signed in** on this computer.
+  A token can still be pasted.
+- **The model uses a connected service by itself.** Its tools stand beside Cagentic's own ones, where
+  the model had to ask for a list and go through a second tool before. When your services have
+  more tools than the model's context has room for, it gets as many as fit and looks up the rest.
+- **Looking something up in a service you connected from that page no longer asks.** Creating,
+  changing, sending and deleting still do, each time, and so does everything of a server you added
+  yourself.
+- **It no longer says that it can reach Notion or GitHub when nothing is connected.** It offers to
+  connect the service instead.
+- A service whose sign-in has run out says so, and has a button to sign in again.
+
 ## 0.7.1.2 — 2026-12-31
 
 - **You can always get back to a regenerated reply.** When the first reply was stopped or failed before

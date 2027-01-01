@@ -6714,6 +6714,7 @@ $('#voiceOutBtn').onclick=()=>{ toggleVoiceOut(); closeHeaderMenu(true); };
 $('#closeSessionsBtn').onclick=()=>closeSessions(true);
 $('#sidebarNewChatBtn').onclick=newChat;
 $('#sidebarSettingsBtn').onclick=()=>openSettings();
+$('#sidebarConnectionsBtn').onclick=()=>openSettings('connections');
 $('#newProjectModalClose').onclick=closeNewProjectModal;
 $('#newProjectCancel').onclick=closeNewProjectModal;
 $('#newProjectOk').onclick=async()=>{
@@ -6833,7 +6834,7 @@ document.addEventListener('keydown',e=>{
 // replaces sent every field on Save, so a single rejected value (a bad port)
 // held back the nine that were fine.
 const ST_PANES={general:'General',appearance:'Appearance',personalization:'Personalization',models:'Models',
-  tuning:'Tuning',tools:'Tools',voice:'Voice',notifications:'Notifications',devices:'Devices',shortcuts:'Shortcuts',data:'Data',about:'About'};
+  tuning:'Tuning',tools:'Tools',connections:'Connections',voice:'Voice',notifications:'Notifications',devices:'Devices',shortcuts:'Shortcuts',data:'Data',about:'About'};
 let _stPane='general', _stStatusTimer=null, _stPairTimer=null;
 function stStatus(text,isErr){
   const el=$('#settingsStatus'); if(!el) return;
@@ -7154,24 +7155,29 @@ function stRenderToolGroups(){
 }
 // What a tool still needs before it can do anything, under its own switch. Browser, GitHub and MCP
 // could be switched on and said "Saved", and nothing told the person that this wasn't all.
-const ST_NEEDS={browser:stNeedsChrome,github:stNeedsGithub,mcp:stNeedsServers,life:stNeedsAccounts};
+const ST_NEEDS={browser:stNeedsChrome,github:has=>has.token?'':svLink('GitHub isn\u2019t connected yet.'),life:stNeedsAccounts};
+const svLink=text=>'<p class="st-needs-line"><span class="st-dot" aria-hidden="true"></span>'+text+'</p>'+stDo('open-connections','Open Connections');
+// Drawn only when something about it changed: a half-typed token would go, and the focus.
+function stKeepFill(box,now,draw,other){
+  if(box.dataset.now===now) return;
+  const was=box.contains(document.activeElement)?document.activeElement:null, of=was&&was.dataset.name&&'[data-name="'+CSS.escape(was.dataset.name)+'"]';
+  const same=was&&(was.id?'#'+was.id:'[data-do="'+was.dataset.do+'"]'+(of||'')), typed=[...box.querySelectorAll('[data-keep]')].map(f=>[f.id,f.value]);
+  box.dataset.now=now;
+  const html=draw();
+  box.innerHTML=html; box.hidden=!html;
+  // One server's news mustn't cost what is being pasted for the next.
+  typed.forEach(([id,text])=>{ const field=document.getElementById(id); if(field) field.value=text; });
+  // On the switch of the whole group, the next press of Space would turn it off.
+  if(was){ const next=box.querySelector(same)||of&&box.querySelector(of)||box.querySelector('button')||other; if(next) next.focus({preventScroll:true}); }
+}
 function stFillNeeds(){
   const s=state.settings||{}, has=s.connections||{};
   (s.tool_groups||[]).forEach(g=>{
     const box=ST_NEEDS[g.name]&&document.getElementById('needs-'+g.name); if(!box) return;
-    // Redrawn only when something about it changed: a half-typed token would go, and the focus.
     const now=JSON.stringify([g.enabled,has[g.name],g.name==='life'&&[_stJoin,_stAccountAt]]);
-    if(box.dataset.now===now) return;
-    const was=box.contains(document.activeElement)?document.activeElement:null, of=was&&was.dataset.name&&'[data-name="'+CSS.escape(was.dataset.name)+'"]';
-    const same=was&&(was.id?'#'+was.id:'[data-do="'+was.dataset.do+'"]'+(of||'')), typed=[...box.querySelectorAll('[data-keep]')].map(f=>[f.id,f.value]);
-    box.dataset.now=now;
-    const html=g.enabled&&has[g.name]?ST_NEEDS[g.name](has[g.name]):'';
-    box.innerHTML=html; box.hidden=!html;
-    // One server's news mustn't cost what is being pasted for the next.
-    typed.forEach(([id,text])=>{ const field=document.getElementById(id); if(field) field.value=text; });
-    // On the switch of the whole group, the next press of Space would turn it off.
-    if(was) (box.querySelector(same)||of&&box.querySelector(of)||box.querySelector('button')||document.getElementById('tg-'+g.name)).focus({preventScroll:true});
+    stKeepFill(box,now,()=>g.enabled&&has[g.name]?ST_NEEDS[g.name](has[g.name]):'',document.getElementById('tg-'+g.name));
   });
+  svFill(has);
   stWatchChrome();
 }
 const stDo=(what,label,cls)=>'<button class="st-btn'+(cls?' '+cls:'')+'" type="button" data-do="'+what+'"><span>'+label+'</span></button>';
@@ -7187,7 +7193,7 @@ function stNeedsChrome(has){
 }
 function stNeedsGithub(has){
   const token='Token'+(has.hint?' ending '+has.hint:'')+(has.from_env?' from an environment variable':'');
-  const says=!has.token?'GitHub needs an access token first':has.login?'Signed in as '+has.login+' \u00b7 '+token[0].toLowerCase()+token.slice(1):token+(has.problem||has.from_env?'':' saved');
+  const says=!has.token?'No token is saved':has.login?'Signed in as '+has.login+' \u00b7 '+token[0].toLowerCase()+token.slice(1):token+(has.problem||has.from_env?'':' saved');
   const line='<p class="st-needs-line"><span class="st-dot'+(has.token&&!has.problem?' on':'')+'" aria-hidden="true"></span>'+esc(says)+'</p>';
   if(has.from_env) return line;
   return line+
@@ -7200,14 +7206,16 @@ function stNeedsGithub(has){
 // start said so only in the middle of a chat.
 function stNeedsServers(has){
   const all=has.servers||[], of=s=>' data-name="'+esc(s.name)+'"';
-  const row=s=>'<div class="st-mem-row"><div class="st-mem-text"><span>'+esc(s.name)+'</span><small'+(s.state==='failed'?' class="pending"':'')+' role="status">'+esc(s.said)+'</small></div><div class="st-mem-acts">'+
+  const row=s=>'<div class="st-mem-row"><div class="st-mem-text"><span>'+esc(s.name)+'</span><small'+(/^(failed|sign-in)$/.test(s.state)?' class="pending"':'')+' role="status">'+esc(s.said)+'</small></div><div class="st-mem-acts">'+
+    (s.state==='sign-in'?'<button class="st-btn" type="button" data-do="server-sign-in"'+of(s)+'><span>Sign in</span></button>':'')+
+    (s.state==='waiting'&&s.open?'<a class="st-btn" href="'+esc(s.open)+'" target="_blank" rel="noopener noreferrer"><span>Open the page</span></a>':'')+
     (s.state==='idle'||s.state==='failed'?'<button class="st-btn" type="button" data-do="server-check"'+of(s)+'><span>'+(s.state==='idle'?'Check':'Try again')+'</span></button>':'')+
     '<label class="toggle"><input type="checkbox" data-do="server-switch"'+of(s)+' aria-label="Use '+esc(s.name)+'"'+(s.state==='off'?'':' checked')+' /><span></span></label>'+
     '<button class="icon-btn" type="button" data-do="server-remove"'+of(s)+' aria-label="Remove '+esc(s.name)+'" title="Remove"><svg class="ico sm" aria-hidden="true"><use href="#i-trash"/></svg></button></div></div>';
-  return (all.length?'<div class="st-servers">'+all.map(row).join('')+'</div>':'<p class="st-needs-line"><span class="st-dot" aria-hidden="true"></span>None is set up yet.</p>')+
+  return (all.length?'<div class="st-servers">'+all.map(row).join('')+'</div>':'<p class="st-needs-line"><span class="st-dot" aria-hidden="true"></span>None yet. What isn\u2019t above can be added here, if it has an MCP server.</p>')+
     (has.problem?'<small class="st-provider-note st-problem" role="status">'+esc(has.problem)+'</small>':'')+
     '<div class="st-inline"><textarea id="setServer" data-keep class="st-textarea mono" rows="4" spellcheck="false" autocomplete="off" aria-label="Block, command or address of a server" placeholder="'+esc('{"mcpServers": {"notion": {"command": "npx", \u2026}}}')+'"></textarea>'+stDo('server-add','Add')+'</div>'+
-    '<small class="st-provider-note">Paste what the server\u2019s own page shows, with your key in it: the block, which often begins with \u201cmcpServers\u201d, or the command, such as \u201cclaude mcp add\u201d. A server is a program that runs on this computer, so only add one you trust. <a href="https://github.com/Darthness2/Cagentic#configuring-mcp-servers" target="_blank" rel="noopener noreferrer">How to add one</a></small>';
+    '<small class="st-provider-note">Paste what the server\u2019s own page shows: its address, the command, such as \u201cclaude mcp add\u201d, or the block, which often begins with \u201cmcpServers\u201d, with your key in it. Many are programs that run on this computer, so only add one you trust. <a href="https://github.com/Darthness2/Cagentic#configuring-mcp-servers" target="_blank" rel="noopener noreferrer">How to add one</a></small>';
 }
 let _stServerAt=false;
 async function stServer(change){
@@ -7219,8 +7227,44 @@ async function stServer(change){
     catch(e){ stStatus(e.message||'That didn\u2019t work. Try again.',true); }
     _stServerAt=false;
   }
-  $('#needs-mcp').dataset.now='';  // a switch that changed nothing goes back
+  $('#svOwn').dataset.now='';  // a switch that changed nothing goes back
   stRenderToolGroups();
+}
+// The services that are connected with one click. Each says what it is for, then how it is doing.
+const _svBusy=new Set();
+function svCard(s){
+  const of=' data-name="'+esc(s.id)+'"', busy=_svBusy.has(s.id);
+  const act=(what,label,cls)=>'<button class="st-btn'+(cls?' '+cls:'')+'" type="button" data-do="'+what+'"'+of+' aria-label="'+label+' '+esc(s.title)+'"><span>'+label+'</span></button>';
+  const on=!!s.state&&s.state!=='waiting', bad=/^(failed|sign-in)$/.test(s.state)||!on&&s.problem&&s.state!=='waiting';
+  const said=busy&&s.state!=='waiting'?'Connecting\u2026':s.state==='waiting'?'Waiting for you in your browser\u2026':s.state==='ready'&&s.tools?s.tools+(s.tools===1?' tool':' tools'):on?s.said:'';
+  const line=s.state==='waiting'||busy||on?said:s.problem||s.about;
+  return '<div class="sv-card'+(on?' on':'')+(bad?' bad':'')+'" role="listitem"><span class="sv-mark" aria-hidden="true">'+esc(s.title[0].toUpperCase())+'</span>'+
+    '<div class="sv-text"><strong>'+esc(s.title)+(s.state==='ready'||s.state==='idle'?'<span class="st-dot on" title="Connected"></span>':'')+'</strong><small'+(bad?' class="pending"':'')+' role="status">'+esc(line)+'</small></div>'+
+    '<div class="sv-acts">'+(
+      s.state==='waiting'?(s.open?'<a class="st-btn" href="'+esc(s.open)+'" target="_blank" rel="noopener noreferrer"><span>Open the page</span></a>':'')+act('service-cancel','Cancel','quiet'):
+      busy?'':
+      s.state==='sign-in'?act('service-connect','Sign in')+act('service-disconnect','Disconnect','quiet'):
+      s.state==='failed'?act('service-check','Try again')+act('service-disconnect','Disconnect','quiet'):
+      s.state==='off'?act('service-connect','Switch on')+act('service-disconnect','Disconnect','quiet'):
+      on?act('service-disconnect','Disconnect','quiet'):act('service-connect',s.problem?'Try again':'Connect'))+'</div></div>';
+}
+function svFill(has){
+  const all=has.services||[], on=s=>!!s.state;
+  stKeepFill($('#svGrid'),JSON.stringify([all,[..._svBusy]]),()=>[...all.filter(on),...all.filter(s=>!on(s))].map(svCard).join(''));
+  stKeepFill($('#svGithub'),JSON.stringify(has.github||{}),()=>stNeedsGithub(has.github||{}));
+  stKeepFill($('#svOwn'),JSON.stringify(has.mcp||{}),()=>stNeedsServers(has.mcp||{}));
+  const own=$('#svOwnFold'), token=$('#svTokenFold'), github=all.find(s=>s.id==='github')||{};
+  // What somebody set up, or has to see to, isn't folded away. Once: closing it again is up to them.
+  if(!own.dataset.shown&&(has.mcp||{}).servers&&(has.mcp.servers.length||has.mcp.problem)){ own.open=true; own.dataset.shown='1'; }
+  if(github.problem&&token.dataset.shown!==github.problem){ token.open=true; token.dataset.shown=github.problem; }
+}
+async function svChange(what,id,name){
+  if(_svBusy.has(id)) return;
+  _svBusy.add(id); stStatus(''); stFillNeeds();
+  const since=mm.changes;
+  try{ adoptSettings(await api('/api/servers',what==='check'?{do:what,name}:{do:what,service:id}),since); }
+  catch(e){ stStatus(e.message||'That didn\u2019t work. Try again.',true); }
+  _svBusy.delete(id); stRenderToolGroups();
 }
 // The person's own calendars and mailboxes. A password typed into a chat stays in that chat, and a
 // model in the cloud reads it. Typed here it goes to the service it is for, and nowhere else.
@@ -7283,13 +7327,13 @@ async function stAccount(change){
 // so by itself.
 let _stChromeTimer=null;
 function stWatchChrome(){
-  const starting=(((state.settings||{}).connections||{}).mcp||{}).servers||[];
-  const looks=(stToolsOn('browser')||stToolsOn('mcp')&&starting.some(s=>s.state==='starting'))&&_stPane==='tools'&&!$('#settingsModal').classList.contains('hidden');
+  const has=(state.settings||{}).connections||{}, rows=[...((has.mcp||{}).servers||[]),...(has.services||[])];
+  const looks=(_stPane==='tools'&&stToolsOn('browser')||_stPane==='connections'&&rows.some(s=>/^(starting|waiting)$/.test(s.state)))&&!$('#settingsModal').classList.contains('hidden');
   clearTimeout(_stChromeTimer); _stChromeTimer=null;
   if(looks) _stChromeTimer=setTimeout(async()=>{
     try{ const now=await api('/api/connections'); if(state.settings) state.settings.connections=now; }catch(e){}
     stFillNeeds();
-  },2000);
+  },_stPane==='connections'?800:2000);
 }
 async function stGithub(token,btn){
   btn.disabled=true;
@@ -7297,12 +7341,20 @@ async function stGithub(token,btn){
   btn.disabled=false;
   if(ok) stStatus(!token?'Token removed':has.problem?'':'Token saved');
 }
-$('#stPane-tools').addEventListener('click',e=>{
+const ST_BOTH=['#stPane-tools','#stPane-connections'];
+const stOn=(kind,act)=>ST_BOTH.forEach(pane=>$(pane).addEventListener(kind,act));
+stOn('click',e=>{
   const btn=e.target.closest('button[data-do]'); if(!btn) return;
   const what=btn.dataset.do, has=((state.settings||{}).connections||{}).browser||{};
   const copy=(text,label)=>copyText(text).then(()=>flashBtn(btn,'Copied',label)).catch(()=>flashBtn(btn,'Failed',label));
   if(what==='copy-page') copy('chrome://extensions','Copy address');
   else if(what==='copy-extension') copy(has.folder,'Copy path');
+  else if(what==='open-connections') stSelectPane('connections',{focus:true});
+  else if(what==='service-connect'||what==='service-cancel') svChange(what.slice(8),btn.dataset.name);
+  else if(what==='service-check'){ const one=((state.settings||{}).connections.services||[]).find(s=>s.id===btn.dataset.name); svChange('check',one.id,one.name); }
+  else if(what==='service-disconnect') showConfirm(btn.dataset.name==='github'?'Cagentic forgets the key it uses for GitHub.':'Cagentic signs out there and forgets its key. What is in the service stays as it is.',
+    ()=>svChange('disconnect',btn.dataset.name),{title:btn.getAttribute('aria-label')+'?',ok:'Disconnect'});
+  else if(what==='server-sign-in') stServer({do:'sign-in',name:btn.dataset.name});
   else if(what==='github-remove') stGithub('',btn);
   else if(what==='github-save'){
     const box=$('#setGithubToken');
@@ -7331,10 +7383,10 @@ $('#stPane-tools').addEventListener('click',e=>{
       ()=>stAccount({do:'remove',kind:btn.dataset.kind,id:btn.dataset.name}),{title:'Disconnect \u201c'+name+'\u201d?',ok:'Disconnect'});
   }
 });
-$('#stPane-tools').addEventListener('change',e=>{
+stOn('change',e=>{
   if(e.target.dataset.do==='server-switch') stServer({do:'switch',name:e.target.dataset.name,on:e.target.checked});
 });
-$('#stPane-tools').addEventListener('keydown',e=>{
+stOn('keydown',e=>{
   if(e.key!=='Enter'||e.target.tagName!=='INPUT') return;
   const go=e.target.id==='setGithubToken'?$('[data-do="github-save"]'):e.target.closest('.st-join')?$('[data-do="account-add"]'):/^newPassword-/.test(e.target.id)?e.target.nextElementSibling:null;
   if(go){ e.preventDefault(); go.click(); }

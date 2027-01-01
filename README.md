@@ -227,9 +227,23 @@ Times are read the way people say them, in English, German and Turkish: "tomorro
 
 When you launch Cagentic, overdue reminders are surfaced in the greeting so they don't get lost.
 
-## Configuring MCP servers
+## Connecting Notion, GitHub and other services
 
-[Model Context Protocol](https://modelcontextprotocol.io/) servers let Cagentic talk to outside services. A server's own page usually shows a block that starts with `"mcpServers"`, for Claude Desktop, Cursor or VS Code. Paste it into **Settings > Tools > MCP servers** in the app, with your own key in it. The command that many pages show instead, such as `claude mcp add …` or `npx …`, works there too. Settings also shows how each server is doing, and has its switch.
+Open **Settings > Connections** in the app (the sidebar has a button for it), pick a service and sign in on its own page in your browser. Then ask: "what's still open on my Rome page in Notion?" Notion, Linear, Todoist, Vercel, Supabase, Sentry, Canva, Airtable, Jira and Confluence, Miro, Stripe, Cloudflare, Netlify and Hugging Face are there. GitHub takes the account that Git or GitHub's `gh` is signed in with on this computer, or a token you paste.
+
+In a terminal, or in any chat:
+
+```
+› /mcp connect notion           # opens your browser to sign in
+› /mcp disconnect notion        # forgets the sign-in
+› connect my linear             # asking for it works, too
+```
+
+Looking something up in such a service runs without asking. Creating, changing and deleting asks each time, with what will be sent. The sign-in is kept on this computer, and on Windows it is encrypted for your account.
+
+### Other MCP servers
+
+Every other [Model Context Protocol](https://modelcontextprotocol.io/) server works as well. Its own page usually shows a block that starts with `"mcpServers"`, for Claude Desktop, Cursor or VS Code. Paste it under **Settings > Connections > Another MCP server**, with your own key in it. The command that many pages show instead, such as `claude mcp add …` or `npx …`, works there too. A hosted server that wants a sign-in gets a button for it.
 
 Or put the block into `~/.config/cagentic/config.json` as it is (on Windows: `%USERPROFILE%\.config\cagentic\config.json`). It counts at once, without a restart:
 
@@ -239,7 +253,7 @@ Or put the block into `~/.config/cagentic/config.json` as it is (on Windows: `%U
     "notion": {
       "command": "npx",
       "args": ["-y", "@notionhq/notion-mcp-server"],
-      "env": {"NOTION_TOKEN": "secret_xxxxxxxxxxxx"}
+      "env": {"NOTION_TOKEN": "..."}
     },
     "hosted": {
       "url": "https://example.com/mcp",
@@ -259,7 +273,7 @@ Then ask for something the server can do, or look at it first:
 › summarize the last 5 docs I touched in google drive
 ```
 
-A server starts when it is first needed. With `npx` or `uvx` in front, the first start downloads it, which can take a few minutes. Every call to a tool asks first, with what will be sent. Only add servers you trust: each one is a program that runs on your computer, or a service that gets what is sent to it. `/config` and the model see that a server is set up, never its keys.
+A server starts when it is first needed. With `npx` or `uvx` in front, the first start downloads it, which can take a few minutes. Every call to a tool of such a server asks first, with what will be sent. Only add servers you trust: each one is a program that runs on your computer, or a service that gets what is sent to it. `/config` and the model see that a server is set up, never its keys.
 
 ## Slash commands
 
@@ -287,6 +301,8 @@ A server starts when it is first needed. With `npx` or `uvx` in front, the first
 |---|---|
 | `/mcp` | the MCP servers and how each one is doing |
 | `/mcp <server>` | start that server and list its tools |
+| `/mcp connect <service>` | sign in to Notion, Linear, GitHub and others in your browser |
+| `/mcp disconnect <service>` | forget that sign-in |
 | `/browser` | Chrome extension status + setup steps |
 | `/token` | pair a phone with the desktop app (paused for now, see [below](#the-gateway--the-desktop-app)) |
 
@@ -471,8 +487,8 @@ The gateway is a chat surface, not a dashboard — there are no separate
 workspace pages to keep in sync. Ask for your inbox, calendar, deadlines,
 goals, or routines in the conversation and the assistant reads and writes the
 same local data through the `inbox_*`, `calendar_event_*`, `goal_*`,
-`routine_*`, and `personal_briefing` tools. Configured MCP servers remain the
-bridge to services such as Notion, Drive, and Slack.
+`routine_*`, and `personal_briefing` tools. Services you connect
+(Settings > Connections) bring tools of their own.
 
 When an answer is easier to read as a picture, the assistant calls
 `show_widget` and the card stands in the answer, where it was asked for: bar, line

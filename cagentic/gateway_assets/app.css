@@ -2381,6 +2381,20 @@ kbd {
 .st-steps .st-btn { height: 24px; min-height: 24px; margin-left: var(--s-1); padding: 0 var(--s-2); vertical-align: baseline; }
 .st-note-row { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--s-4); }
 .st-note-row .st-btn { flex: none; }
+/* Services to connect: two beside each other, each with its own button. */
+.sv-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr)); gap: var(--s-2); }
+.sv-card { display: grid; grid-template-columns: 32px minmax(0, 1fr) auto; align-items: center; gap: var(--s-1) var(--s-3); min-height: 68px; padding: var(--s-3); border: 1px solid var(--border); border-radius: var(--r-control); }
+.sv-mark { display: grid; place-items: center; width: 32px; height: 32px; border: 1px solid var(--border); border-radius: 8px; color: var(--text-2); font-size: var(--fs-sm); font-weight: 600; }
+.sv-card.on .sv-mark { background: var(--text); border-color: var(--text); color: var(--bg); }
+.sv-text { min-width: 0; }
+.sv-text > strong { display: flex; align-items: center; gap: var(--s-2); color: var(--text); font-size: var(--fs-sm); font-weight: 500; line-height: 1.4; }
+.sv-text > small { display: block; color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.4; overflow-wrap: anywhere; }
+.sv-text > small.pending { color: var(--hot); }
+.sv-acts { display: flex; gap: var(--s-1); }
+/* Two buttons beside a sentence leave it no room. */
+.sv-card.bad .sv-acts, .sv-card:has(.sv-acts > :nth-child(2)) .sv-acts { grid-column: 2 / -1; }
+.sv-box { padding-top: var(--s-4); }
+a.st-btn { text-decoration: none; }
 /* A part of a pane that stays closed until someone wants it. */
 .st-fold > summary { display: flex; align-items: center; gap: var(--s-2); width: fit-content; min-height: 32px; margin-left: calc(-1 * var(--s-1)); padding: 0 var(--s-3) 0 var(--s-1); border-radius: var(--r-control); color: var(--text); font-size: var(--fs-sm); font-weight: 600; list-style: none; cursor: pointer; }
 .st-fold > summary::-webkit-details-marker { display: none; }

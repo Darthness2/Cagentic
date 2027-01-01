@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import webbrowser
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
@@ -91,6 +92,25 @@ def test_a_token_that_ran_out_is_renewed_without_a_word(chat, service):
         "authorization_code",
         "refresh_token",
     ]
+
+
+def test_a_service_that_gives_every_program_a_secret(chat, service):
+    service.wants_secret = True
+    manager = connect(chat, service)
+    asked = {what: form for what, form in service.asked}
+    assert asked["register"]["token_endpoint_auth_method"] == "client_secret_post"
+    assert asked["token"]["client_secret"] == "only-ours"
+    service.valid.clear()
+    assert manager.get("notion").call_tool("notion-search", {"query": "x"})["content"]
+
+
+def test_what_our_site_says_about_us_is_what_the_app_does():
+    """Some services read who we are from there. A port that isn't in it is refused."""
+    about = json.loads((Path(__file__).parents[1] / "site/oauth/client.json").read_text("utf-8"))
+    assert about["client_id"] == mcp_auth.CLIENT_DOCUMENT
+    ports = [urlsplit(back).port for back in about["redirect_uris"]]
+    assert ports == list(mcp_auth.PORTS)
+    assert {urlsplit(back).path for back in about["redirect_uris"]} == {"/callback"}
 
 
 def test_several_at_once_renew_it_only_once(chat, service):
@@ -395,7 +415,7 @@ def test_github_uses_the_account_that_git_has(chat, monkeypatch):
 def test_without_an_account_it_says_what_to_do(chat, monkeypatch):
     monkeypatch.setattr(github.processes, "program", lambda name: None)
     said = dispatch("mcp_connect", {"service": "github"}, chat.ctx)
-    assert said.startswith("ERROR: Git on this computer isn't signed in") and "gh auth" in said
+    assert said.startswith("ERROR: Git on this computer isn't signed in") and "token" in said
 
 
 def test_asking_git_never_waits_for_an_answer(tmp_path, monkeypatch):

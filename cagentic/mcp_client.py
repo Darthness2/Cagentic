@@ -592,7 +592,7 @@ class MCPManager:
                 state, said = "idle", "Starts when it is needed"
             row = {"name": name, "state": state, "said": said, "tools": tools}
             if (attempt := self.attempts.get(name)) and not attempt.done.is_set():
-                row |= {"state": "waiting", "said": "Sign in in your browser…"}
+                row |= {"state": "waiting", "said": "Waiting for you in your browser…"}
                 row["open"] = attempt.address
             rows.append(row)
         return rows
