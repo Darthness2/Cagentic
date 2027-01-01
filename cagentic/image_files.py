@@ -125,7 +125,8 @@ _BUILDS: dict[str, tuple[Piece, ...]] = {
             450331959,
             "b5af0f0f6ef5e758646ff217bada1ac2a922890c9ffab1871120efcd1a9f51c7",
         ),
-        # NVIDIA's own libraries. Without them the program doesn't even start.
+        # NVIDIA's own libraries. The program links to them, and to the driver's nvcuda.dll: on a
+        # computer without that driver it doesn't even start, and Vulkan's is taken.
         _built(
             "cudart-sd-bin-win-cu12-x64.zip",
             563452046,
@@ -381,7 +382,7 @@ def devices(tool: Path) -> list[str]:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=60,
+            timeout=300,  # the first time, a Mac compiles it for its graphics chip: 18 s on a slow one
             cwd=tool.parent,
             env=processes.child_environment(),
             **processes.own_group(),
