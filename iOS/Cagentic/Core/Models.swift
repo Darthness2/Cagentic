@@ -28,7 +28,8 @@ nonisolated struct Model: Identifiable, Equatable, Sendable {
             if !unsupported.isEmpty {
                 said.append("Can’t run")
             } else if let fit = ["good": "Runs well", "slow": "Runs slowly", "no": "Too big for this computer"][json["fit"].text] {
-                said.append(fit)
+                let engine = spec.hasPrefix("magnitude:") && json["fit"].text != "no" ? " with Magnitude" : ""
+                said.append(fit + engine)
             }
             if sees == true { said.append("Sees pictures") }
         }
