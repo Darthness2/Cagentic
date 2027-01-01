@@ -25,7 +25,7 @@ nonisolated enum LineError: Error, Equatable {
     var words: String {
         switch self {
         case .away: "Your computer can’t be reached."
-        case .notAllowed: "Cagentic isn’t allowed to use your network."
+        case .notAllowed: "Cagentic can’t use your network."
         case .unpaired: "This iPhone is no longer paired with the computer."
         case .refused(let text, _, _): text.isEmpty ? "That didn’t work. Try again." : text
         }

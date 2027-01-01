@@ -217,7 +217,8 @@ actor SecureLine: Line {
     }
 
     private nonisolated static func meaning(_ error: URLError) -> any Error {
-        if error.code == .cancelled { return CancellationError() }
+        // "Cancelled" is also what a refused certificate comes back as, and nobody took that back.
+        if error.code == .cancelled { return Task.isCancelled ? CancellationError() : LineError.away }
         // What iOS answers while the question about the local network is open, or after a "no".
         if error.code == .notConnectedToInternet || "\(error.userInfo)".contains("Local network prohibited") {
             return LineError.notAllowed

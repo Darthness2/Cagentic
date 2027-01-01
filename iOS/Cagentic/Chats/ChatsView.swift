@@ -233,7 +233,7 @@ struct TroubleRow: View {
 
     private var advice: String {
         switch error {
-        case .notAllowed: "Turn on Local Network for Cagentic in the iPhone’s Settings."
+        case .notAllowed: "Check that Wi-Fi is on, and that Cagentic has Local Network turned on in the iPhone’s Settings."
         case .unpaired: "Remove it here, then connect it again with a new QR code."
         default: "It has to be on, with Cagentic running. Away from your Wi-Fi, Tailscale has to be on here and there."
         }
