@@ -259,7 +259,11 @@ system depends on:
 The tools stand on leaves that hold what went wrong before: `text_files.py` (a file keeps its
 encoding, byte order mark and line ends), `documents.py` (Office and PDF, with `aes.py` for a PDF
 that anybody may open and nobody may change), `search.py` (glob and
-grep, the same with and without ripgrep), `known_folders.py` (where Desktop and Documents really are
+grep, the same with and without ripgrep), `made_files.py` (Word, Excel, PowerPoint and PDF files out of the Markdown that `write_file` gets
+for such a name: `make_docx.py`, `make_xlsx.py` with `formulas.py`, `make_pptx.py`, `make_pdf.py`
+with `fonts.py`; it keeps what each was made from, by the file's checksum, so `read_file` and
+`edit_file` work on that text, and never writes over a file another program has saved),
+`known_folders.py` (where Desktop and Documents really are
 when OneDrive has them), `processes.py`, `web.py` and `web_text.py` (a page as the
 article a person reads; every hop checked, every wait with an end).
 

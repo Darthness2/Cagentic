@@ -33,6 +33,7 @@ from . import documents as _documents
 from . import inbox as _inbox
 from . import integrations as _integrations
 from . import known_folders, mcp_catalog, text_files, ui, web_text, when
+from . import made_files as _made_files
 from . import notes as _notes
 from . import personal_os as _personal_os
 from . import proactive as _proactive
@@ -257,12 +258,12 @@ _STREAM_BYTES = 50_000_000
 _PICTURES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".tif", ".tiff"})
 
 # Names that promise a format plain text can't be, and what to write instead. A model asked for
-# "my essay as a Word file" writes its text into essay.docx, and then Word refuses to open it.
+# "my essay as a Word file" wrote its text into essay.docx, and then Word refused to open it. The
+# formats in `made_files.KINDS` are made from that text now; these can't be.
 _NOT_FROM_TEXT = {
-    **dict.fromkeys((".docx", ".doc", ".odt"), "Save it as .html, which Word opens, or as .md"),
-    **dict.fromkeys((".xlsx", ".xls", ".ods"), "Save it as .csv, which Excel opens"),
-    **dict.fromkeys((".pptx", ".ppt", ".odp"), "Save it as .html or .md"),
-    ".pdf": "Save it as .html, which a browser can print to PDF, or as .md",
+    **dict.fromkeys((".doc", ".odt", ".rtf"), "Save it as .docx"),
+    **dict.fromkeys((".xls", ".ods", ".xlsm"), "Save it as .xlsx"),
+    **dict.fromkeys((".ppt", ".odp"), "Save it as .pptx"),
     **dict.fromkeys(_PICTURES, "A drawing can be saved as .svg"),
     **dict.fromkeys(
         (".zip", ".gz", ".tar", ".7z", ".rar", ".exe", ".dll", ".msi"), "Make it with a command"
@@ -455,8 +456,11 @@ def t_read_file(args: dict, ctx: ToolContext) -> str:
 
     # PDF and Office files get their text extracted; everything else is read as text.
     kind = p.suffix.lower().lstrip(".") if _documents.is_document(p) else None
+    source = _made_files.source(p) if kind else None
     try:
-        if kind:
+        if source is not None:
+            lines = text_files.split_lines(source)
+        elif kind:
             lines = text_files.split_lines(_documents.whole_text(p, version or ""))
         elif p.stat().st_size > _STREAM_BYTES:
             return _read_big(path, p, start, end)
@@ -487,9 +491,13 @@ def t_read_file(args: dict, ctx: ToolContext) -> str:
         header = f"{path}  ({_count(total, 'line')})"
     else:
         header = f"{path}  (lines {start}-{last} of {total})"
-    if kind:
+    if source is not None:
+        header += f"  the Markdown this {kind} was made from; change it with edit_file"
+    elif kind:
         header += f"  text taken out of the {kind}"
     out = f"{header}\n{body}"
+    if source is not None and last == total and (sums := _made_files.worked_out(p, source)):
+        out += f"\n{sums}"
     if last < start + len(chosen) - 1:
         _remember_truncated(
             f"{header}\n" + "\n".join(f"{n:>5}  {ln}" for n, ln in enumerate(chosen, start))
@@ -619,7 +627,10 @@ def _record_edit(
     after: str,
     op: str,
     encoding: text_files.Encoding | None = None,
+    made: tuple[bytes | None, bytes] | None = None,
 ) -> None:
+    """Note a change, so that it can be undone. *made* is the file before and after it where
+    `before` and `after` are only what it was made from."""
     state = getattr(ctx, "state", None)
     if state is not None:
         import time as _t
@@ -637,6 +648,7 @@ def _record_edit(
                 # What the file was in, for the undo. Take the last accented letter out of a
                 # Windows-1252 file and nothing in it says so any more.
                 "encoding": encoding,
+                "made": made,
                 # Which user turn produced this edit — /rewind restores whole
                 # turns, not individual writes.
                 "turn": int(getattr(state, "turn_index", 0)),
@@ -680,22 +692,26 @@ def revert_edits(entries: list[dict]) -> tuple[int, list[str]]:
     found those "changed after Cagentic's edit", so it could never succeed.
     """
     problems: list[str] = []
-    now: dict[Path, str | None] = {}
+    now: dict[Path, str | bytes | None] = {}
     for entry in entries:
         path = Path(entry["path"])
         created = entry.get("op", "edit") == "create"
+        was, is_now = entry.get("made") or (entry.get("before", ""), entry.get("after", ""))
         try:
             if path not in now:
-                now[path] = _read_text_robust(path) if path.exists() else None
+                read = (
+                    path.read_bytes if entry.get("made") else lambda at=path: _read_text_robust(at)
+                )
+                now[path] = read() if path.exists() else None
         except (OSError, ValueError) as exc:
             problems.append(f"{path} couldn't be read: {getattr(exc, 'strerror', None) or exc}")
             now[path] = None
             continue
         if now[path] is None and not created:
             problems.append(f"{path} no longer exists")
-        elif now[path] not in (None, entry.get("after", "")):
+        elif now[path] not in (None, is_now):
             problems.append(f"{path} changed after Cagentic's edit, so it was left as it is")
-        now[path] = None if created else entry.get("before", "")
+        now[path] = None if created else was
     if problems:
         return 0, list(dict.fromkeys(problems))
 
@@ -708,6 +724,8 @@ def revert_edits(entries: list[dict]) -> tuple[int, list[str]]:
                 held[path] = path.read_bytes() if path.exists() else None
             if entry.get("op", "edit") == "create":
                 path.unlink(missing_ok=True)
+            elif entry.get("made"):
+                text_files._put(path, entry["made"][0], path.exists())
             else:
                 # Same raw write the edit tools use: Path.write_text would
                 # translate "\n" to os.linesep and turn an LF file into CRLF
@@ -1080,15 +1098,20 @@ class Change:
     done: str  # what the tool answers once it is written
     note: str = ""
     encoding: text_files.Encoding | None = None
+    make: bool = False  # `after` is what a Word, Excel, PowerPoint or PDF file is made from
 
 
 def _text_to_edit(path: str, p: Path) -> tuple[str, text_files.Encoding]:
     """The text of a file that is about to be changed. Raises ToolError when that can't work."""
     if _documents.is_document(p):
+        if (source := _made_files.source(p)) is not None:
+            return source, text_files.UTF8
+        kind = p.suffix.lower()
         raise ToolError(
-            f"{path} is a {p.suffix.lower()} document. read_file shows its text, but these tools "
-            "write plain text, and that would destroy it. Save the new version as another file, "
-            "for example .html or .md."
+            f"{path} is a {kind} document that was made or changed with another program. "
+            "read_file shows its text, but writing that back would lose its design, pictures and "
+            f"comments. Save the new version as another {kind if kind in _made_files.KINDS else '.docx'} "
+            "file with write_file, and say so."
         )
     try:
         return text_files.load(p)
@@ -1105,7 +1128,7 @@ def _check_new_name(path: str, p: Path, content: str) -> None:
     """Refuse a file name that can't become what it says."""
     suffix = p.suffix.lower()
     instead = _NOT_FROM_TEXT.get(suffix)
-    if instead and not content.startswith("%PDF-"):
+    if instead:
         raise ToolError(
             f"write_file writes plain text, and no program would open that as a {suffix} file. "
             f"{instead}."
@@ -1124,6 +1147,14 @@ def _plan_write(args: dict, root: Path, ctx: ToolContext | None) -> Change:
     if isinstance(content, (dict, list)) and str(path).lower().endswith(".json"):
         # The object itself, where its text was asked for. There is one way to write it down.
         content = json.dumps(content, indent=2, ensure_ascii=False) + "\n"
+    kind = Path(str(path)).suffix.lower()
+    # A PDF that comes as its own source code is a text like any other.
+    make = kind in _made_files.KINDS and not str(content).startswith("%PDF-")
+    if make:
+        try:
+            content = _made_files.as_text(content, kind)
+        except _made_files.MakeError as exc:
+            raise ToolError(str(exc)) from exc
     if not isinstance(content, str):
         raise ToolError(f"'content' must be a string, got {type(content).__name__}")
     if not isinstance(path, str) or not path.strip():
@@ -1143,7 +1174,13 @@ def _plan_write(args: dict, root: Path, ctx: ToolContext | None) -> Change:
         raise ToolError(blocked.removeprefix("ERROR: "))
     # Read verbatim so the undo snapshot restores the original bytes, line
     # endings included.
-    before, encoding = _text_to_edit(path, p) if existed else ("", None)
+    before: str
+    encoding: text_files.Encoding | None
+    if existed and make and _made_files.source(p) is None and _made_files.is_ours(p):
+        # Made here, on another computer or long ago. Nothing is lost with a new one.
+        before, encoding = "", text_files.UTF8
+    else:
+        before, encoding = _text_to_edit(path, p) if existed else ("", None)
     if not existed:
         _check_new_name(path, p, content)
     if before.strip() and not content.strip() and not args.get("allow_empty"):
@@ -1162,7 +1199,13 @@ def _plan_write(args: dict, root: Path, ctx: ToolContext | None) -> Change:
         # batch label specified".
         content = _norm_eol(content).replace("\n", "\r\n")
     op = "write" if existed else "create"
-    return Change(path, p, before, content, op, f"wrote {path}", encoding=encoding)
+    _check_made(make, path, content)
+    return Change(path, p, before, content, op, f"wrote {path}", encoding=encoding, make=make)
+
+
+def _check_made(make: bool, path: str, text: str) -> None:
+    if why := make and _made_files.problem(Path(path).suffix.lower(), text):
+        raise ToolError(f"{path} can't be made from that: {why}.")
 
 
 def _plan_edit_file(args: dict, path: str, p: Path, before: str) -> Change:
@@ -1318,6 +1361,8 @@ def plan_change(name: str, args: dict, root: Path, ctx: ToolContext | None = Non
         # nothing, and stood in the chat as a failure.
         raise ToolError(blocked.removeprefix("ERROR: "))
     change.encoding = encoding
+    change.make = _documents.is_document(p)  # and its text was known, or there was no edit
+    _check_made(change.make, path, change.after)
     if change.after == before:
         raise ToolError(f"{path} already says that, so nothing would change")
     if before.strip() and not change.after.strip() and not args.get("allow_empty"):
@@ -1377,6 +1422,8 @@ def apply_change(name: str, args: dict, ctx: ToolContext) -> str:
         return f"OK: {change.path} already has exactly this text, so it was left alone"
     if not ctx.confirm("file change", change.done):
         return "ERROR: user denied edit"
+    if change.make:
+        return _make_file(change, ctx)
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
         encoding, letters = _for_windows_programs(change)
@@ -1388,6 +1435,24 @@ def apply_change(name: str, args: dict, ctx: ToolContext) -> str:
     said = (change.note, recoded and f"NOTE: {recoded}", letters)
     notes = "".join(f"\n{note}" for note in said if note)
     return f"OK: {change.done} +{adds} -{dels}{notes}" + _syntax_note(p, before, after)
+
+
+def _make_file(change: Change, ctx: ToolContext) -> str:
+    """Write a Word, Excel, PowerPoint or PDF file, made from the text that was approved."""
+    p = change.file
+    try:
+        data, about, notes = _made_files.make(p, change.after)
+    except _made_files.MakeError as exc:
+        return f"ERROR: {change.path} can't be made from that: {exc}."
+    try:
+        held = p.read_bytes() if p.exists() else None
+        p.parent.mkdir(parents=True, exist_ok=True)
+        text_files._put(p, data, held is not None)
+    except OSError as exc:
+        return f"ERROR: {_not_saved(change.path, p, exc)}"
+    _record_edit(ctx, p, change.before, change.after, change.op, made=(held, data))
+    said = (change.note, *(f"NOTE: {note}" for note in notes))
+    return f"OK: {change.done}  ({about})" + "".join(f"\n{note}" for note in said if note)
 
 
 def t_write_file(args: dict, ctx: ToolContext) -> str:
@@ -5086,8 +5151,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "write_file",
             "description": (
-                "Create a file or replace all of its text. Can't make .docx, .xlsx, .pdf "
-                "or pictures: write .html, .md or .csv. Asks for approval."
+                "Create a file or replace its text. A .docx, .xlsx, .pptx or .pdf is made from "
+                "Markdown: ## for each slide, a table per sheet, =SUM(B2:B9) in cells."
             ),
             "parameters": {
                 "type": "object",

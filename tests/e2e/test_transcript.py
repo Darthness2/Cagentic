@@ -97,6 +97,22 @@ CASES: dict[str, list[tuple]] = {
     ],
     "approve": [("", "I will write it.", [call("write_file", path="new.txt", content="hi\n")])]
     + [("", "Written.", [])],
+    "workbook": [
+        (
+            "",
+            "",
+            [
+                call(
+                    "write_file",
+                    path="budget.xlsx",
+                    content="## Monthly\n\n| Item | Qty | Price | Total |\n|---|---:|---:|---:|\n"
+                    "| Rent | 1 | $1,200.00 | =B2*C2 |\n| Food | 4 | $85.50 | =B3*C3 |\n"
+                    "| **Total** | | | =SUM(D2:D3) |\n",
+                )
+            ],
+        ),
+        ("", "Your budget is ready. A month comes to **$1,542.00**.", []),
+    ],
     "twice": [
         ("", "Two files.", [call("write_file", path=f"{n}.txt", content="hi\n") for n in "ab"]),
         ("", "Written.", []),
@@ -1145,6 +1161,29 @@ def test_a_file_a_reply_wrote_stands_at_its_end(app, page, monkeypatch) -> None:
     (app[0].agent.state.workspace / "new.txt").unlink()
     page.locator(".made-files .made-file button").nth(0).click()
     page.wait_for_selector("#appToast.show:has-text('new.txt isn’t there any more.')")
+
+
+def test_a_document_it_made_opens_and_is_shown_as_what_it_says(app, page, monkeypatch) -> None:
+    from cagentic import open_file
+
+    opened: list[str] = []
+    monkeypatch.setattr(open_file, "open_file", lambda path: opened.append(path.name))
+    say(page, "workbook")
+    finish(page)
+    for live in (True, False):
+        if not live:
+            reloaded(page)
+        page.locator(".made-files .made-file button").nth(0).click()
+        until(lambda: opened == ["budget.xlsx"])
+        opened.clear()
+        page.evaluate("document.querySelector('.tool-activity').open = true")
+        line = page.locator("button.tool-line")
+        if line.get_attribute("aria-expanded") != "true":
+            line.click()
+        assert "3 rows" in line.inner_text()
+        assert page.locator(".tool-view table td").first.inner_text() == "Rent"
+    page.get_by_role("button", name="Undo", exact=True).click()
+    until(lambda: not (app[0].agent.state.workspace / "budget.xlsx").exists())
 
 
 def test_a_change_to_a_file_is_undone_where_it_is_shown(app, page) -> None:

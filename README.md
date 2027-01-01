@@ -11,6 +11,7 @@ Cagentic **remembers things about you** across sessions, keeps a persistent remi
 - **Web search & fetch** — DuckDuckGo search, full-page fetch with optional HTML-strip for readability.
 - **Files & shell** — read/edit/create files, run shell commands (each one asks for approval unless you `/yolo`).
 - **Reads PDFs & Office files** — `read_file` extracts the text of PDF, Word, Excel, PowerPoint and LibreOffice files, so you can ask Cagentic to summarize a contract, add up a spreadsheet, or review a résumé without converting anything first.
+- **Makes Word, Excel, PowerPoint & PDF files** — ask for a letter, a budget or a slide deck and get the real file, with working formulas in Excel. Nothing to install, and it works with small local models.
 - **MCP bridges** — point Cagentic at any MCP server (Notion, Google Drive, Slack,
   your own) and it can call their tools, read their resources and use their prompt
   templates. Two transports: `command` launches a local server over stdio, `url`

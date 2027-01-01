@@ -396,6 +396,8 @@ def _body(tool: str, args: dict, result: str, outcome: str) -> dict[str, Any] | 
     elif tool in EDIT_TOOLS:
         shown["wrote"], shown["diff"] = True, _change(tool, args)
         text = "" if shown["diff"] else str(args.get("content") or args.get("new_content") or "")
+        if text and re.search(r"(?i)\.(?:docx|xlsx|pptx|pdf)$", str(args.get("path") or "")):
+            shown["prose"] = shown["markdown"] = True  # what the document says, and looks like
     else:
         # The first line of these is a heading, which the step has said already.
         said_already = first.startswith("OK:") or bool(

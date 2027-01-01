@@ -4,6 +4,22 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## Unreleased
+
+- **Word, Excel, PowerPoint and PDF files.** Ask for "a letter as a Word document", "a budget in
+  Excel" or "six slides about volcanoes", and the file stands under the reply, one click from being
+  open. It needs no Office, no package and no internet, and small local models can do it too, because
+  they only write the text. Before, they were told to write a web page or a .csv.
+  - Word gets real headings, lists and tables; PowerPoint a slide for each heading, speaker notes, and
+    text that gets smaller or goes on to the next slide before it runs over the edge.
+  - Excel gets real numbers, amounts, per cents and dates, a sheet for each table, and formulas.
+    Cagentic works the everyday ones out itself, so the sum in the reply is the one in the file.
+  - "Make the title shorter" changes the file it made. One that you have changed in another program is
+    never written over: the new version becomes a second file. Undo brings back the very file.
+  - Not yet: pictures in the files, and Arabic, Hebrew or Hindi in a PDF (in Word they work).
+- **Spreadsheets are read with their formulas.** Only what they came to was read, so "why is this total
+  wrong?" could only be guessed at.
+
 ## 0.8.1.1 — 2027-01-01
 
 **The page on a phone is made for a phone.** A window on a computer looks as it did.
