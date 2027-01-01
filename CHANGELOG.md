@@ -4,6 +4,11 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## Unreleased
+
+- **The context meter always shows its number.** Under half full it was a bare bar, and "Context 12%" came
+  only with the pointer on it. On a phone it stays in the chat's menu until it is half full.
+
 ## 0.8.1.1 — 2027-01-01
 
 **The page on a phone is made for a phone.** A window on a computer looks as it did.
