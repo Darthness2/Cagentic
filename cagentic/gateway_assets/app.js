@@ -3863,13 +3863,11 @@ if(SR){
 // left: they came back into the box after sending.
 function dropDictation(){ if(vc.dictating) voiceEnd(); else if(recognizing&&recog) recog.abort(); }
 // With voice chat on this computer, its own ears write what is said, and nothing goes to anybody.
-async function toggleMic(){
+function toggleMic(){
   if(vc.on) return;
   if(vc.dictating){ voiceEnd(); return; }
-  if(!recognizing){
-    let s=null; try{ s=await voiceStatus(); }catch(e){}
-    if(s&&s.installed){ voiceDictate(); return; }
-  }
+  // Known since the page opened: asked for here, the first words were said to nobody.
+  if(!recognizing&&vc.status&&vc.status.installed){ voiceDictate(); return; }
   if(!SR){ toast(noVoiceHere(),true,voiceOffer()); input.focus(); return; }
   if(recognizing){ recog.stop(); } else {
     _dictationBase=input.value; _dictationStart=input.selectionStart??input.value.length; _dictationEnd=input.selectionEnd??_dictationStart;

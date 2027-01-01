@@ -393,6 +393,7 @@ function voiceWire(){
   // The microphone needs an address the browser trusts: this computer's own. A phone has plain http,
   // and in Chrome's side panel the page is a guest, which gets none.
   $('#voiceBtn').hidden=!window.isSecureContext||window.top!==window;
+  voiceStatus().catch(()=>{});
   $('#voiceBtn').onclick=voiceStart; $('#voiceEnd').onclick=()=>voiceEnd(); $('#voiceMute').onclick=voiceMute;
   $('#vmGo').onclick=()=>{ if(vc.status&&vc.status.installed){ closeDialog('#voiceModal'); voiceStart(); } else voiceDo('download'); };
   $('#vmCancel').onclick=()=>{ if(vc.status&&vc.status.downloading) voiceDo('cancel'); else closeDialog('#voiceModal'); };
