@@ -3,31 +3,31 @@ import XCTest
 /// The app the way a finger uses it. The demo needs nothing; the others talk to a real gateway that
 /// `iOS/tests/gateway.py` started, over the encrypted way a phone takes.
 final class AppTests: XCTestCase {
-    private var app: XCUIApplication!
-
-    override func setUp() {
-        continueAfterFailure = false
-        app = XCUIApplication()
+    @MainActor private lazy var app: XCUIApplication = {
+        let app = XCUIApplication()
         app.launchArguments = ["-fresh"]
-    }
+        return app
+    }()
 
-    private func see(_ element: XCUIElement, _ seconds: TimeInterval = 15, file: StaticString = #filePath, line: UInt = #line) {
+    override func setUp() { continueAfterFailure = false }
+
+    @MainActor private func see(_ element: XCUIElement, _ seconds: TimeInterval = 15, file: StaticString = #filePath, line: UInt = #line) {
         XCTAssert(element.waitForExistence(timeout: seconds), "\(element) never came", file: file, line: line)
     }
 
-    private func text(containing words: String) -> XCUIElement {
+    @MainActor private func text(containing words: String) -> XCUIElement {
         app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", words)).firstMatch
     }
 
     /// Written to a folder on the Mac; the workflow passes it on.
-    private func shot(_ name: String) {
+    @MainActor private func shot(_ name: String) {
         guard let folder = ProcessInfo.processInfo.environment["CAGENTIC_SHOTS"], folder.hasPrefix("/") else { return }
         Thread.sleep(forTimeInterval: 0.8)
         let picture = XCUIScreen.main.screenshot().pngRepresentation
         try? picture.write(to: URL(fileURLWithPath: folder).appendingPathComponent(name + ".png"))
     }
 
-    private func send(_ words: String) {
+    @MainActor private func send(_ words: String) {
         let field = app.textFields["message"].exists ? app.textFields["message"] : app.textViews["message"]
         see(field)
         field.tap()
@@ -35,7 +35,7 @@ final class AppTests: XCTestCase {
         app.buttons["Send"].tap()
     }
 
-    func testTheDemo() {
+    @MainActor func testTheDemo() {
         app.launch()
         see(app.buttons["Try the demo"])
         shot("1-welcome")
@@ -73,7 +73,7 @@ final class AppTests: XCTestCase {
         see(app.buttons["Connect your computer"])
     }
 
-    func testARealComputer() throws {
+    @MainActor func testARealComputer() throws {
         let link = ProcessInfo.processInfo.environment["CAGENTIC_LINK"] ?? ""
         try XCTSkipUnless(link.hasPrefix("cagentic://"), "no gateway was started")
         app.launchEnvironment["CAGENTIC_LINK"] = link

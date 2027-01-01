@@ -78,6 +78,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.cagentic.mobile.uitests
+        # XCTestCase belongs to no actor, and a class can't belong to more than its parent does.
+        SWIFT_DEFAULT_ACTOR_ISOLATION: nonisolated
         GENERATE_INFOPLIST_FILE: YES
 
 schemes:
