@@ -267,6 +267,8 @@ def as_it_takes(tool: dict, given: dict, as_type: Callable[[Any, dict], Any]) ->
     schema, sent = _schema(tool), {}
     takes, needs = schema.get("properties"), schema.get("required") or []
     for key, value in given.items():
+        if value == {} and isinstance(needs, list) and key not in needs:
+            continue  # "parent": {}, for a page that goes nowhere in particular
         spec = takes.get(key) if isinstance(takes, dict) else None
         kind = spec.get("type") if isinstance(spec, dict) else None
         # Of one type only: where a text or nothing may stand, "5" is the text.

@@ -15,6 +15,9 @@ publishes a release.
 - **The model uses a connected service by itself.** Its tools stand beside Cagentic's own ones, where
   the model had to ask for a list and go through a second tool before. When your services have
   more tools than the model's context has room for, it gets as many as fit and looks up the rest.
+- **Small models get to the answer.** Qwen3 4B searched Notion, listed what it had found and asked
+  whether it should open a page. Now it opens the page and answers from it. An id it made up, such as
+  "your_page_id", is never sent.
 - **Looking something up in a service you connected from that page no longer asks.** Creating,
   changing, sending and deleting still do, each time, and so does everything of a server you added
   yourself.

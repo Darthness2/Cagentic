@@ -302,6 +302,10 @@ def test_an_id_that_is_only_a_place_for_one_is_never_sent(chat, service):
     call = {"server": "notion", "tool": "notion-create-page", "arguments": made}
     said = dispatch("mcp_call", call, chat.ctx)
     assert said.startswith("ERROR") and "your_page_id" in said and not service.called
+    assert "without 'parent'" in said
+    made["parent"] = {}  # what it makes of that
+    assert dispatch("mcp_call", call, chat.ctx) == "Roadmap 2027"
+    assert service.called[-1]["arguments"] == {"title": "Packing list"}
     # Words that only look like it are the person's.
     made = {"title": "your_page_id", "parent": {"page_id": "1f2a-77"}}
     assert dispatch("mcp_call", {**call, "arguments": made}, chat.ctx) == "Roadmap 2027"
