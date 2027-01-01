@@ -6204,7 +6204,7 @@ function syncComposerState(){
   // turn above the box. Only a command can't wait, because it acts on the chat as it is now.
   const next=state.busy&&something&&!commandIn(typed);
   input.disabled=!state.bootReady;
-  $('#attachBtn').disabled=$('#researchBtn').disabled=!state.bootReady;
+  $('#attachBtn').disabled=!state.bootReady; $('#researchBtn').disabled=!state.bootReady;
   $('#researchBtn').setAttribute('aria-pressed',String(researchIn(input.value)!==null));
   $('#micBtn').disabled=state.busy||!state.bootReady;
   sendBtn.classList.toggle('hidden',state.busy&&!next);
