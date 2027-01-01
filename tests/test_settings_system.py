@@ -1021,3 +1021,40 @@ def test_the_windows_sandbox_is_an_opt_in_setting(gw) -> None:
     assert gw.config["shell"]["windows_sandbox"] == "appcontainer"
 
     assert gw.update_settings({"windows_sandbox": False})["windows_sandbox"] is False
+
+
+def test_a_search_service_is_tried_when_it_is_chosen(gw, monkeypatch) -> None:
+    """A key with a letter missing showed only as searches that found as little as before."""
+    said = {"now": ""}
+    tried: list[str] = []
+
+    def check(found, verify=True):
+        tried.append(found.service.id)
+        return said["now"]
+
+    monkeypatch.setattr("cagentic.search_services.check", check)
+    web = gw.get_settings()["connections"]["web"]
+    assert web["service"] == "" and [s["id"] for s in web["services"]][0] == "ollama"
+
+    web = gw.update_settings({"search_service": "tavily"})["connections"]["web"]
+    assert web["service"] == "tavily" and not web["has"] and not tried  # nothing to try it with
+
+    saved = gw.update_settings({"search_key": " TAVILY_API_KEY=tvly-0123456789abcdef "})
+    web = saved["connections"]["web"]
+    assert gw.config["search"]["tavily_api_key"] == "tvly-0123456789abcdef"
+    assert web["works"] and web["hint"] == "cdef" and tried == ["tavily"]
+    assert "0123456789" not in json.dumps(saved)
+
+    said["now"] = "Ollama isn’t signed in."
+    web = gw.update_settings({"search_service": "ollama"})["connections"]["web"]
+    assert web["problem"] == said["now"] and not web["works"]
+    assert gw.update_settings({"search_key": "x"})["error"] == "Choose a search service first."
+
+    gw.update_settings({"search_service": "searxng"})
+    assert "address" in gw.update_settings({"search_key": "ftp://x"})["error"]
+    web = gw.update_settings({"search_key": "localhost:8080"})["connections"]["web"]
+    assert web["address"] == "http://localhost:8080"
+    assert gw.update_settings({"search_service": "altavista"})["error"]
+    gw.update_settings({"search_service": "tavily"})
+    assert gw.update_settings({"search_key": ""})["connections"]["web"]["has"] is False
+    assert gw.update_settings({"search_service": ""})["connections"]["web"]["service"] == ""

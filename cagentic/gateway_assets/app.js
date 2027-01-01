@@ -2031,7 +2031,9 @@ function addUser(text,presentation={}){
   if(!_drawing) log.querySelectorAll('.allowed-note').forEach(n=>n.remove());  // looks at all of the chat
   const r=document.createElement('div'); r.className='msg-row user'; r.dataset.idx=idx;
   r._rawMessage=text; r._displayMessage=displayText; r._attachments=parsed.attachments; r._id=presentation.id||'';
-  const message=displayText?'<div class="user-message-text" dir="auto">'+esc(displayText)+'</div>':'';
+  const asked=researchIn(displayText), said=asked===null?displayText:asked;
+  const message=(asked===null?'':'<div class="user-tag"><svg class="ico sm" aria-hidden="true"><use href="#i-research"/></svg>Deep research</div>')+
+    (said?'<div class="user-message-text" dir="auto">'+esc(said)+'</div>':'');
   r.innerHTML='<div class="bubble">'+message+_userAttachmentsHTML(parsed.attachments)+'</div><div class="msg-actions">'+MSG_ACTIONS_HTML+'</div>';
   wireMsgActions(r,idx,text,displayText); showPictures(r);
   getThread().appendChild(r); foldLong(r); trimThread(); if(!_drawing){ syncAnswered(); hush(); arrive(r,presentation.waited); } return r;
@@ -3583,7 +3585,7 @@ function handle(ev){
     // left out here, and there after a reload.
     const txt=(d.text||'');
     showAnswer(txt);
-    if(state.voiceOut&&!_drawing){ const p=plain(txt); if(p) speak(p); }
+    if(state.voiceOut&&!_drawing){ const p=plain(txt.replace(/\n## (?:Sources|Pages read)\n\n(?:- \[\d+\] .*(?:\n|$))+$/,'')); if(p) speak(p); }
   } else if(k==='thinking'){
     liveThinking(d);
   } else if(k==='plan'){
@@ -6202,7 +6204,8 @@ function syncComposerState(){
   // turn above the box. Only a command can't wait, because it acts on the chat as it is now.
   const next=state.busy&&something&&!commandIn(typed);
   input.disabled=!state.bootReady;
-  $('#attachBtn').disabled=!state.bootReady;
+  $('#attachBtn').disabled=$('#researchBtn').disabled=!state.bootReady;
+  $('#researchBtn').setAttribute('aria-pressed',String(researchIn(input.value)!==null));
   $('#micBtn').disabled=state.busy||!state.bootReady;
   sendBtn.classList.toggle('hidden',state.busy&&!next);
   $('#stopBtn').classList.toggle('hidden',!state.busy); $('#stopBtn').classList.toggle('aside',next);
@@ -6298,6 +6301,21 @@ function restoreComposerDraft(text,presentation={}){
   _attachments=[...returning.filter(a=>!existing.has(a.path)),..._attachments];
   renderAttachments(); autoGrow(); syncComposerState(); saveDraft();
 }
+// Deep research is a message that begins with "/research". The button only writes that or takes it
+// away, so a draft, a waiting message and an edited one stay what they were without a word about it.
+function researchIn(text){
+  const m=/^\s*\/research(?:\s+|$)/i.exec(text||'');
+  // A command of that name in the folder's .cagentic/commands goes first.
+  if(!m||(state.commands||[]).some(c=>c.name==='research'&&/\(this folder\)$/.test(c.hint||''))) return null;
+  return text.slice(m[0].length);
+}
+$('#researchBtn').onclick=()=>{
+  const question=researchIn(input.value), at=input.selectionStart, was=input.value.length;
+  input.value=question===null?'/research '+input.value:question;
+  const now=Math.max(0,at+input.value.length-was);
+  input.focus(); input.setSelectionRange(now,now);
+  slashClose(); autoGrow(); syncComposerState(); saveDraft();
+};
 function removeOptimisticTurn(row){
   if(row&&row.isConnected) row.remove();
   _userMsgIdx=getThread().querySelectorAll('.msg-row.user').length;
@@ -7352,7 +7370,7 @@ function stRenderToolGroups(){
 }
 // What a tool still needs before it can do anything, under its own switch. Browser, GitHub and MCP
 // could be switched on and said "Saved", and nothing told the person that this wasn't all.
-const ST_NEEDS={browser:stNeedsChrome,github:has=>has.token?'':svLink('GitHub isn\u2019t connected yet.'),life:stNeedsAccounts};
+const ST_NEEDS={web:stNeedsSearch,browser:stNeedsChrome,github:has=>has.token?'':svLink('GitHub isn\u2019t connected yet.'),life:stNeedsAccounts};
 const svLink=text=>'<p class="st-needs-line"><span class="st-dot" aria-hidden="true"></span>'+text+'</p>'+stDo('open-connections','Open Connections');
 // Drawn only when something about it changed: a half-typed token would go, and the focus.
 function stKeepFill(box,now,draw,other){
@@ -7387,6 +7405,26 @@ function stNeedsChrome(has){
     '<li>Open <code>chrome://extensions</code> in Chrome, or <code>edge://extensions</code> in Edge. '+stDo('copy-page','Copy address')+'</li>'+
     '<li>Switch on \u201cDeveloper mode\u201d, and leave it on.</li>'+
     '<li>Press \u201cLoad unpacked\u201d, '+(IS_MAC?'then \u2318 Shift G, and paste':'paste')+' this folder there, and choose it. '+stDo('copy-extension','Copy path')+'<code class="st-path">'+esc(has.folder)+'</code></li></ol>';
+}
+// Who is asked when the web is searched. What is chosen is tried at once, and what came of it
+// stands here: a key with a letter missing only showed as searches that found as little as before.
+function stNeedsSearch(has){
+  const one=(has.services||[]).find(s=>s.id===has.service), address=one&&one.needs==='address';
+  const site=one&&'<a href="'+esc(one.link)+'" target="_blank" rel="noopener noreferrer">';
+  const ready=one&&(!one.needs||has.has);
+  return '<div class="st-inline st-search"><label for="setSearch">Search with</label><select id="setSearch" class="st-select" data-do="search-service">'+
+      '<option value="">DuckDuckGo and Bing</option>'+(has.services||[]).map(s=>'<option value="'+esc(s.id)+'"'+(s.id===has.service?' selected':'')+'>'+esc(s.title)+'</option>').join('')+'</select></div>'+
+    (one&&one.needs?'<div class="st-inline"><input id="setSearchKey" class="st-input mono" type="'+(address?'text':'password')+'" spellcheck="false" autocomplete="off" aria-label="'+esc(one.title)+' '+one.needs+'" placeholder="'+
+      esc(address?has.address||'http://localhost:8080':has.has?'Saved'+(has.hint?', ends in '+has.hint:'')+'. Paste to replace':'Paste the key')+'" />'+
+      stDo('search-save','Save')+(has.has?stDo('search-remove','Remove','quiet'):'')+'</div>':'')+
+    (ready&&has.works?'<p class="st-needs-line"><span class="st-dot on" aria-hidden="true"></span>'+esc(one.title)+' works.</p>':'')+
+    (has.problem?'<small class="st-provider-note st-problem" role="status">'+esc(has.problem)+' DuckDuckGo and Bing are asked until it works.</small>':'')+
+    '<small class="st-provider-note">'+(one?esc(one.about)+' '+site+(one.needs==='key'&&!has.has?'Get a key':'Learn more')+'</a>. What is searched for is sent there.':'Free, and they sometimes turn a program away. A search service is more dependable, above all for deep research.')+'</small>';
+}
+async function stSearch(patch,done){
+  if('search_service' in patch?patch.search_service:patch.search_key) stStatus('Trying it\u2026');
+  const ok=await saveSetting(patch), has=((state.settings||{}).connections||{}).web||{};
+  if(ok) stStatus(has.problem?'':done);
 }
 function stNeedsGithub(has){
   const token='Token'+(has.hint?' ending '+has.hint:'')+(has.from_env?' from an environment variable':'');
@@ -7564,6 +7602,12 @@ stOn('click',e=>{
     if(!box.value.trim()){ box.focus(); stStatus('Paste the token first.',true); return; }
     stGithub(box.value.trim(),btn);
   }
+  else if(what==='search-remove') stSearch({search_key:''},'Removed');
+  else if(what==='search-save'){
+    const box=$('#setSearchKey');
+    if(!box.value.trim()){ box.focus(); stStatus(box.type==='text'?'Type the address first.':'Paste the key first.',true); return; }
+    stSearch({search_key:box.value.trim()},'Saved');
+  }
   else if(what==='server-check') stServer({do:'check',name:btn.dataset.name});
   else if(what==='server-add'){
     const box=$('#setServer');
@@ -7587,11 +7631,12 @@ stOn('click',e=>{
   }
 });
 stOn('change',e=>{
+  if(e.target.id==='setSearch') stSearch({search_service:e.target.value},'Saved');
   if(e.target.dataset.do==='server-switch') stServer({do:'switch',name:e.target.dataset.name,on:e.target.checked});
 });
 stOn('keydown',e=>{
   if(e.key!=='Enter'||e.target.tagName!=='INPUT') return;
-  const go=e.target.id==='setGithubToken'?$('[data-do="github-save"]'):e.target.closest('.st-join')?$('[data-do="account-add"]'):/^newPassword-/.test(e.target.id)?e.target.nextElementSibling:null;
+  const go=e.target.id==='setGithubToken'?$('[data-do="github-save"]'):e.target.id==='setSearchKey'?$('[data-do="search-save"]'):e.target.closest('.st-join')?$('[data-do="account-add"]'):/^newPassword-/.test(e.target.id)?e.target.nextElementSibling:null;
   if(go){ e.preventDefault(); go.click(); }
 });
 function stRenderKeys(){
@@ -8431,7 +8476,7 @@ const SEARCH_WORDS={
   setOpenaiKey:'password token secret chatgpt gpt login account', setOpenaiBase:'server host url endpoint', setAnthropicKey:'password token secret claude login account',
   tuning:'advanced speed slow performance memory', 'tn-num_ctx':'memory tokens window', 'tn-think':'reasoning', setTemp:'creative random',
   'tn-keep_alive':'ram vram unload', 'tn-num_gpu':'gpu vram', 'tn-num_thread':'cpu cores', 'tn-read_timeout':'timeout wait', 'tn-num_predict':'tokens length',
-  tools:'permissions abilities plugins', 'tg-web':'internet online', 'tg-reminders':'alarm schedule', setYolo:'permission ask confirm approve approval allow yolo', setWinSandbox:'sandbox',
+  tools:'permissions abilities plugins', 'tg-web':'internet online search engine tavily brave searxng ollama key deep research', 'tg-reminders':'alarm schedule', setYolo:'permission ask confirm approve approval allow yolo', setWinSandbox:'sandbox',
   'tg-shell':'terminal shell bash powershell', 'tg-browser':'extension websites', 'tg-github':'token', 'tg-mcp':'connect connectors', 'tg-life':'events appointments email mail mailbox google outlook',
   voice:'speech speak talk sound audio microphone mic dictation', prefVoiceOut:'speak talk sound voice', setVoice:'speaker language', lblRate:'faster slower voice', stVoiceTest:'voice test',
   notifications:'alerts alarm bell', setProactive:'calendar notifications alarm schedule', setDesktopNotifications:'alerts popups bell quiet mute reminders',

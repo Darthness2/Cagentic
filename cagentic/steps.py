@@ -15,7 +15,7 @@ import re
 import textwrap
 from typing import Any
 
-from . import diff, open_file
+from . import diff, open_file, research
 from .mcp_text import without_next_step
 from .permissions import EDIT_TOOLS, SHELL_TOOLS
 from .tasks import checklist
@@ -318,6 +318,8 @@ def _outcome(tool: str, args: dict, first: str, result: str, about: str) -> str:
         return f"{done} of {len(marks)} done" if done else _count(len(marks), "step") * bool(marks)
     if tool == "web_search":
         return _count(sum(row.startswith("- ") for row in rows), "result")
+    if tool == research.TOOL:
+        return _count(len(research.sources_in(result)), "page") + " read"
     if tool in _ROWS:
         return _count(len([row for row in rows if row.strip()]), *_ROWS[tool])
     said = re.sub(r"^OK:\s*", "", first)
@@ -396,6 +398,11 @@ def _body(tool: str, args: dict, result: str, outcome: str) -> dict[str, Any] | 
     elif tool in EDIT_TOOLS:
         shown["wrote"], shown["diff"] = True, _change(tool, args)
         text = "" if shown["diff"] else str(args.get("content") or args.get("new_content") or "")
+    elif tool == research.TOOL:
+        # What the pages say, and how to write the report, is for the model.
+        head, _, _ = result.partition("\n\n")
+        text = head.replace("\nSources:\n", "\n\n")
+        shown["markdown"] = True
     else:
         # The first line of these is a heading, which the step has said already.
         said_already = first.startswith("OK:") or bool(

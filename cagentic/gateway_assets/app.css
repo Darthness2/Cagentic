@@ -1030,6 +1030,7 @@ input[type=search], ::-webkit-search-decoration { -webkit-appearance: none; appe
   transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
 }
 .icon-action:hover { background: var(--surface); color: var(--text); }
+.icon-action[aria-pressed="true"] { background: var(--surface); color: var(--text); box-shadow: inset 0 0 0 1px var(--border-h); }
 .icon-action.listening { color: var(--ok); background: rgba(62,207,142,.12); }
 
 /* Send is the one place the brand colour is allowed to be a fill. */
@@ -1864,6 +1865,7 @@ kbd {
 .user-message-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .user-attachments { display: grid; gap: var(--s-2); }
 .user-attachments > div { min-width: 0; display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--s-2); }
+.user-tag { display: flex; align-items: center; gap: var(--s-1); margin-bottom: 2px; color: var(--text-2); font-size: var(--fs-xs); }
 .user-message-text + .user-attachments { margin-top: var(--s-3); }
 .user-attachment {
   min-width: 0; max-width: 100%; min-height: 32px; display: inline-flex; align-items: center; gap: var(--s-2);
@@ -2374,6 +2376,8 @@ kbd {
 .st-needs { display: flex; flex-direction: column; align-items: flex-start; gap: var(--s-2); padding: 0 var(--s-4) var(--s-4); }
 .st-needs[hidden] { display: none; }
 .st-needs + .st-row { border-top: 1px solid var(--border); }
+.st-needs .st-search { align-items: center; }
+.st-search label { color: var(--text-2); font-size: var(--fs-xs); white-space: nowrap; }
 .st-needs .st-inline { align-self: stretch; max-width: 460px; }
 .st-needs .st-inline:has(> .st-textarea) { max-width: none; align-items: flex-end; }
 .st-inline > .st-textarea { flex: 1; min-width: 0; min-height: 0; font: var(--fs-xs)/1.5 var(--code); }

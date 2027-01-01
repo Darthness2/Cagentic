@@ -135,6 +135,9 @@ The tests can't show these, so don't call them working, and say so if you get to
   work on Mete's iPhone.) A second computer in the switcher, and Windows' question about the firewall.
 - Signing in at a real service (Notion and the others). What each says about its sign-in was read,
   except for Jira's, and a stand-in does the rest. Taking GitHub's account from Git on Windows.
+- The four search services (after 0.8.1.1): their answers are made up after their documentation, as the
+  cloud has no account with any. Deep research with a real Qwen3 4B on real pages works; the report has
+  that model's mistakes.
 - Speeds and "Runs well" on a real graphics card: checked against made-up hardware. Mete uses the
   app on one, and what is known from there is what Mete reported.
 - Magnitude's own versions on a graphics card, and whether they are faster. An EQ2 file has

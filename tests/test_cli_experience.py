@@ -2122,3 +2122,30 @@ def test_terminal_token_pins_a_token_and_asks_for_a_restart(tmp_path, monkeypatc
     assert calls and calls[0][1] == cfg["gateway"]["token"]
     out = " ".join(capsys.readouterr().out.split())
     assert "open it again" in out
+
+
+def test_research_in_the_terminal_is_an_ordinary_message(tmp_path, monkeypatch, capsys):
+    agent = _agent(tmp_path, monkeypatch)
+    sent: list[str] = []
+    monkeypatch.setattr(agent, "turn", lambda text, **_k: sent.append(text))
+    lines = ("/research", "/research how low is the lake?", "/quit")
+    monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt(*lines))
+    assert cli.repl(agent, {}) == 0
+    assert sent == ["/research how low is the lake?"]
+    assert "usage: /research <question>" in capsys.readouterr().out
+
+
+def test_a_search_service_from_the_terminal(tmp_path, monkeypatch, capsys):
+    agent, cfg = _agent(tmp_path, monkeypatch), {}
+    monkeypatch.setattr(cli.config, "save", lambda data: None)
+    monkeypatch.setattr("getpass.getpass", lambda _prompt: "tvly-0123456789abcdef")
+    monkeypatch.setattr("cagentic.search_services.check", lambda found, verify=True: "")
+    lines = ("/login tavily", "/set search.service nobody", "/logout tavily", "/quit")
+    monkeypatch.setattr(cli, "Prompt", lambda: _ScriptedPrompt(*lines))
+    assert cli.repl(agent, cfg) == 0
+    out = capsys.readouterr().out
+    assert "Searches go to Tavily. It works." in out
+    assert "search.service must be" in out
+    assert "Searches go to DuckDuckGo and Bing." in out
+    assert "0123456789" not in out
+    assert cfg["search"] == {"tavily_api_key": None, "service": ""}

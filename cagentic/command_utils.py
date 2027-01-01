@@ -6,7 +6,7 @@ import difflib
 import json
 from typing import Any
 
-from . import config, tuning
+from . import config, search_services, tuning
 
 _NONE = object()  # no standard value: not a setting of a new installation
 _BOOLEAN_SETTINGS = {
@@ -135,6 +135,14 @@ def validate_config_value(key: str, value: Any, cfg: dict | None = None) -> str 
         )
     ):
         return "tool_groups must be null or a JSON list of group names"
+    if key == "search.service" and value not in ("", None, *search_services.BY_ID):
+        names = ", ".join(search_services.BY_ID)
+        return f'search.service must be {names}, or "" for DuckDuckGo and Bing'
+    if key == "search.searxng_url" and value:
+        try:
+            search_services.server_address(str(value))
+        except ValueError as exc:
+            return str(exc)
     texts = {"gateway.workspace", "host", "model", "providers.openai.base_url", "user_name"}
     if key in texts and not (value is None or isinstance(value, str)):
         return f"{key} must be text or null"

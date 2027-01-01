@@ -33,6 +33,7 @@ from . import (
     mcp_config,
     permissions,
     reasoning,
+    research,
     sandbox,
     text_files,
     tuning,
@@ -607,6 +608,8 @@ def _summarize_args(name: str, args: dict) -> str:
         return tool_in_words(str(args.get("server") or "?"), str(args.get("tool") or "?"))
     if name == "mcp_connect":
         return mcp_catalog.named(str(args.get("service") or ""))
+    if name == research.TOOL:
+        return str(args.get("question") or "")
     if name in ("web_fetch", "web_search"):
         part = args.get("part")
         return str(args.get("url") or args.get("query") or "") + (
@@ -1647,6 +1650,9 @@ def _call_is_concurrent_safe(
     unrestricted one inherits the parent's write access and must stay serial.
     """
     name, args = canonical_name(call[0]), call[1]
+    if name == research.TOOL:
+        # Each goes on counting its sources where the one before ended.
+        return False
     if name == "show_widget":
         # Its card stands where its step is. With its neighbours announced first, it came below
         # their steps, and stood above them when the chat was opened again.
@@ -2420,6 +2426,11 @@ class QueryEngine:
         tools = self._tool_schema_tokens()
         return int(soft / scale) - tools, int(max(soft, window - reply) / scale) - tools
 
+    def room_for_result(self) -> int:
+        """The most tokens that the result of one tool may take and still be read whole. What was
+        said before can be condensed for it; the instructions and the tools can't."""
+        return self._chat_budget()[1] - estimate_tokens(self.messages[:1])
+
     def _warn_if_hopeless(self) -> Iterator[Message]:
         """Say so once when the instructions alone nearly fill the window: every reply would
         fail or make no sense, for a reason no amount of shortening the chat can fix. And when
@@ -3004,6 +3015,23 @@ class QueryEngine:
                 },
             )
             return
+        question = self._to_research(prompt)
+        if question is not None:
+            if problem := self._why_no_research(question):
+                yield Message("user", {"text": visible_prompt})
+                yield Message("error", {"text": problem, "refused": True})
+                yield Message(
+                    "done",
+                    {
+                        "text": "",
+                        "usage": dict(self._usage),
+                        "turn_usage": self.turn_usage(),
+                        "cost": self.cost_report(turn=True),
+                        "session_id": self.session_id,
+                    },
+                )
+                return
+            prompt = question
         if prompt_note:
             # Allowed, with something to say. It goes in as context the model
             # reads rather than as chat the user has to scroll past.
@@ -3046,6 +3074,15 @@ class QueryEngine:
         max_steps = min(limit, self.most_steps or limit)
         self._nudge, self._think = "", None
         nudged = corrected = False
+        turn_began = len(self.messages)
+        if question:
+            # Not left to the model: a small one searched once and wrote its "report" from that.
+            try:
+                yield from self._execute_and_record(self._call_for(research.TOOL, question))
+            except _Stopped:
+                return
+            if self.stopping():
+                return
         for step in range(max_steps):
             for note in self.background.drain_notifications(self.session_id or "", self.messages):
                 self.messages.append(ended := background_message(note))
@@ -3055,7 +3092,7 @@ class QueryEngine:
             if self.most_steps and step == max_steps - 1:
                 # What it has found is worth more than nothing, which is all its chat would get.
                 self._nudge = _LAST_STEP_NUDGE
-            yield from self._make_room(new_turn=step == 0)
+            yield from self._make_room(new_turn=step == 0 and not question)
             if self.stopping():
                 # Stop was pressed while a model was summing up the older messages.
                 return
@@ -3184,6 +3221,14 @@ class QueryEngine:
 
             if not calls:
                 if narration:
+                    now = bool(research.sources(self.messages[turn_began:]))
+                    whole = research.with_sources(narration, self.messages, now)
+                    if whole != narration:
+                        msg["content"] = research.with_sources(msg["content"], self.messages, now)
+                        if self.stream:
+                            # The terminal has printed the rest already, and can't take it back.
+                            yield Message("delta", {"text": whole[whole.rfind("\n\n## ") :]})
+                    narration = whole
                     yield Message("assistant", {"text": narration})
                 ending = self._ending_of(reply, bool(narration))
                 if ending:
@@ -3241,6 +3286,42 @@ class QueryEngine:
                 "code": "other",
             },
         )
+
+    def _to_research(self, prompt: str) -> str | None:
+        """What a message that begins with "/research" asks about, or None for another message. A
+        project's own command of that name goes first."""
+        from .project_scope import command_in
+
+        question = research.question_in(prompt)
+        if question is None or command_in(self.state.workspace, prompt.lstrip()) is not None:
+            return None
+        return question
+
+    def _why_no_research(self, question: str) -> str:
+        if not question:
+            return f"Write what to research behind {research.COMMAND}."
+        names = {tool["function"]["name"] for tool in self._tool_schemas()}
+        if research.TOOL not in names:
+            return (
+                "Deep research needs the web, which is switched off for this chat. Turn on "
+                "\u201cWeb\u201d in Settings > Tools."
+            )
+        return ""
+
+    def _call_for(self, tool: str, question: str) -> list[tuple[str, dict, str]]:
+        """A call that the person asked for, written down as if the model had made it: a request
+        where a result has no call is refused, and this way the chat reads the same later."""
+        arguments = {"question": " ".join(question.split())[:2000]}
+        call = {"function": {"name": tool, "arguments": arguments}}
+        native = self.state.tools_enabled
+        msg: dict[str, Any] = {"role": "assistant", "content": ""}
+        if native:
+            msg = _tidy_calls({**msg, "tool_calls": [call]})
+        else:
+            written = json.dumps({"name": tool, "arguments": arguments}, ensure_ascii=False)
+            msg.update(content=f"<tool>{written}</tool>", _text_calls=[call], _shown="")
+        self.messages.append(msg)
+        return [(tool, arguments, "tool" if native else "user")]
 
     def _ending_of(self, reply: _Reply, answered: bool) -> dict | None:
         """What to say under a reply that ended before the model was done. It just stopped, in

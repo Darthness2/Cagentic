@@ -88,6 +88,7 @@ def make(
 def plain_words(text: str) -> str:
     """What was typed, on one line. An attached or mentioned file is written as its path; its name
     says enough."""
+    text = re.sub(r"^\s*/research\s+", "", text, flags=re.IGNORECASE)  # how it is to be answered
     text = MENTION_RX.sub(lambda at: re.split(r"[\\/]", at[1] or at[2])[-1], text)
     return re.sub(r"\s+", " ", text).strip()
 

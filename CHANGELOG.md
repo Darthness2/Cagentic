@@ -4,6 +4,17 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## Unreleased
+
+- **Deep research.** Press the new button in the message box, or begin a message with `/research` (in
+  the terminal too). Cagentic splits the question into searches, reads up to 24 pages (by the effort
+  dial), looks again for what is missing, and writes a report. The numbers in it lead to the pages it
+  read: the list of sources is made by Cagentic and not by the model, so no address in it is made up.
+- **A search service of your choice**, in Settings > Tools under Web: Ollama (with the account it is
+  signed in with, no key), Tavily, Brave Search or your own SearXNG. It is tried when you choose it. If
+  it fails later, DuckDuckGo and Bing are asked and the answer says so. Without one, search works as
+  before. In the terminal: `/login tavily`, `/login brave`, or `/set search.service ollama`.
+
 ## 0.8.1.1 — 2027-01-01
 
 **The page on a phone is made for a phone.** A window on a computer looks as it did.
