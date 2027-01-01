@@ -1088,6 +1088,27 @@ def test_a_row_says_that_nothing_in_it_fits_before_it_is_opened(gw, monkeypatch)
     assert _fits(gw) == said and sorted(asked) == ["a/Flash-GGUF", "a/Lite-GGUF"]
 
 
+def test_a_size_that_comes_in_during_a_search_is_still_said(gw, monkeypatch) -> None:
+    """It came after the rows were judged and before the page was told whether to ask again: the
+    page heard "that's all", and the row never said that nothing in it fits (Jan 2027, CI)."""
+    lists = {"a/Flash-GGUF": [105, 140], "a/Lite-GGUF": [9, 140]}
+    _without_sizes(monkeypatch, lists, [])
+    find = model_hub.find
+
+    def and_then_the_sizes(*args):
+        found = find(*args)
+        for repo in lists:
+            model_hub.hf_files(repo)
+        return found
+
+    monkeypatch.setattr(model_hub, "find", and_then_the_sizes)
+    first = gw.hub_search("", "trending")
+    assert first["asking"] and {row["fit"] for row in first["results"]} == {"unknown"}
+    again = gw.hub_search("", "trending")
+    assert not again["asking"]  # said once, or the page would ask for ever
+    assert {row["id"]: row["fit"] for row in again["results"]}["a/Flash-GGUF"] == "no"
+
+
 def test_a_row_near_the_limit_is_looked_into_as_well(gw, monkeypatch) -> None:
     """Muse Glimmer 1.5 30B looked like any other on a computer with 16 GB, and every file in it was
     "Too big" once it was opened. By its name a decent copy takes 10 GB, which would just have

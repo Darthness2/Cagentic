@@ -203,7 +203,7 @@ When you tell Cagentic something it should keep, it saves a markdown note to `~/
 
 A few special names get auto-loaded into the system prompt:
 
-- `profile`, `about-me`, or `me` — gets pulled into context automatically so the assistant knows who it's talking to without you re-introducing yourself.
+- `profile`, `about-me`, or `me` — goes along with every message, beside what Cagentic remembers by itself, so the assistant knows who it's talking to without you re-introducing yourself. A change to the file counts from the next message on, also in a chat that is open.
 
 Example:
 

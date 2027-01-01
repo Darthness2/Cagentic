@@ -2051,6 +2051,12 @@ kbd {
 .mb-quant-hint { margin-left: var(--s-2); font: var(--fs-xs) var(--ui); color: var(--text-dim); }
 .mb-quant-size { font: var(--fs-sm) var(--ui); color: var(--text-2); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
 .mb-quant-action { display: flex; justify-content: flex-end; }
+/* "Runs slowly with Magnitude" has no room between the name and the size, so it goes under the name. */
+@media (min-width: 621px) {
+  .mb-quants.is-wordy .mb-quant { grid-template-columns: minmax(0, 1fr) 84px 120px; row-gap: 3px; padding-block: var(--s-2); }
+  .mb-quants.is-wordy .mb-quant-fit { grid-column: 1; grid-row: 2; }
+  .mb-quants.is-wordy :is(.mb-quant-size, .mb-quant-action) { grid-row: 1 / span 2; }
+}
 .mb-eyebrow { font: 500 var(--fs-xs) var(--ui); color: var(--text-2); }
 /* Why one would take Magnitude's version, and the way to it from everybody else's. */
 .mb-why ul { margin: 0; padding: 0; list-style: none; display: grid; gap: var(--s-3); }
@@ -3219,7 +3225,7 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
   .cursor > :last-child::after, .cursor li:last-child::after { animation: none; }
 }
 
-/* -- Context meter: a ring and a percentage at the composer's left edge, and the
+/* -- Context meter: a bar and a percentage at the composer's left edge, and the
    panel it opens. Neutral until the window is actually filling up: a meter that is
    always coloured is a meter nobody reads. The panel's shades are steps of the text
    colour, so both themes and the no-brand-hue rule hold without new tokens. */
@@ -3230,7 +3236,6 @@ button.tool-line:hover .tname, button.tool-line:hover .tool-disclosure { color: 
   transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
 }
 .token-stats.hidden { display: none; }
-.token-stats.quiet:not(:hover, :focus-visible, [aria-expanded="true"]) #ctxText { display: none; }
 .token-stats:hover, .token-stats[aria-expanded="true"] { background: var(--surface); color: var(--text); }
 .token-stats:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 /* A bar that fills, like the one in the panel. It was a ring with a bright piece in it, which is how

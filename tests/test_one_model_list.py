@@ -244,8 +244,8 @@ def test_one_file_list_sends_each_size_where_it_runs(gateway, monkeypatch):
     assert small["fit_note"] == "Fits your graphics card"
     assert (middle["model"], middle["fit"]) == (BIG, "good")
     assert "a small part of it works at a time" in middle["fit_note"]
-    assert large["model"].startswith("magnitude:") and large["fit"] == "no"
-    assert "32 GB of memory and 16 GB on the graphics card" in large["fit_note"]
+    assert large["model"].startswith("magnitude:") and large["fit"] == "slow"
+    assert "from the disk" in large["fit_note"]
     # One that is already in Ollama stays there, and so does one Magnitude said no to.
     monkeypatch.setattr(
         OllamaClient,
@@ -519,8 +519,10 @@ def test_the_library_names_the_file_of_a_model_that_runs_well_here(gateway, engi
     better = row["better"]["95b-a7b"]
     assert better["model"].startswith("magnitude:hf:unsloth/NemoChonk-Nano-95B-A7B")
     assert better["fit"] == "good" and better["size"] < row["about"]["95b-a7b"]
-    # On more memory Ollama's own runs well, and with less neither does.
-    assert nano(128)["better"] == nano(32)["better"] == {}
+    assert nano(128)["better"] == {}  # there Ollama's own runs well
+    # With less memory Ollama's is too big, and Magnitude's comes partly off the disk.
+    less = nano(32)
+    assert less["fits"] == {"95b-a7b": "no"} and less["better"]["95b-a7b"]["fit"] == "slow"
     # Whoever has the one has the other, under the name its makers gave it on Hugging Face.
     assert row["identities"]["95b-a7b"] == model_hub.which_model(better["model"])
 
@@ -1737,6 +1739,41 @@ def test_a_model_that_magnitude_runs_partly_from_the_disk_is_not_too_big(
     assert label(fit="checking") == ("unknown", "")
     fit, why = label(fit="no")
     assert fit == "no" and "more memory" in why
+
+
+def test_what_has_no_room_in_memory_is_slow_with_magnitude_not_too_big():
+    """ "Too big" stood at models that Magnitude runs off the SSD (Mete, Jan 2027)."""
+    owner = hardware.Hardware(ram=64 * GB, vram=16 * GB)
+
+    def label(size, hw=owner, repo=REPO, kind="qwen4exp"):
+        listing = {"repo": repo, "quants": [_quant(size, "a-Q4_K_M.gguf")], "recommended": ""}
+        info = local_models.route_quants(listing, kind, hw, set(), set(), context=32768)
+        assert info["recommended"] == "", "it can be had, and is nothing to recommend"
+        [q] = info["quants"]
+        return q["fit"], local_models.is_big(q["model"])
+
+    assert label(105 * GB) == label(220 * GB) == ("slow", True)
+    assert label(500 * GB) == ("no", True)
+    # Magnitude 0.3.60 takes nothing there that the memory can't hold.
+    assert label(105 * GB, hardware.Hardware(ram=64 * GB)) == ("no", True)
+    # No mixture of experts: all of it works for every word, and Magnitude doesn't get it.
+    assert label(105 * GB, repo="a/Llama-3.3-70B-GGUF", kind="llama") == ("no", False)
+
+
+def test_a_search_result_says_when_magnitude_runs_it():
+    owner = hardware.Hardware(ram=64 * GB, vram=16 * GB)
+
+    def marked(repo, kind, size, fit, hw=owner):
+        row = {"id": repo, "architecture": kind, "fit_size": size, "fit": fit, "fit_note": "x"}
+        local_models.name_engine([row], hw, 32768)
+        return row["fit"], row["big"]
+
+    assert marked(REPO, "qwen4exp", 105 * GB, "no") == ("slow", True)
+    assert marked(REPO, "qwen4exp", 5 * GB, "good") == ("good", False)  # fits the card: Ollama's
+    assert marked("a/Llama-3.3-70B-GGUF", "llama", 105 * GB, "no") == ("no", False)
+    assert marked("magnitudedev/Glimmer-30B-Magnitude", "glimmer", 9 * GB, "good") == ("good", True)
+    elsewhere = hardware.Hardware(elsewhere=True)
+    assert marked(REPO, "qwen4exp", 105 * GB, "unknown", elsewhere) == ("unknown", False)
 
 
 def test_what_magnitude_said_of_a_model_is_remembered_while_it_is_off(tmp_path, monkeypatch):

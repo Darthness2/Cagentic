@@ -4787,6 +4787,28 @@ def _memory_scope(args: dict, ctx: ToolContext):
     return ctx.root if scope in {"this_folder", "folder", "workspace", "project"} else None
 
 
+def _in_profile(about: str) -> str:
+    """The lines of the person's profile note about the same thing, for an answer of `memory`.
+
+    It goes along with every message like the memories do. "Forgot that Mete lives in Berlin"
+    isn't true while the profile still says so."""
+    from . import memory as _mem
+
+    wanted = _mem.content_words(about) - _mem.content_words(_mem._subject(about))
+    wanted = wanted or _mem.content_words(about)
+    try:
+        note = _notes.profile()
+    except OSError:
+        note = None
+    if note is None or not wanted:
+        return ""
+    lines = [ln.strip() for ln in note.body.splitlines()]
+    hits = [ln for ln in lines if 2 * len(wanted & _mem.content_words(ln)) >= len(wanted)]
+    if not hits:
+        return ""
+    return f"Their profile ({note.path}) says:\n" + "\n".join(f"  {ln[:300]}" for ln in hits[:5])
+
+
 def t_memory(args: dict, ctx: ToolContext) -> str:
     """Cagentic's long-term memory of the user (see memory.py).
 
@@ -4844,19 +4866,27 @@ def t_memory(args: dict, ctx: ToolContext) -> str:
                     lines = "\n".join(_mem.format_line(m) for m in near)
                     if lines:
                         return f"ERROR: which of these? Give its id.\n{lines}"
+                    if found := _in_profile(about):
+                        return (
+                            f"ERROR: that isn't a memory. {found}\nTo forget it, change that file."
+                        )
                     return f"ERROR: nothing is remembered about '{about}' (op=list shows it all)"
                 target = same[0].id
             gone = _mem.forget(target)
             if gone is None:
                 return f"ERROR: no memory '{target}'"
             ctx.undo = _mem.change(gone, None)
-            return f"OK: forgot [{gone.id}] {gone.text}"
+            out = f"OK: forgot [{gone.id}] {gone.text}"
+            if still := _in_profile(gone.text):
+                out += f"\n{still}\nIf that is the same thing, it has to go from that file too."
+            return out
         if op == "search":
             query = str(args.get("query") or args.get("text") or "")
             hits = _mem.search(query, ctx.root)
-            if not hits:
-                return f"(no memories match '{query}')"
-            return "\n".join(_mem.format_line(m) for m in hits)
+            shown = [_mem.format_line(m) for m in hits]
+            if said := _in_profile(query):
+                shown.append(said)
+            return "\n".join(shown) or f"(no memories match '{query}')"
         if op == "list":
             items = _mem.list_memories(ctx.root)
             if not items:

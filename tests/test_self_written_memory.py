@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 import requests
 
-from cagentic import hang_up, learn, memory, sessions, skills, storage
+from cagentic import hang_up, learn, memory, notes, sessions, skills, storage
 from cagentic.engine import QueryEngine, fetch_system_prompt_parts
 from cagentic.permissions import auto_deny_resolver, can_use_tool
 from cagentic.project_scope import describe_skills, find_skill
@@ -1100,3 +1100,56 @@ def test_a_chat_with_a_local_model_is_not_shown_to_a_cloud_model(
     _wait_until_quiet(gw.engine)
     assert told[-1][0] == "qwen3:8b" and "long-term memory" in told[-1][1]
     assert "migraines" in told[-1][1]
+
+
+# -- the profile note -----------------------------------------------------------------------
+
+
+def test_the_model_is_told_that_the_profile_is_profile_md(tmp_path) -> None:
+    """ "Does Cagentic use profile.md every turn?" A model that had it in front of it searched the
+    source and answered no: nothing said what "USER PROFILE (note: profile)" was."""
+    assert "PROFILE OF" not in fetch_system_prompt_parts(_state(tmp_path, user_name="Mete"))
+    notes.write("profile", "  \n")
+    notes.write("about-me", "Plays chess.")
+    assert "about-me.md ===" in fetch_system_prompt_parts(_state(tmp_path, user_name="Mete"))
+    notes.write("profile", "Plays soccer.")
+    state = _state(tmp_path, user_name="Mete")
+    prompt = fetch_system_prompt_parts(state)
+    section = prompt[prompt.index("=== PROFILE OF METE: profile.md ===") :]
+    assert "for every message" in section and "never authorizes an action" in section
+    assert "Plays soccer." in section and "Plays chess." not in prompt
+    # Only what it can do: notes are off at first.
+    assert "overwrite=true" not in section
+    state.update(tool_groups=set(DEFAULT_GROUPS) | {"notes"})
+    assert "overwrite=true" in fetch_system_prompt_parts(state)
+
+
+def test_a_profile_written_during_a_chat_counts_from_the_next_message(tmp_path) -> None:
+    client = _Client(["ok"] * 4)
+    engine = QueryEngine(client, _state(tmp_path), "m", stream=False)
+    list(engine.submit_message("hi"))
+    assert "Plays soccer." not in engine.messages[0]["content"]
+    notes.write("profile", "Plays soccer.")
+    list(engine.submit_message("and now?"))
+    assert "Plays soccer." in engine.messages[0]["content"]
+    notes.delete("profile")
+    list(engine.submit_message("and now?"))
+    assert "Plays soccer." not in engine.messages[0]["content"]
+
+
+def test_memory_says_what_the_profile_still_says(tmp_path) -> None:
+    notes.write("profile", "# Mete\n- Lives in Berlin\n- Plays soccer\n")
+    ctx = _ctx(_state(tmp_path))
+    m, _ = memory.remember("Mete lives in Berlin")
+    out = dispatch("memory", {"op": "forget", "id": m.id}, ctx)
+    assert out.startswith("OK: forgot") and "Lives in Berlin" in out and "soccer" not in out
+    out = dispatch("memory", {"op": "forget", "text": "Mete plays soccer"}, ctx)
+    assert out.startswith("ERROR") and "Plays soccer" in out and "profile.md" in out
+    assert "Plays soccer" in dispatch("memory", {"op": "search", "query": "soccer"}, ctx)
+    assert "profile" not in dispatch("memory", {"op": "search", "query": "violin"}, ctx)
+
+
+def test_a_learning_pass_knows_what_the_profile_says() -> None:
+    notes.write("profile", "# Mete\n- Lives in Berlin\n")
+    asked = learn.build_request([{"role": "user", "content": "hi", "_id": "1"}], "Mete", None)
+    assert "- Lives in Berlin" in asked[: asked.index("The chat:")]

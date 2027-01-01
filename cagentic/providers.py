@@ -479,6 +479,7 @@ def build_client(cfg: dict, provider: str = "ollama") -> Any:
             num_predict=_integer(cfg, "ollama.num_predict", -1),
             load_options=load_options,
             think=tuning.read(cfg, "think"),
+            pictures_on_demand=tuning.read(cfg, "pictures_on_demand"),
         )
 
     if provider == "magnitude":

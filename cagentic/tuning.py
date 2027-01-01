@@ -56,6 +56,7 @@ DIALS: tuple[Dial, ...] = (
     Dial("ollama.num_thread", "load", int, None, 1, 512),
     Dial("ollama.num_batch", "load", int, None, 2, 16384),  # with 1 Ollama crashes
     Dial("ollama.use_mmap", "load", bool),
+    Dial("ollama.pictures_on_demand", "load", bool, False),
     Dial("ollama.read_timeout", "load", float, 1800.0, 0.1, 86_400),
     Dial("ollama.think", "sample", bool),
     Dial("ollama.num_predict", "sample", int, -1, -2, 1_048_576),
@@ -86,6 +87,8 @@ AUTO_CONTEXT = 32768
 _LOAD_OPTIONS = ("num_gpu", "num_thread", "num_batch", "use_mmap")
 # What Ollama loads a model with. When one of these changes, the next request loads it again.
 MEMORY_OPTIONS = ("num_ctx", *_LOAD_OPTIONS)
+# The dials that do that: one more, which is no option of Ollama's (`picture_part`).
+LOADS_AGAIN = (*MEMORY_OPTIONS, "pictures_on_demand")
 _SAMPLE_OPTIONS = (
     "seed",
     "top_k",
