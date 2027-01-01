@@ -52,6 +52,8 @@ publishes a release.
   of the chat in about half or a quarter of the memory, which used to take PowerShell. Cagentic sets
   it and restarts Ollama for you, and says how much it frees with the model you have chosen: gigabytes
   with some, very little with others. Windows and Mac, with Ollama's own app.
+- **The model gets its head start on your next message more reliably.** A local model reads the chat while
+  you type. On a busy computer that was sometimes skipped right after a reply, and the next answer began later.
 
 ## 0.8.1.2 — 2027-01-01
 

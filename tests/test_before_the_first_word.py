@@ -1169,6 +1169,18 @@ def test_the_last_answer_is_read_ahead_as_well(gw, ollama) -> None:
     assert early["messages"][:-1] == asked["messages"][:-1]
 
 
+def test_it_waits_until_the_reply_before_it_is_saved(gw, ollama) -> None:
+    """The page asks when the reply ends, and the chat was still being put away: nothing was read."""
+    assert Turn(gw).ends_within(5)
+    chat = gw._open
+    assert chat.lock.acquire(timeout=5)
+    gw.read_ahead(chat)
+    time.sleep(0.3)
+    assert not _read_ahead(ollama)
+    chat.lock.release()
+    _has_been_read(ollama)
+
+
 def test_a_message_does_not_wait_for_it(gw, ollama) -> None:
     ollama.one_at_a_time = True
     _in_memory(gw, ollama)

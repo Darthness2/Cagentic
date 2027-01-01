@@ -2649,7 +2649,7 @@ class Gateway:
         # the next step would find the other one there.
         replies = any(c.emit is not None and self._runs_here(c.engine) for c in self._all_chats())
         errands = any(not errand.ended for errand in list(self._errands))
-        if replies or errands or _learn.passes.using() or not chat.lock.acquire(blocking=False):
+        if replies or errands or _learn.passes.using() or not self._put_away(chat):
             return
         try:
             if chat.deleted:
@@ -2662,6 +2662,18 @@ class Gateway:
             chat.lock.release()
         if request is not None:
             read(**request)
+
+    def _put_away(self, chat: _Chat) -> bool:
+        """Take the lock of a chat in which nobody is answered, once its last reply is saved.
+
+        The page hears that a reply has ended a moment before that and asks at once. It was told no
+        for good then, and the next message was read from its first word (Jan 2027).
+        """
+        until = time.monotonic() + 5
+        while chat.emit is None and not hang_up.stopped() and time.monotonic() < until:
+            if chat.lock.acquire(timeout=0.05):
+                return True
+        return False
 
     # -- in the background ----------------------------------------------------
 
