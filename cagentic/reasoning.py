@@ -35,6 +35,12 @@ RECLAIM = "reclaim"
 
 Event = tuple[str, str]
 
+# How many tokens a model on this computer may think before one answer, by the effort dial, where it
+# has no levels of its own. Even High has an end: what fills the context leaves no room to answer.
+BUDGETS = {"low": 512, "medium": 4096, "high": 16384}
+# What ends the thoughts of one that has used them up, as if it had written that itself.
+ENOUGH = "\n\nThat is enough thinking. I will give my answer now."
+
 # As the models of Mistral ([THINK]), Gemma 4 (<|channel>), Kimi, Seed and others spell it. A program
 # that knows the model keeps the thoughts apart itself; with a file from Hugging Face they often come
 # in the text.
@@ -54,6 +60,12 @@ _LONGEST_TAG = max(map(len, (*_TAGS, *_TOOL_TAGS)))
 _FENCE_LINE_RX = re.compile(r"^[ \t]*(?:`{3,}|~{3,})", re.MULTILINE)
 # "wrap it in <think>...</think>" names the pair. Anything longer between them is a thought.
 _MENTION_CHARS = 60
+
+
+def budget(effort: str, context: int) -> int:
+    """How many tokens a model may think at *effort*, in a *context* of that size. 0 is no limit."""
+    most = BUDGETS.get(effort, 0)
+    return min(most, context // 2) if context > 0 else most
 
 
 def _held(text: str) -> int:

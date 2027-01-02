@@ -4,6 +4,14 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## Unreleased
+
+- **Effort changes how long a model on your computer thinks, not only what it is told.** On Low it
+  answers after a short thought, on Medium it thinks for up to about 3,000 words, and on High for
+  four times that, but never so long that no room is left for the answer. Models that run with
+  Magnitude were never told the effort at all.
+- **Low answers short, High in full**: with reasons, exceptions and a second look at numbers.
+
 ## 0.8.5 — 2027-01-02
 
 **Cagentic makes pictures, on your own computer.** Ask for one in any chat.

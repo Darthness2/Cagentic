@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from cagentic import command_utils, hardware, tuning
+from cagentic import command_utils, hardware, reasoning, tuning
 from cagentic import gateway as gateway_module
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
@@ -627,6 +627,88 @@ def test_a_model_with_levels_gets_the_effort_as_one(sent, monkeypatch) -> None:
     levels = {"template": "Reasoning: {{ .ThinkLevel }}"}
     assert _asked(sent, monkeypatch, levels, {"effort": "high"})["think"] == "high"
     assert _asked(sent, monkeypatch, {"template": "<think>"}, {"effort": "high"})["think"] is True
+
+
+_QWEN = {
+    "template": "{%- set r = content.split('</think>')[0] %}{{ '<think>' + m.reasoning_content }}"
+    "{%- if enable_thinking %}<think>{%- endif %}",
+    "capabilities": ["completion", "thinking"],
+}
+
+
+class _Thinks(_Reply):
+    """A model that thinks for 20,000 tokens, unless its thoughts come back closed."""
+
+    def iter_lines(self, decode_unicode: bool = False):
+        import json
+
+        went_on = self._body["messages"][-1]["role"] == "assistant"
+        for _ in range(0 if went_on else 20000):
+            yield json.dumps({"message": {"role": "assistant", "thinking": "hm "}})
+        yield json.dumps({"message": {"role": "assistant", "content": "42"}})
+        yield json.dumps({"message": {}, "done": True, "eval_count": 1 if went_on else 20001})
+
+
+@pytest.mark.parametrize(
+    "shown, effort, most",
+    [
+        (_QWEN, "low", 512),
+        (_QWEN, "medium", 4096),
+        (_QWEN, "high", 16384),
+        ({"modelfile": "FROM x\nRENDERER qwen3.5\n", "template": "{{ .Prompt }}"}, "low", 512),
+        # This template would throw the thoughts away, and no template says how they are written.
+        ({"template": "<think>{{ content.split('</think>')[-1] }}"}, "low", None),
+        ({"template": "{{ .Prompt }}"}, "low", None),
+    ],
+)
+def test_the_effort_ends_the_thoughts_of_a_model_without_levels(
+    monkeypatch, shown, effort, most
+) -> None:
+    """The effort was only told to it in words, and Qwen 3.5 thought as long on Low (Jan 2027)."""
+    asked: list[dict] = []
+    monkeypatch.setattr("cagentic.ollama_client._TEMPLATES", {})
+    monkeypatch.setattr(OllamaClient, "_show", lambda self, model: shown)
+    monkeypatch.setattr(
+        "cagentic.ollama_client.hang_up.post",
+        lambda url, json=None, **kw: asked.append(json) or _Thinks(json),
+    )
+    chat = [{"role": "user", "content": "6 times 7?"}]
+    events = list(
+        OllamaClient("http://127.0.0.1:1", num_ctx=32768).chat_stream_assembled(
+            "q", chat, None, {"effort": effort}
+        )
+    )
+    done = events[-1][1]
+    thoughts = "".join(text for kind, text in events if kind == "thinking")
+    assert done["message"]["content"] == "42" and done["message"]["thinking"] == thoughts
+    assert thoughts.count("hm") == (most or 20000)
+    assert len(chat) == 1, "the chat itself stays as it is"
+    if most:
+        assert [m["role"] for m in asked[1]["messages"]] == ["user", "assistant"]
+        handed_back = asked[1]["messages"][1]["content"]
+        assert handed_back == f"<think>\n{thoughts.strip()}\n</think>\n\n"
+        assert done["eval_count"] > most, "what it thought counts as written"
+    else:
+        assert len(asked) == 1
+
+
+def test_thoughts_leave_half_of_a_small_context_for_the_answer() -> None:
+    assert reasoning.budget("high", 8192) == 4096
+    assert reasoning.budget("low", 8192) == 512
+    assert reasoning.budget("nonsense", 8192) == 0
+
+
+def test_a_cloud_model_through_ollama_hears_the_effort_if_it_knows_levels(
+    sent, monkeypatch
+) -> None:
+    monkeypatch.setattr("cagentic.ollama_client._TEMPLATES", {})
+    for values, think in (([False, "low", "medium", "high"], "low"), ([True, False], True)):
+        shown = {"thinking": {"values": values}, "capabilities": ["thinking"]}
+        monkeypatch.setattr(OllamaClient, "_show", lambda self, model, shown=shown: shown)
+        monkeypatch.setattr("cagentic.ollama_client._TEMPLATES", {})
+        client = OllamaClient("http://127.0.0.1:1")
+        list(client.chat_stream("big:671b-cloud", [], None, {"effort": "low"}))
+        assert sent[-1]["think"] == think
 
 
 def test_the_old_temperature_counts_only_where_somebody_chose_it(tmp_path, monkeypatch) -> None:

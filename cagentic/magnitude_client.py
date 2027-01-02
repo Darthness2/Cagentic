@@ -29,7 +29,7 @@ import requests
 from .fmt import fmt_bytes
 from .ollama_client import SHORT_THOUGHTS, OllamaError, OllamaUnreachableError
 from .openai_client import OpenAIClient, OpenAIError, _make_call_id, read_usage
-from .reasoning import answer_in
+from .reasoning import answer_in, budget
 
 _log = logging.getLogger(__name__)
 
@@ -52,6 +52,13 @@ _contexts: dict[str, int] = {}
 _always_think: set[str] = set()
 # Whether each model can look at a picture.
 _sees: dict[str, bool] = {}
+# The efforts each model knows itself, by what Magnitude said of it. The others think as long as
+# `reasoning.BUDGETS` lets them.
+_efforts: dict[str, set[str]] = {}
+EFFORTS = ("low", "medium", "high")
+# The models whose Magnitude refused both, as an older version may.
+_no_effort: set[str] = set()
+_ABOUT_EFFORT = re.compile(r"reasoning|thinking|effort|budget", re.IGNORECASE)
 _CANT_STOP_THINKING = re.compile(r"reasoning cannot be disabled", re.IGNORECASE)
 # Those that were asked for a short answer without thoughts, and thought without a word about it.
 _think_anyway: set[str] = set()
@@ -230,6 +237,8 @@ def _reason(response: requests.Response, model: str = "") -> OpenAIError:
 
 
 class MagnitudeClient(OpenAIClient):
+    passes_effort = True  # "effort" among the options of a request, see `_as_asked`
+
     def __init__(
         self,
         base_url: str,
@@ -263,6 +272,8 @@ class MagnitudeClient(OpenAIClient):
         for m in rows:
             thoughts = m.get("reasoning")
             mandatory = isinstance(thoughts, dict) and thoughts.get("mandatory") is True
+            if isinstance(thoughts, dict) and isinstance(thoughts.get("supported_efforts"), list):
+                _efforts[m["id"]] = {e for e in thoughts["supported_efforts"] if isinstance(e, str)}
             note_model(m["id"], m.get("context_length"), mandatory)
             takes = (m.get("architecture") or {}).get("input_modalities")
             if isinstance(takes, list):
@@ -340,7 +351,22 @@ class MagnitudeClient(OpenAIClient):
         think = (options or {}).get("think", self.think)  # the options are for this one request
         if think is not None and (think or model not in _always_think):
             body["enable_thinking"] = think
+        if think is not False and model not in _no_effort:
+            self._as_asked(body, str((options or {}).get("effort")))
         return body
+
+    @staticmethod
+    def _as_asked(body: dict[str, Any], effort: str) -> None:
+        """How much to think. Magnitude wasn't told, so Muse Glimmer thought at full strength
+        whatever the dial said (Jan 2027)."""
+        known = _efforts.get(body["model"])
+        if known is None or effort not in EFFORTS:
+            return
+        if effort in known and len(known - {"none"}) > 1:
+            body["reasoning_effort"] = effort
+            body.pop("enable_thinking", None)  # it takes only one of the two
+        elif known - {"none"}:
+            body["thinking_budget_tokens"] = budget(effort, _contexts.get(body["model"], 0))
 
     def _post(self, body: dict, *, stream: bool) -> requests.Response:
         from . import magnitude
@@ -375,6 +401,11 @@ class MagnitudeClient(OpenAIClient):
             if body.get("enable_thinking") is False and _CANT_STOP_THINKING.search(str(why)):
                 _always_think.add(body["model"])
                 body = {k: v for k, v in body.items() if k != "enable_thinking"}
+                return self._post(body, stream=stream)
+            asked = {"reasoning_effort", "thinking_budget_tokens"} & body.keys()
+            if asked and r.status_code in (400, 422) and _ABOUT_EFFORT.search(str(why)):
+                _no_effort.add(body["model"])
+                body = {k: v for k, v in body.items() if k not in asked}
                 return self._post(body, stream=stream)
             raise why
         raise OllamaUnreachableError(NOT_RUNNING)
