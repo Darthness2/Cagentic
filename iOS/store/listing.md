@@ -41,6 +41,9 @@ WHAT YOU NEED
 
 No computer at hand? The demo shows how it works. Its answers were written beforehand.
 
+**Screenshots (6.9 inches, 1320 x 2868).** `screenshots.py` beside this file makes them from the pictures of the workflow
+"iPhone app". They show the demo, so nobody's chats are in them.
+
 ## App Privacy
 
 "Data Not Collected." Nothing reaches the developer: the app talks to the person's own computer only.
