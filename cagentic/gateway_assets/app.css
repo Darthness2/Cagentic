@@ -1303,6 +1303,7 @@ input[type=search], ::-webkit-search-decoration { -webkit-appearance: none; appe
    fields draw theirs as a border colour instead so the outline doesn't
    double up with the field's own edge. */
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--r-control); }
+#modelMenu:focus, #modelsModal:focus { outline: none; } /* the whole page has it on a phone: see TOUCHED in app.js */
 .cmd-box textarea:focus-visible, .modal-input:focus-visible,
 .modal-textarea:focus-visible, .ix-input:focus-visible, .edit-area:focus-visible { outline: none; }
 .modal-input:focus, .modal-textarea:focus, .ix-input:focus { border-color: var(--accent); }

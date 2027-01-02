@@ -11,6 +11,16 @@ const log = $('#log'), input = $('#input'), sendBtn = $('#send');
 const TOUCHED = matchMedia('(hover: none) and (pointer: coarse)').matches;
 // There the keyboard comes when somebody taps the box, and not because a reply ended or a menu closed.
 if(TOUCHED) input.focus = opts => { if(opts&&opts.keyboard) HTMLElement.prototype.focus.call(input,opts); };
+// The same for the search boxes of the pages about models: each of those took its box as it opened, and
+// the keyboard covered the models. The page itself has the focus then, which also ends a keyboard that
+// was up for a message. Whoever is in there already stays where they are, the one who is writing too.
+if(TOUCHED) for(const [field,page] of [[$('#mmSearch'),$('#modelMenu')],[$('#mbSearch'),$('#modelsModal')]]){
+  page.tabIndex=-1;
+  field.focus = opts => {
+    if(opts&&opts.keyboard) HTMLElement.prototype.focus.call(field,opts);
+    else if(!page.contains(document.activeElement)) page.focus({preventScroll:true,focusVisible:false});
+  };
+}
 // A phone goes on "hovering" over what was tapped last, so a copy button stayed lit for the rest of the
 // chat. No rule for a mouse means anything there.
 if(TOUCHED) (function unhover(rules){
@@ -5898,7 +5908,7 @@ $('#modelMenu').addEventListener('keydown',e=>{
   // the button again. It looks for a model, and the arrows go through the list.
   if(inUse(e.target,FIELDS)) return;
   const by={ArrowDown:1,ArrowUp:-1}[e.key];
-  if(by||typesText(e)) $('#mmSearch').focus();
+  if(by||typesText(e)) $('#mmSearch').focus({keyboard:true});
   if(by){ e.preventDefault(); modelMenuMark(mm.at+by,true); }
 });
 $('#mmEffort').addEventListener('click',e=>{
@@ -9915,6 +9925,7 @@ $('#mbDetail').addEventListener('click',e=>{
   const field=$('#mbSearch'); field.value='magnitudedev'; field.dispatchEvent(new Event('input',{bubbles:true})); field.focus();
 });
 $('#mbSearch').addEventListener('input',e=>$('#mbSearchClear').classList.toggle('hidden',!e.target.value));
+$('#mbSearchClear').onmousedown=e=>e.preventDefault(); // who was writing goes on, with a phone's keyboard still up
 $('#mbSearchClear').onclick=()=>{
   const field=$('#mbSearch'); field.value=''; field.dispatchEvent(new Event('input',{bubbles:true})); field.focus();
 };
@@ -10155,7 +10166,7 @@ $('#mbSearch').addEventListener('input',e=>{
 });
 // As in the menu: wherever one clicked last, what is typed looks for a model.
 $('#modelsModal').addEventListener('keydown',e=>{
-  if(mb.tab!=='recommended'&&!inUse(e.target,FIELDS)&&typesText(e)) $('#mbSearch').focus();
+  if(mb.tab!=='recommended'&&!inUse(e.target,FIELDS)&&typesText(e)) $('#mbSearch').focus({keyboard:true});
 });
 $('#mbSearch').addEventListener('keydown',e=>{
   if(e.key==='Escape') e.preventDefault(); // the browser would empty the box on the way out
@@ -10173,7 +10184,7 @@ $('#mbList').addEventListener('keydown',e=>{
   const by=LIST_KEYS[e.key]; if(!by) return;
   const rows=[...$('#mbList').querySelectorAll('[data-row]')], row=document.activeElement.closest('[data-row]'), at=rows.indexOf(row);
   if(at<0) return; e.preventDefault();
-  if(e.key==='ArrowUp'&&at===0){ $('#mbSearch').focus(); return; }
+  if(e.key==='ArrowUp'&&at===0){ $('#mbSearch').focus({keyboard:true}); return; }
   mbIntoRow(rows[Math.max(0,Math.min(rows.length-1,at+by))],document.activeElement.classList.contains('mb-dots'));
 });
 $('#mbSort').addEventListener('change',e=>{ mb.sort=e.target.value; mb.selected=null; $('#modelsModal .mb-card').classList.remove('mb-show-detail'); mbSearchHf(); });
