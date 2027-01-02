@@ -672,6 +672,8 @@ def test_the_effort_ends_the_thoughts_of_a_model_without_levels(
         "cagentic.ollama_client.hang_up.post",
         lambda url, json=None, **kw: asked.append(json) or _Thinks(json),
     )
+    # Windows' clock stands still for 15 ms, and a quick model thinks that fast.
+    monkeypatch.setattr("cagentic.ollama_client.time.monotonic_ns", lambda: 5)
     chat = [{"role": "user", "content": "6 times 7?"}]
     events = list(
         OllamaClient("http://127.0.0.1:1", num_ctx=32768).chat_stream_assembled(

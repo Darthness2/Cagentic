@@ -2354,6 +2354,7 @@ class OllamaClient:
         chunks: Any = iter(()) if first is None else _chain(first, stream)
         most, thoughts, began = -1, 0, time.monotonic_ns()
         writing = began
+        handed_back = 0  # how many of its thoughts the model went on from
         before = wrote = 0  # nanoseconds until its thoughts were ended, and of writing them
         while True:
             chunk = next(chunks, None)
@@ -2368,7 +2369,7 @@ class OllamaClient:
                 if thoughts > most:
                     # Ollama can't limit it, and told only in words a model thinks as long as ever.
                     # It has still read all of this, so going on costs next to nothing.
-                    most = 0
+                    most, handed_back = 0, thoughts
                     chunks.close()
                     before, wrote = (time.monotonic_ns() - t for t in (began, writing))
                     thinking += ENOUGH
@@ -2408,12 +2409,11 @@ class OllamaClient:
                             "thinking": thinking,
                             "tool_calls": tool_calls,
                         },
-                        "eval_count": int(chunk.get("eval_count") or 0)
-                        + (thoughts if before else 0),
+                        "eval_count": int(chunk.get("eval_count") or 0) + handed_back,
                         # The thoughts it was handed back are counted above.
                         "prompt_eval_count": max(
                             0,
-                            int(chunk.get("prompt_eval_count") or 0) - (thoughts if before else 0),
+                            int(chunk.get("prompt_eval_count") or 0) - handed_back,
                         ),
                         "total_duration_ns": int(chunk.get("total_duration") or 0) + before,
                         "load_duration_ns": int(chunk.get("load_duration") or 0),
