@@ -3410,9 +3410,12 @@ function waitHint(seconds){
   if(phase==='loading'&&why==='program') return 'This model is loaded as soon as that is done.';
   if(phase==='loading'&&seconds>=4) return loadStep(wait.spec,why)||(firstLoad(wait.spec)?'The first time can take a few minutes: Magnitude tries out what runs fastest here.'
     :seconds>=60&&!usualLoadTime(wait.spec)&&!(wait.size&&wait.size<4e9)?'Large models can take a few minutes.':'The next messages won’t wait for this.');
-  if(phase==='reading'&&seconds>=12&&!wait.again) return getThread().querySelectorAll('.msg-row.user').length>1
-    ?'It reads the whole chat before it answers.':'The first message takes longest: the model reads Cagentic’s instructions too.';
-  return '';
+  if(phase!=='reading'||seconds<12||wait.again) return '';
+  const row=memRow(wait.spec), toGo=mem.reading&&mem.reading.seconds_left;
+  return (toGo>=10?'About '+(toGo<90?Math.round(toGo/10)*10+' seconds':Math.round(toGo/60)+' minutes')+' left. ':'')+
+    (row&&/^partly/.test(memSlow(row))&&!memFine(row)?'Part of this model runs on the processor, which is slow. A shorter context length in Settings > Tuning can help.'
+    :getThread().querySelectorAll('.msg-row.user').length>1?'It reads the whole chat before it answers.'
+    :'The first message takes longest: the model reads Cagentic’s instructions too.');
 }
 function paintWait(){
   const row=live.thinking; if(!row) return;
@@ -3431,7 +3434,9 @@ function paintWait(){
   // What a step is about: "Running a command", then the command.
   const tool=wait.phase==='tool'&&toolNow(), about=row.querySelector('.thinking-about'), at=row.querySelector('.thinking-at');
   const call=wait.phase==='writing'&&live.writing, lines=call&&call.lines>4?call.lines.toLocaleString(UI_LANG)+' lines':'';
-  const what=tool&&tool.querySelector('.tsum')?.textContent||call&&call.summary||'', far=tool&&tool._at||lines, step=far?'\u00b7 '+far:'';
+  // How much of it the model has read: 19 minutes of "Reading your message" looked like a hang.
+  const readTo=wait.phase==='reading'&&seconds>=3&&mem.reading?Math.round(mem.reading.share*100)+'%':'';
+  const what=tool&&tool.querySelector('.tsum')?.textContent||call&&call.summary||'', far=tool&&tool._at||lines||readTo, step=far?'\u00b7 '+far:'';
   if(about.textContent!==what) about.textContent=what;
   if(at.textContent!==step) at.textContent=step;
   const hint=row.querySelector('.thinking-hint'), more=waitHint(seconds);
@@ -5304,7 +5309,7 @@ function memApply(r){
   mem.stale=Date.now()-lastWord.at<2000&&!(said&&/^(?:loaded|unloading)$/.test(said.state));
   if(mem.stale) return;
   const before=mem.rows, turned=!!mem.ollama&&mem.available!==!!r.available, was=mem.ollama+mem.problem;
-  mem.ollama=r.ollama||(r.available?'running':'stopped'); mem.problem=r.problem||''; mem.available=!!r.available; mem.big=!!r.big; mem.unified=!!r.unified;
+  mem.ollama=r.ollama||(r.available?'running':'stopped'); mem.problem=r.problem||''; mem.available=!!r.available; mem.big=!!r.big; mem.unified=!!r.unified; mem.reading=r.reading||null;
   mem.known=mem.available||mem.ollama!=='slow';  // slow to say anything at all isn't off
   mem.slowSince=mem.ollama==='slow'?mem.slowSince||Date.now():0;
   for(const m of r.models) if(m.error) m.error=namedAsHere(m.error);
@@ -5354,15 +5359,18 @@ function memDetail(row){
   // Beside the size of the file, "Loaded · 1.5 GB" was a second number for one model.
   return ['Loaded'+(row.size?', using '+fmtSize(row.size):''),memSlow(row)||memStays(row)].filter(Boolean).join(' · ');
 }
-function memSlow(row){ return row.cpu_percent>0&&!mem.unified?(row.cpu_percent<100?'partly ':'')+'on the processor':''; }
+// Apple silicon has one memory for everything, so a share means nothing there. But a part that found no
+// room beside a long context runs on the processor there too, and Ollama only says so in its log.
+function memSlow(row){ return mem.unified?(row.spilled?'partly on the processor':''):row.cpu_percent>0?(row.cpu_percent<100?'partly ':'')+'on the processor':''; }
 // A mixture of experts is made for a part of it on the processor, and is what we recommend for just that
 // ("Best for this computer", "Runs well"). Tuning then said in orange that it is slow.
-function memFine(row){ return !!row.mixture&&row.cpu_percent<100&&memSet(row)==null; }
+function memFine(row){ return !mem.unified&&!!row.mixture&&row.cpu_percent<100&&memSet(row)==null; }
 // How many layers the person put on the graphics card, if that is what the model was loaded with.
 function memSet(row){ return row.reload||isBig(row.name)?null:(state.settings.tuning||{}).num_gpu??null; }
 // Why it is slow. With all of it on the processor there may be no graphics card to blame at all.
 function memWhy(row){
   const share=row.cpu_percent, set=memSet(row);
+  if(mem.unified) return 'Part of it runs on the processor, because there is too little memory for it with this context length. That makes it much slower.';
   if(set!=null) return (share<100?share+'% of it':'All of it')+' runs on the processor, because “Layers on the graphics card” is '+set+' in Settings > Tuning. That makes it slower.';
   if(memFine(row)) return share+'% of it runs on the processor, which suits this kind of model: it uses only a small part of itself for each word.';
   return share<100?share+'% of it runs on the processor, because the graphics card is too small for all of it. That makes it slower.'
@@ -8165,11 +8173,11 @@ function tnFill(){
 // as before, and nothing said that a new context length makes the next message load it again.
 function tnPaintStatus(){
   const spec=state.settings.model, st=modelState(spec), row=st.row||{}, now=$('#tnLoaded');
-  const cpu=mem.unified?0:row.cpu_percent||0, slow=st.kind==='loaded'&&cpu>0, tuned=state.settings.tuning||{};
+  const cpu=mem.unified?0:row.cpu_percent||0, slow=st.kind==='loaded'&&!!memSlow(row), tuned=state.settings.tuning||{};
   const loaded=()=>!row.size?'Loaded.':'Loaded'+(row.context?' with '+tnK(row.context)+' context':'')+', using '+fmtSize(row.size)+
-    // Apple silicon shares one memory, so "on the processor" means nothing there. A length that leaves
+    // A length that leaves
     // little room for the chat, which the row below says, is not to be made shorter still.
-    (slow?'. '+memWhy(row)+(cpu<100&&(row.context||Infinity)>16384&&(tuned.num_gpu==null||row.reload)?' A shorter context leaves more room on the card.':''):mem.unified?' of memory.':', all of it on the graphics card.')+
+    (slow?'. '+memWhy(row)+(cpu<100&&(row.context||Infinity)>16384&&(tuned.num_gpu==null||row.reload)?' A shorter context leaves more room '+(mem.unified?'for it.':'on the card.'):''):mem.unified?' of memory.':', all of it on the graphics card.')+
     (row.reload?' Your next message loads it again, with the settings you have now.':'');
   const text=st.kind==='none'?'No model is chosen yet.'
     :isBig(spec)?'Magnitude runs this one, and manages its memory itself.'

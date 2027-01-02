@@ -1,0 +1,107 @@
+"""Tools that a local model is only told about, until it needs one.
+
+A model on this computer reads every definition before its first word. With all groups switched on
+that was 15,500 tokens of tools for "Hey", and two to four minutes on a laptop (Jan 2027). So it
+gets the ones that everyday requests take, and a line for each of the other groups. `tool_search`
+shows it what is in one, and `use_tool` calls it.
+
+They don't join the definitions once they were asked for, as would be natural: those stand before
+the chat, and a local model reads everything behind a change again. Calling them by their own name
+isn't left to the model either, because some engines only pass on names that they were given.
+
+To everything else there is no `use_tool`. A call through it becomes the call it stands for before
+anything looks at it (`QueryEngine._by_its_server`): the rules, the question, the step on the page
+and the saved chat know that one.
+
+A model in the cloud gets all of them as before. Its servers read them in a second, and keep them.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from .tool_labels import GROUP_LABELS
+
+NAME = "use_tool"
+
+# What people ask for in an ordinary chat.
+_ALWAYS = frozenset(
+    "files web shell memory reminders interaction system widgets images mcp".split()
+)
+# One of each that has a look-alike among those. A small model (Qwen3 4B) that saw the reminder tools
+# and only read of a calendar made a reminder out of an appointment, and a memory out of a goal.
+# Saying that this is no replacement didn't help; seeing the right tool does.
+_IN_FULL = frozenset({"calendar_event_add", "calendar_event_list", "goal_create", "note_write"})
+# In a repository the work is most likely on its code, and looking these up would only take time.
+_IN_A_PROJECT = frozenset({"coding", "git", "planning"})
+
+
+def groups(given: set[str], idle: set[str], project: bool) -> set[str]:
+    """Which of the groups that a model would be *given* it is only told about."""
+    from .tools import TOOL_GROUPS
+
+    if "system" not in given:
+        return set()  # without tool_search there is no way to them
+    kept = _ALWAYS | (_IN_A_PROJECT if project else frozenset())
+    return {name for name in given - kept if not idle.issuperset(TOOL_GROUPS.get(name, ()))}
+
+
+def tools(held: set[str]) -> set[str]:
+    """The tools of these groups that the model isn't given."""
+    from .tools import TOOL_GROUPS
+
+    return {name for group in held for name in TOOL_GROUPS[group]} - _IN_FULL
+
+
+def in_the_prompt(held: set[str]) -> str:
+    """What the instructions say about them."""
+    from .tools import TOOL_GROUPS
+
+    lines = "\n".join(
+        f"  {name}: {GROUP_LABELS.get(name, (name, ''))[1]}" for name in TOOL_GROUPS if name in held
+    )
+    return (
+        "- **More tools**: you have these as well, they are just not listed in full. When a\n"
+        "  request needs one, call tool_search with what you want to do in a few English words,\n"
+        "  or with the word in front for all of its tools. Then call the one that fits with\n"
+        "  use_tool. Do that on your own, and never say you can't do one of these:\n"
+        f"{lines}"
+    )
+
+
+def meant(function: dict) -> None:
+    """Make a call through `use_tool` the call that it stands for, in place."""
+    args = function.get("arguments")
+    if function.get("name") != NAME or not isinstance(args, dict):
+        return
+    name = args.get("name")
+    if not isinstance(name, str) or not name.strip() or name.strip() == NAME:
+        return  # its answer says how it is meant
+    inner = args.get("arguments")
+    if isinstance(inner, str):
+        try:
+            inner = json.loads(inner)
+        except ValueError:
+            return
+    if inner is None:
+        # Small models put them beside the name instead.
+        inner = {key: value for key, value in args.items() if key not in ("name", "arguments")}
+    if isinstance(inner, dict):
+        function["name"], function["arguments"] = name.strip(), inner
+
+
+def through(function: dict, names: set[str]) -> dict | None:
+    """The other way round, for what the model reads of the chat: None if it isn't one of *names*."""
+    if function.get("name") not in names:
+        return None
+    args: Any = function.get("arguments") or {}
+    as_text = isinstance(args, str)
+    if as_text:
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return None
+    args = {"name": function["name"], "arguments": args}
+    given = json.dumps(args, ensure_ascii=False) if as_text else args
+    return {**function, "name": NAME, "arguments": given}

@@ -81,6 +81,7 @@ def run(cfg: dict) -> dict:
     # should be a line in `--doctor` rather than a mystery.
     if model_spec:
         try:
+            from . import held_back
             from .engine import (
                 fetch_system_prompt_parts,
                 groups_for_window,
@@ -89,7 +90,7 @@ def run(cfg: dict) -> dict:
             )
             from .services.compact import approx_schema_tokens, approx_tokens
             from .state import AppState
-            from .tools import active_groups, all_tool_schemas
+            from .tools import TOOL_GROUPS, active_groups, all_tool_schemas
 
             groups_raw = cfg.get("tool_groups")
             probe_state = AppState(
@@ -102,9 +103,15 @@ def run(cfg: dict) -> dict:
             chosen = active_groups(probe_state.tool_groups)
             groups = groups_for_window(chosen, window)
             idle = idle_tools(probe_state, cfg) | left_out(window)
+            held: set[str] = set()
+            if parse_model(model_spec)[0] in ("ollama", "magnitude"):
+                held = held_back.groups(groups, idle, not idle.issuperset(TOOL_GROUPS["git"]))
+            idle = idle | held_back.tools(held)
             schemas = all_tool_schemas(groups) if groups else []
             schemas = [s for s in schemas if s["function"]["name"] not in idle]
-            prompt = fetch_system_prompt_parts(probe_state, cfg, groups=groups, window=window)
+            prompt = fetch_system_prompt_parts(
+                probe_state, cfg, groups=groups, window=window, held=held
+            )
             floor = approx_schema_tokens(schemas) + approx_tokens(
                 [{"role": "system", "content": prompt}]
             )

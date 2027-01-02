@@ -19,6 +19,7 @@ word of it changes.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from typing import Any, NamedTuple
 
 from .mcp_text import defined, one_line, own_name
@@ -169,10 +170,8 @@ def as_called(messages: list[dict], names: dict[str, tuple[str, str]]) -> list[d
     if not names:
         return messages
     here = {there: name for name, there in names.items()}
-    renamed: dict[str, str] = {}
 
-    def own(call: dict) -> dict:
-        function = call.get("function") or {}
+    def own(function: dict) -> dict | None:
         args = function.get("arguments")
         as_text = False
         if function.get("name") == "mcp_call" and isinstance(args, str):
@@ -180,29 +179,41 @@ def as_called(messages: list[dict], names: dict[str, tuple[str, str]]) -> list[d
             try:
                 args = json.loads(args)
             except ValueError:
-                return call
+                return None
         if function.get("name") != "mcp_call" or not isinstance(args, dict):
-            return call
+            return None
         name = here.get((str(args.get("server")), str(args.get("tool"))))
         given = args.get("arguments") or {}
         if name is None or not isinstance(given, dict):
-            return call
-        if call.get("id"):
-            renamed[call["id"]] = name
+            return None
         given = json.dumps(given, ensure_ascii=False) if as_text else given
-        return {**call, "function": {**function, "name": name, "arguments": given}}
+        return {**function, "name": name, "arguments": given}
 
+    return renamed(messages, own)
+
+
+def renamed(messages: list[dict], change: Callable[[dict], dict | None]) -> list[dict]:
+    """The chat with the function of each call as *change* has it (None: as it is), and its result
+    under the same name. On copies."""
     out = []
-    waiting: list[str] = []  # the names of the calls that the next results belong to
+    by_id: dict[str, str] = {}
+    waiting: list[tuple[str, str]] = []  # the calls the next results belong to: before, and now
     for message in messages:
         if calls := message.get("tool_calls"):
-            told = [own(call) for call in calls]
-            waiting = [(call.get("function") or {}).get("name", "") for call in told]
+            told, waiting = [], []
+            for call in calls:
+                before = call.get("function") or {}
+                now = change(before)
+                if now and call.get("id"):
+                    by_id[call["id"]] = now["name"]
+                told.append({**call, "function": now} if now else call)
+                waiting.append((before.get("name", ""), (now or before).get("name", "")))
             message = {**message, "tool_calls": told}
         elif message.get("role") == "tool":
-            name = waiting.pop(0) if waiting else ""
-            name = renamed.get(str(message.get("tool_call_id")), name)
-            if message.get("name") == "mcp_call" and name in names:
+            before_name, name = waiting.pop(0) if waiting else ("", "")
+            if known := by_id.get(str(message.get("tool_call_id"))):
+                message = {**message, "name": known} if message.get("name") else message
+            elif before_name != name and message.get("name") == before_name:
                 message = {**message, "name": name}
         out.append(message)
     return out

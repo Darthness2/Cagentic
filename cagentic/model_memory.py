@@ -592,6 +592,9 @@ class ModelMemory:
                 key: _named(_loaded_row(m), host, str(m.get("digest") or ""))
                 for key, m in self._listed(answer).items()
             }
+            spilled = getattr(self._client(), "spilled", None)
+            for row in rows.values():
+                row["spilled"] = bool(spilled and spilled(row["name"]))
             now = time.monotonic()
             loading = [op["asked"] for op in self._ops.values() if op.get("asked")]
             there = list(rows.values())
@@ -723,6 +726,7 @@ def blank_row(name: str) -> dict:
         "size": 0,
         "vram": 0,
         "cpu_percent": 0,
+        "spilled": False,  # a part missed the graphics card for want of room, also on a Mac
         "mixture": False,  # of experts: with a part on the processor it is still quick
         "context": 0,
         "expires_in": None,

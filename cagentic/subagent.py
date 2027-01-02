@@ -227,6 +227,7 @@ _NOT_FOR_A_HELPER = frozenset(
         "skill_save",
         "sleep",
         "tool_search",
+        "use_tool",
     }
 )
 _GROUPS_NOT_FOR_A_HELPER = frozenset(

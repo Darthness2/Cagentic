@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 
 import requests
 
-from . import hang_up, loopback, model_names, ollama_env, picture_part
+from . import hang_up, loopback, model_names, ollama_env, ollama_log, picture_part
 from .hang_up import Call
 from .reasoning import answer_in, split
 from .tuning import BY_KEY, MEMORY_OPTIONS, frees_at_once, in_seconds, never_frees, problem
@@ -31,6 +31,14 @@ loopback.install()
 # The memory options each model was last asked for with, by server and name. /api/ps tells only
 # the context length, and any of them being different makes Ollama load the model again.
 _LAST_ASKED: dict[tuple[str, str], dict[str, Any]] = {}
+# Models that a part of landed on the processor for want of room, when we loaded them last.
+_SPILLED: set[tuple[str, str]] = set()
+# The batch with which a model fits on the graphics card, where Ollama's own is too big for that:
+# (server, model, context) -> tokens, 0 for none.
+_BATCHES: dict[tuple[str, str, int], int] = {}
+_BATCHES_KEPT = "ollama_batches"
+# Settings with which the person decides that themselves.
+_BY_HAND = frozenset({"num_batch", "num_gpu"})
 # The stay of a load that only finds out whether a model can be loaded; see `load_check`.
 _PASSING = "1s"
 # What each model can do and the longest context it was made for, by server and name; see `facts`.
@@ -1083,6 +1091,8 @@ class OllamaClient:
             if (self.num_ctx or self.num_predict is not None or self.load_options)
             else None
         )
+        if opts is not None and (batch := self._batch_that_fits(model)):
+            opts.setdefault("num_batch", batch)
         if self.num_ctx and opts is not None:
             opts.setdefault("num_ctx", self.num_ctx)
         for key, value in self.load_options.items():
@@ -1327,9 +1337,59 @@ class OllamaClient:
         for model in used_briefly(self.host):
             self.unload(model)
 
-    def memory_options(self) -> dict[str, Any]:
-        """What this client has a model loaded with. With others Ollama loads it again."""
-        return {**({"num_ctx": self.num_ctx} if self.num_ctx else {}), **self.load_options}
+    def memory_options(self, model: str) -> dict[str, Any]:
+        """What this client has *model* loaded with. With others Ollama loads it again."""
+        batch = self._batch_that_fits(model)
+        return {
+            **({"num_ctx": self.num_ctx} if self.num_ctx else {}),
+            **({"num_batch": batch} if batch else {}),
+            **self.load_options,
+        }
+
+    def _batch_that_fits(self, model: str) -> int:
+        """What `_fits_now` has found out about *model* with this context, in this run or before."""
+        if not self.num_ctx or self.load_options.keys() & _BY_HAND:
+            return 0
+        key = (self.host, memory_key(self.host, model), self.num_ctx)
+        if key not in _BATCHES:
+            from . import storage
+
+            try:
+                kept = storage.get(_BATCHES_KEPT, json.dumps(key))
+            except Exception:
+                _log.debug("could not read the batch of %s", model, exc_info=True)
+                kept = None
+            _BATCHES[key] = kept if isinstance(kept, int) else 0
+        return _BATCHES[key]
+
+    def _fits_now(self, model: str, since: int) -> bool:
+        """After a load: False when a part of the model is on the processor and another load, with
+        a smaller batch, puts it on the graphics card. *since* is where the log ended before it."""
+        placed = ollama_log.placement(self.host, since)
+        if placed is None:
+            return True  # it was there already, or nobody says
+        used = (self.host, memory_key(self.host, model))
+        (_SPILLED.add if placed.spilled else _SPILLED.discard)(used)
+        if not self.num_ctx or self.load_options.keys() & _BY_HAND:
+            return True  # how much goes where is the person's own choice
+        batch, before = placed.smaller_batch(), self._batch_that_fits(model)
+        if not batch or before and batch >= before:
+            return True
+        from . import storage
+
+        _log.info("%s fits with a batch of %d, not with %d", model, batch, placed.batch)
+        key = (*used, self.num_ctx)
+        _BATCHES[key] = batch
+        try:
+            storage.put(_BATCHES_KEPT, json.dumps(key), batch)
+        except Exception:
+            _log.debug("could not keep the batch of %s", model, exc_info=True)
+        return False
+
+    def spilled(self, model: str) -> bool:
+        """Whether a part of *model* runs on the processor for want of room, as far as we saw it
+        being loaded. Ollama's own answer has nothing about that on a Mac."""
+        return (self.host, memory_key(self.host, model)) in _SPILLED
 
     def loads_again(self, m: dict) -> bool:
         """Whether our next message makes Ollama load a model again that is in memory (*m*, from
@@ -1337,7 +1397,7 @@ class OllamaClient:
         name = names_of(self.host, str(m.get("name") or ""), str(m.get("digest") or ""))[0]
         if "without_pictures" in m and picture_part.is_other(self, name, m["without_pictures"]):
             return True
-        wanted = self.memory_options()
+        wanted = self.memory_options(name)
         if _LAST_ASKED.get((self.host, model_key(name)), wanted) != wanted:
             return True
         loaded = int(m.get("context_length") or 0)
@@ -1797,12 +1857,20 @@ class OllamaClient:
         Hanging up *call* is how a load is cancelled; Ollama has no other way.
         Raises OllamaError with a plain reason when the model can't be loaded.
         """
+        call = call or Call()
+        # Each time with a smaller batch than before, so this ends.
+        while True:
+            since = ollama_log.mark(self.host)
+            self._load(model, call)
+            if call.ended or self._fits_now(model, since):
+                return
+
+    def _load(self, model: str, call: Call) -> None:
         payload: dict[str, Any] = {"model": model, "stream": False}
         # "Unload right away" is about after a reply; loading on purpose has to stick.
         if self.keep_alive is not None and frees_at_once(self.keep_alive):
             payload["keep_alive"] = "30m"
         self._apply_keep_alive(payload)
-        call = call or Call()
         # "Give up after" in the settings is for a model that has stopped talking. Shorter than
         # this it would end every load of a big one, which says nothing until it is over.
         limit = max(self.read_timeout, self.nonstream_read_timeout)

@@ -59,6 +59,7 @@ READ_ONLY: set[str] = {
     "grep",
     "glob",
     "tool_search",
+    "use_tool",  # only ever an explanation: a call through it is the call it stands for
     # asking the user is interactive but not destructive — skip the
     # extra approval prompt so it just shows the question.
     "ask_user_question",
@@ -310,6 +311,7 @@ PLAN_MODE_EXTRAS = {
     # Remembering what the user just said changes nothing they are planning.
     "memory",
     "tool_search",
+    "use_tool",
     "task_get",
     "task_list",
     "task_output",

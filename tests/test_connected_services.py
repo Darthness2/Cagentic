@@ -443,7 +443,8 @@ def test_github_uses_the_account_that_git_has(chat, monkeypatch):
     said = dispatch("mcp_connect", {"service": "github"}, chat.ctx)
     assert said.startswith("OK: GitHub is connected as ada.") and token not in said
     assert chat.state.github_token == token
-    assert "gh_list_issues" in {s["function"]["name"] for s in chat.engine._tool_schemas()}
+    assert "gh_list_issues" in chat.engine.held_back_names()
+    assert "  github: " in chat.engine._system_content()
 
 
 def test_without_an_account_it_says_what_to_do(chat, monkeypatch):

@@ -220,7 +220,9 @@ def test_a_roomy_window_gets_every_chosen_tool(tmp_path, monkeypatch, limits):
     engine = engine_for(tmp_path, monkeypatch, num_ctx=16384, limits=limits)
     list(engine.submit_message("hello"))
     names = {t["function"]["name"] for t in engine.client.request["tools"]}
-    assert {"git_status", "run_bash", "task_create"} <= names
+    assert {"git_status", "run_bash", "checklist"} <= names
+    # The others it is told about, and can use (held_back.py).
+    assert "task_create" in engine.held_back_names() and "  tasks: " in engine._system_content()
     assert not engine.context_usage()["fewer_tools"]
 
 

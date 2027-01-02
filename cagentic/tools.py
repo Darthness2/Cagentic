@@ -4578,6 +4578,20 @@ def _same_word(a: str, b: str) -> bool:
     return a.removesuffix("s") == b.removesuffix("s")
 
 
+def _spelled_out(fn: dict) -> str:
+    """The same with what each argument is, for a model that calls the tool by this alone."""
+    takes = fn.get("parameters") or {}
+    needs, out = takes.get("required") or [], []
+    props = takes.get("properties") or {}
+    for name in sorted(props, key=lambda name: name not in needs):
+        spec = props[name]
+        kind = "|".join(map(str, spec.get("enum") or ())) or str(spec.get("type") or "any")
+        said = str(spec.get("description") or "")
+        more = f" ({said})" if said and len(said) <= _SHORT_ARGUMENT else ""
+        out.append(f"{name if name in needs else name + '?'}: {kind}{more}")
+    return f"{fn.get('name', '')}({', '.join(out)})"
+
+
 def _call_form(fn: dict) -> str:
     """name(what it needs, what it takes?): enough to call a tool that the model was not shown."""
     takes = fn.get("parameters") or {}
@@ -4605,6 +4619,8 @@ def t_tool_search(args: dict, ctx: ToolContext) -> str:
         if fn["name"] not in _PANEL_TOOLS or getattr(state, "panels_enabled", False)
     }
     have = {name for name in known if state is None or tool_is_enabled(name, state)}
+    engine: Any = getattr(ctx, "engine", None)
+    held = engine.held_back_names() if hasattr(engine, "held_back_names") else set()
     group_of = {name: group for group, names in TOOL_GROUPS.items() for name in names}
 
     def label(group: str) -> str:
@@ -4617,8 +4633,29 @@ def t_tool_search(args: dict, ctx: ToolContext) -> str:
             + ", ".join(f"/groups enable {g}" for g in groups)
         )
 
+    def listed(names: list[str]) -> list[str]:
+        """Tools of the user's own choice. Those that are held back come with all it takes."""
+        given = [n for n in names if n not in held]
+        more = [n for n in names if n in held]
+        out = [
+            f"{_call_form(known[n])}: {_in_short(known[n].get('description') or '')}" for n in given
+        ]
+        if given:
+            out.insert(0, "You have these, call them directly:")
+        if more:
+            out.append("Call these with use_tool (? can be left out):")
+            out += [
+                f"{_spelled_out(known[n])}: {_in_short(known[n].get('description') or '')}"
+                for n in more
+            ]
+        return out
+
     def words(text: str) -> set[str]:
         return set(re.findall(r"[^\W\d_]{3,}", text.lower()))
+
+    asked = str(args.get("query") or "").strip().lower()
+    if whole := [n for n in TOOL_GROUPS.get(asked, ()) if n in held & known.keys()]:
+        return "\n".join(listed(whole))
 
     if not (wanted := words(str(args.get("query") or "")) - _SAID_ANYWAY):
         off = [g for g, names in TOOL_GROUPS.items() if set(names) & (known.keys() - have)]
@@ -4647,19 +4684,25 @@ def t_tool_search(args: dict, ctx: ToolContext) -> str:
             "No tool is described in these words. Try others, in English, or do it with the tools "
             "you were given."
         )
-    out = [
-        f"{_call_form(known[name])}: {_in_short(known[name].get('description') or '')}"
-        for name in sorted(best, key=lambda name: name not in have)
-    ]
-    here = sum(name in have for name in best)
-    if here < len(best):
-        off = list(dict.fromkeys(group_of[name] for name in best if name not in have))
-        out.insert(here, switched_off(off) + ":")
-    if here:
-        out.insert(0, "You have these, call them directly:")
+    out = listed([name for name in best if name in have])
+    if missing := [name for name in best if name not in have]:
+        out.append(switched_off(list(dict.fromkeys(group_of[name] for name in missing))) + ":")
+        out += [
+            f"{_call_form(known[name])}: {_in_short(known[name].get('description') or '')}"
+            for name in missing
+        ]
     if len(hits[best[0]]) < len(wanted):
         out.insert(0, "Not all of these words fit one tool. The nearest there are:")
     return "\n".join(out)
+
+
+def t_use_tool(args: dict, ctx: ToolContext) -> str:
+    """Only a call that names no tool gets here: see held_back.meant."""
+    return (
+        "ERROR: use_tool takes the name of a tool and its arguments, like this: "
+        '{"name": "goal_create", "arguments": {"title": "Run 10 km"}}. tool_search shows you which '
+        "tools there are and what they take."
+    )
 
 
 def t_config_get(args: dict, ctx: ToolContext) -> str:
@@ -5226,6 +5269,7 @@ TOOLS: dict[str, ToolFn] = {
     "exit_plan_mode": t_exit_plan_mode,
     "checklist": t_checklist,
     "tool_search": t_tool_search,
+    "use_tool": t_use_tool,
     "config_get": t_config_get,
     "config_set": t_config_set,
     "sleep": t_sleep,
@@ -6623,6 +6667,21 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "use_tool",
+            "description": "Call a tool that tool_search showed you and that isn't in your list.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "arguments": {"type": "object", "description": "what that tool takes"},
+                },
+                "required": ["name", "arguments"],
+            },
+        },
+    },
     # ---------- widgets ----------
     {
         "type": "function",
@@ -6914,7 +6973,15 @@ TOOL_GROUPS: dict[str, list[str]] = {
     ],
     "interaction": ["ask_user_question"],
     "planning": ["enter_plan_mode", "exit_plan_mode", "checklist"],
-    "system": ["config_get", "config_set", "sleep", "skill", "skill_save", "tool_search"],
+    "system": [
+        "config_get",
+        "config_set",
+        "sleep",
+        "skill",
+        "skill_save",
+        "tool_search",
+        "use_tool",
+    ],
     # Long-term memory of the user. On by default: it is one small schema, and
     # without it nothing the user says outlives the chat it was said in.
     "memory": ["memory"],

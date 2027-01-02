@@ -26,6 +26,7 @@ from . import (
     calls_in_words,
     connected_tools,
     hang_up,
+    held_back,
     hooks,
     image_files,
     known_folders,
@@ -1315,13 +1316,14 @@ def fetch_system_prompt_parts(
     window: int = 0,
     settle: Callable[[str, dict[str, str], str], str] = lambda _what, _items, text: text,
     offered: connected_tools.Offer = connected_tools.NOTHING,
+    held: set[str] | frozenset[str] = frozenset(),
 ) -> str:
     """Assemble the personal-assistant system prompt.
 
     `groups` are the tool groups the model is given, when its *window* is too small for all
     of the chosen ones. `settle` decides whether a section that grows in the background is
     written anew; see `QueryEngine._as_the_chat_began`. `offered` are the tools of connected
-    services that the model is given.
+    services that the model is given, and `held` the groups it is only told about.
     """
     from .providers import parse_model
     from .tools import shell_description
@@ -1357,7 +1359,9 @@ def fetch_system_prompt_parts(
     tool_sections = ""
     if groups and state.tools_enabled:
         services = _about_servers(servers, user_name, offered)
-        sections = _tool_sections(groups, user_name, services, idle)
+        sections = _tool_sections(groups - held, user_name, services, idle)
+        if held:
+            sections += "\n" + held_back.in_the_prompt(set(held))
         tool_sections = f"Tools you have:\n{sections}\n"
     look_up = ""
     if "web" in groups and state.tools_enabled:
@@ -2328,8 +2332,11 @@ class QueryEngine:
         allowlist = getattr(self.state, "tool_allowlist", None)
         if allowlist is not None:
             schemas = [s for s in schemas if ((s.get("function") or {}).get("name")) in allowlist]
+        held = self.held_back_names()
+        schemas = [s for s in schemas if s["function"]["name"] not in held]
         connected = self._connected()
-        unused = idle_tools(self.state, self.config)
+        unused = set() if held else {held_back.NAME}
+        unused |= idle_tools(self.state, self.config)
         if not getattr(self.state, "panels_enabled", True):
             unused |= _PANEL_TOOLS
         if connected.complete:
@@ -2338,10 +2345,32 @@ class QueryEngine:
         schemas = [s for s in schemas if ((s.get("function") or {}).get("name")) not in unused]
         return schemas + connected.schemas
 
-    def _connected(self) -> connected_tools.Offer:
-        """The tools of connected services that the model gets as its own."""
+    def _runs_at_home(self) -> bool:
+        """Whether the model runs on a computer of one's own, and reads at the speed of that."""
         from .providers import parse_model
 
+        provider, name = parse_model(self._spec)
+        return self.own_server() or (provider in ("ollama", "magnitude") and not passes_on(name))
+
+    def held_back(self) -> set[str]:
+        """The groups this model is only told about, until it needs one (held_back.py)."""
+        state = self.state
+        if (
+            self.sent_from is not None  # a helper gets the few it was sent off with
+            or state.unattended
+            or getattr(state, "tool_allowlist", None) is not None
+            or not self._runs_at_home()
+        ):
+            return set()
+        idle = idle_tools(state, self.config)
+        project = not idle.issuperset(TOOL_GROUPS["git"])
+        return held_back.groups(self.tool_groups(), idle, project)
+
+    def held_back_names(self) -> set[str]:
+        return held_back.tools(self.held_back())
+
+    def _connected(self) -> connected_tools.Offer:
+        """The tools of connected services that the model gets as its own."""
         allowlist = getattr(self.state, "tool_allowlist", None)
         servers = _servers(self.state, self.config)
         if (
@@ -2354,9 +2383,7 @@ class QueryEngine:
             from .mcp_client import MCPManager
 
             self.state.update(mcp=MCPManager(self.config or {}))
-        provider, name = parse_model(self._spec)
-        local = self.own_server() or (provider in ("ollama", "magnitude") and not passes_on(name))
-        room = connected_tools.room(self.context_window(ask=False), local)
+        room = connected_tools.room(self.context_window(ask=False), self._runs_at_home())
         offer = connected_tools.offer(self.state.mcp, servers, room)
         calls_in_words.CONNECTED.update(offer.names)
         return offer
@@ -2640,7 +2667,8 @@ class QueryEngine:
         groups, connected = self.tool_groups(), self._connected()
         usable = _servers(self.state, self.config), idle_tools(self.state, self.config)
         told = list(connected.names), connected.complete
-        return _today(), self._spec, self.state.tools_enabled, groups, usable, told, files
+        held = self.held_back()
+        return _today(), self._spec, self.state.tools_enabled, groups, held, usable, told, files
 
     def instructions(self) -> list[Instructions]:
         """The files of instructions this chat goes by, as far as the model has room for them."""
@@ -2676,6 +2704,7 @@ class QueryEngine:
                 window=window,
                 settle=self._as_the_chat_began,
                 offered=self._connected(),
+                held=self.held_back(),
             )
         if self.project_system_prompt:
             prompt += "\n\n=== PROJECT INSTRUCTIONS ===\n" + self.project_system_prompt
@@ -3685,6 +3714,8 @@ class QueryEngine:
         old = insists is not None and insists(self.model)
         messages = normalize_messages_for_api(messages, self.model, old_thoughts=old)
         messages = connected_tools.as_called(messages, self._connected().names)
+        if names := self.held_back_names():
+            messages = connected_tools.renamed(messages, lambda fn: held_back.through(fn, names))
         if any(m.get("images") for m in messages) and self.sees_pictures() is False:
             # Ollama drops the picture without a word, and the model describes one it never saw.
             for m in messages:
@@ -3819,6 +3850,7 @@ class QueryEngine:
         changed in the message itself: the rules, the question, the chat when it is opened again
         and the model all see one and the same call.
         """
+        held_back.meant(function)
         name, args = function["name"], function["arguments"]
         find = getattr(self.state.mcp, "find_tool", None)
         if find is None or is_builtin(name):
