@@ -35,6 +35,8 @@ final class AppTests: XCTestCase {
         let field = app.textFields["message"].exists ? app.textFields["message"] : app.textViews["message"]
         see(field)
         field.tap()
+        // While a slow Mac is still moving the chat in, the first tap can go past the field.
+        if !app.keyboards.firstMatch.waitForExistence(timeout: 10) { field.tap() }
         field.typeText(words)
         app.buttons["Send"].tap()
     }
