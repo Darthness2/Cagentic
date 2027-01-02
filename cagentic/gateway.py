@@ -1131,8 +1131,12 @@ class Gateway:
         self._computers_lock = threading.Lock()
         self._computers: tuple[float, list[dict[str, str]]] = (-60.0, [])  # when asked, and found
         self.tailnet = tailnet.Door(
-            self._listen_on_tailnet, lambda address: tailnet.leads_here(address, self.port)
+            self._listen_on_tailnet,
+            lambda address: tailnet.leads_here(address, self.port),
+            self._listen_for_tickets,
         )
+        self._tickets: dict[str, tuple[str, float]] = {}  # see _TicketHandler
+        self._tickets_lock = threading.Lock()
 
         # Websites allowed to ask "is Cagentic running here?" (GET /api/presence)
         # from a visitor's browser — the cagentic.vercel.app page uses it to hand a
@@ -1395,6 +1399,36 @@ class Gateway:
         server.daemon_threads = True
         server.on_tailnet = True
         return server
+
+    def _listen_for_tickets(self, address: str) -> _GatewayHTTPServer:
+        server = _GatewayHTTPServer((address, 0), _TicketHandler)
+        server.gateway = self  # type: ignore[attr-defined]
+        server.daemon_threads = True
+        return server
+
+    def new_ticket(self, address: str) -> str:
+        now, ticket = time.monotonic(), secrets.token_urlsafe(24)
+        with self._tickets_lock:
+            live = [(t, v) for t, v in self._tickets.items() if v[1] > now]
+            self._tickets = dict(live[-50:])
+            self._tickets[ticket] = (address, now + 60)
+        return ticket
+
+    def _device_calling(self, client: str, ticket: object) -> str:
+        """Who Tailscale says is calling: by its address, or by the ticket that address got."""
+        with self._tickets_lock:
+            address, until = self._tickets.pop(str(ticket or ""), ("", 0.0))
+        if address and time.monotonic() < until:
+            client = address
+        return tailnet.phone_at(client) if tailnet.in_range(client) else ""
+
+    def come_back(self, key: object, client: str, ticket: object) -> str | None:
+        """The key for a device that was paired once and lost the cookie with it."""
+        if key and paired_devices.token_is_paired(str(key)):
+            return str(key)
+        if not paired_devices.any_known_by_node():
+            return None
+        return paired_devices.known_again(self._device_calling(client, ticket))
 
     def _start_advertising(self) -> None:
         """Announce this gateway on the LAN so devices can find it by name.
@@ -5531,7 +5565,7 @@ class Gateway:
             }
 
     def redeem_pairing_code(
-        self, supplied: str, client: str = "", device_name: str = ""
+        self, supplied: str, client: str = "", device_name: str = "", ticket: object = ""
     ) -> tuple[dict, int]:
         """Trade a correct code for a token of the device's own.
 
@@ -5567,7 +5601,7 @@ class Gateway:
                 return {"error": f"That code isn’t right ({left})."}, 403
             self._pair_code = None
             self._pair_expires_at = 0.0
-        token, device = paired_devices.pair(device_name)
+        token, device = paired_devices.pair(device_name, self._device_calling(client, ticket))
         _log.info("paired a new device")
         return {
             "token": token,
@@ -7964,6 +7998,38 @@ class Gateway:
 # ---------------------------------------------------------------- handler ---
 
 
+class _TicketHandler(BaseHTTPRequestHandler):
+    """Tells the page for the code which address it calls from, as a ticket it can show us.
+
+    Where `tailscale serve` holds our port, every call arrives from 127.0.0.1. This one listens on
+    the Tailscale address itself, on a port of its own, and does nothing else.
+    """
+
+    timeout = 10
+
+    def log_message(self, *args) -> None:
+        pass
+
+    def do_GET(self) -> None:
+        gw: Gateway = self.server.gateway  # type: ignore[attr-defined]
+        client, origin = str(self.client_address[0]), self.headers.get("Origin") or ""
+        pages = {f"http://{name}:{gw.port}" for name in gw.tailnet.names}
+        allowed = origin.lower() in pages and tailnet.in_range(client)
+        host = (self.headers.get("Host") or "").rsplit(":", 1)[0].lower()
+        if self.path != "/ticket" or not allowed or host not in gw.tailnet.names:
+            self.send_error(403)
+            return
+        body = json.dumps({"ticket": gw.new_ticket(client)}).encode()
+        with contextlib.suppress(OSError):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.end_headers()
+            self.wfile.write(body)
+
+
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     # An answer goes out in two pieces, head and body. The system kept the second back until the
@@ -8309,9 +8375,12 @@ class _Handler(BaseHTTPRequestHandler):
         if paired_devices.token_is_paired(token):
             page = _HTML.replace("{{CAGENTIC_TOKEN}}", token)
             headers["Set-Cookie"] = self._device_cookie(token)  # from today on again
+            csp = None
         else:
             page = _PAIR_HTML
-        self._send(page.encode("utf-8"), "text/html; charset=utf-8", extra_headers=headers)
+            beside = self._gw().tailnet.ticket_address
+            csp = self._CSP.replace("connect-src 'self'", f"connect-src 'self' {beside}".rstrip())
+        self._send(page.encode("utf-8"), "text/html; charset=utf-8", 200, headers, csp)
 
     def _get(self) -> None:
         path = self.path.split("?")[0]
@@ -8504,6 +8573,19 @@ class _Handler(BaseHTTPRequestHandler):
         # opened deliberately, by an attempt limit, and by the same cross-origin
         # check as everything else — a page in a browser must not be able to
         # walk codes on the user's behalf.
+        if path == "/api/pair/again":
+            # Before it asks for a code, the page for it shows what this device still has.
+            if not (self._host_is_tailnet() and self.headers.get("Origin") and self._origin_ok()):
+                self._deny()
+                return
+            body, client = self._body(), str(self.client_address[0])
+            key = self._gw().come_back(body.get("key"), client, body.get("ticket"))
+            if key:
+                self._json({"paired": True}, extra_headers={"Set-Cookie": self._device_cookie(key)})
+                return
+            ask = "" if tailnet.in_range(client) else self._gw().tailnet.ticket_address
+            self._json({"paired": False, "ask": ask})
+            return
         if path == "/api/pair":
             phone = self._host_is_tailnet()
             if not self._origin_ok() or not (self._gw().lan or self._host_is_local() or phone):
@@ -8514,6 +8596,7 @@ class _Handler(BaseHTTPRequestHandler):
                 str(body.get("code", "")),
                 client=str(self.client_address[0]) if self.client_address else "",
                 device_name=str(body.get("name") or body.get("device") or ""),
+                ticket=body.get("ticket"),
             )
             # A browser keeps the key itself, out of reach of any script. Only a program can ask
             # without naming an origin, and it gets the key in the answer, as elsewhere.

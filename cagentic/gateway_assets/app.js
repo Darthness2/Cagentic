@@ -33,6 +33,8 @@ window.fetch = (resource, options={}) => {
   }
   return _nativeFetch(resource,options);
 };
+// A phone can lose the cookie that opens this page. What is kept here gets it back without a code (pair.js).
+if(IS_REMOTE) try{ localStorage.setItem('cagentic_device',_gatewayToken); }catch(e){}
 // The page's token is made anew each time the app starts. A page left open over a restart was
 // refused everything it asked, as "failed (403)", with no word on what to do.
 let _saidRestarted=null, _saidGone=null;

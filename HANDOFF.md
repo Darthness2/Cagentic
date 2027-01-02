@@ -89,6 +89,12 @@ and how it looks are the agent's choice. What changes how you should work here; 
 - `fetch.py` is the downloader for files that no engine downloads for us. Voice chat uses it too.
 - `tests/real/images.py` prints its pictures into the log as base64, so an agent in the cloud can look at them.
 
+Mete's phone was asked for the pairing code again and again. How that is solved is the agent's choice:
+
+- A phone that lost its cookie gets in by the key in its `localStorage` or by who Tailscale says it is
+  (`paired_devices.known_again`). One device can hold several keys now, all in one record, so removing it
+  ends them all. Only the person's own phones and tablets are known that way, never a computer.
+
 From 0.8.2:
 
 Mete picked deep research, real files, voice chat and the work on Magnitude from a list the agent had made,
@@ -179,6 +185,9 @@ The tests can't show these, so don't call them working, and say so if you get to
 - What 0.8.1.1 made of the phone page, on a real phone: the swipe and the room for the keyboard were
   tried in Chromium with a stand-in for the keyboard. (Pairing and chatting over a real Tailscale
   work on Mete's iPhone.) A second computer in the switcher, and Windows' question about the firewall.
+  How Mete's phone lost its pairing wasn't found out, and the new ways back in were tried with stand-ins
+  only: no real iPhone, no real `tailscale status` with a phone in it, and not whether Windows' firewall
+  lets the small listener for `tailscale serve` through (if not, it asks for a code as before).
   Since 0.8.2 the phone names the computer it is on; a real Mac telling its own name hasn't been seen.
 - Signing in at a real service (Notion and the others). What each says about its sign-in was read,
   except for Jira's, and a stand-in does the rest. Taking GitHub's account from Git on Windows.
