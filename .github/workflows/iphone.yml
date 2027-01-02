@@ -86,7 +86,9 @@ jobs:
           cd "$RUNNER_TEMP/shots" 2> /dev/null || exit 0
           for shot in *.png; do
             [ -e "$shot" ] || continue
-            sips -Z 1100 -s format jpeg -s formatOptions 60 "$shot" --out small.jpg > /dev/null
+            # Those with "store" in their name go to the App Store, so they keep their size.
+            case "$shot" in *store*) how="-s formatOptions 90" ;; *) how="-Z 1100 -s formatOptions 60" ;; esac
+            sips $how -s format jpeg "$shot" --out small.jpg > /dev/null
             echo "PICTURE ${shot%.png} $(base64 -i small.jpg | tr -d '\n')"
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
