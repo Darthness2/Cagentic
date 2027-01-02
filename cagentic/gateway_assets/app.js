@@ -11,6 +11,16 @@ const log = $('#log'), input = $('#input'), sendBtn = $('#send');
 const TOUCHED = matchMedia('(hover: none) and (pointer: coarse)').matches;
 // There the keyboard comes when somebody taps the box, and not because a reply ended or a menu closed.
 if(TOUCHED) input.focus = opts => { if(opts&&opts.keyboard) HTMLElement.prototype.focus.call(input,opts); };
+// The same for the search boxes of the pages about models: each of those took its box as it opened, and
+// the keyboard covered the models. The page itself has the focus then, which also ends a keyboard that
+// was up for a message. Whoever is in there already stays where they are, the one who is writing too.
+if(TOUCHED) for(const [field,page] of [[$('#mmSearch'),$('#modelMenu')],[$('#mbSearch'),$('#modelsModal')]]){
+  page.tabIndex=-1;
+  field.focus = opts => {
+    if(opts&&opts.keyboard) HTMLElement.prototype.focus.call(field,opts);
+    else if(!page.contains(document.activeElement)) page.focus({preventScroll:true,focusVisible:false});
+  };
+}
 // A phone goes on "hovering" over what was tapped last, so a copy button stayed lit for the rest of the
 // chat. No rule for a mouse means anything there.
 if(TOUCHED) (function unhover(rules){
@@ -5898,7 +5908,7 @@ $('#modelMenu').addEventListener('keydown',e=>{
   // the button again. It looks for a model, and the arrows go through the list.
   if(inUse(e.target,FIELDS)) return;
   const by={ArrowDown:1,ArrowUp:-1}[e.key];
-  if(by||typesText(e)) $('#mmSearch').focus();
+  if(by||typesText(e)) $('#mmSearch').focus({keyboard:true});
   if(by){ e.preventDefault(); modelMenuMark(mm.at+by,true); }
 });
 $('#mmEffort').addEventListener('click',e=>{
@@ -9054,6 +9064,7 @@ const mb={
   kept:{}, shownFor:'', lent:{}, more:new Set(), lead:false,
   files:{}, installed:[], known:false, listError:'', ollamaUp:true, ollamaReason:'', askedAt:0, asleep:[], pulls:[], pollTimer:null,
   searchTimer:null, seq:0, listSeq:0, pullSeq:0, fileSeq:0, goTo:'', want:'', shape:null, loading:false, error:'', settling:new Set(), deleting:new Set(), moving:new Set(),
+  unfolded:new Set(), // the installed models whose details are open
   said:[], pressed:new Map(), stoppedAt:0, // the gateway's list of downloads, and what was pressed since (see mbPress)
 };
 function mbCount(n){
@@ -9775,25 +9786,68 @@ function mbRenderInstalled(again){
     rows.map(m=>{
       const active=mbKey(state.settings.model)===mbKey(m.name), name=modelTitle(m.name), owner=modelParts(m.name).owner, going=mb.deleting.has(mbKey(m.name))||mb.moving.has(mbKey(m.name));
       return '<div class="mb-row mb-installed'+(active?' active':'')+'" data-row="'+esc(m.name)+'">'+
-        '<span class="mb-row-main"><span class="mb-row-title" title="'+esc(m.name)+'">'+esc(name)+'</span>'+
+        '<span class="mb-row-main">'+(going?'<span class="mb-unfold">':'<button class="mb-unfold" type="button" aria-expanded="'+mb.unfolded.has(m.name)+'" title="'+esc(m.name)+'">')+'<span class="mb-row-title">'+esc(name)+'</span>'+
+        // Which of its files this is. Two of one model have it in their names already.
+        (m.quant&&!m.remote&&!name.toUpperCase().includes(m.quant.toUpperCase())?'<span class="mb-row-quant">'+esc(m.quant)+'</span>':'')+
+        (going?'</span>':'<svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg></button>')+
         (m.unsupported?'<span class="mb-row-sub is-bad">'+esc(m.unsupported)+'</span>'
           :(m.remote?'':'<span class="mb-row-sub mem-detail hidden" data-mem-detail="'+esc(m.name)+'"></span>')+
            '<span class="mb-row-sub mm-facts">'+mbLine([m.remote||m.can_chat===false?'':fitWords(m.fit,m.fit_note,isBig(m.name)),m.modified?'Added '+mbAgo(m.modified):'',m.source==='found'&&!(m.shared||[]).length?'From another app':'',owner])+(m.takes==='better'&&!going?' \u00b7 <button class="mb-linkbtn" type="button" data-engine="'+esc(m.name)+'" title="Magnitude is made for models that are bigger than the graphics card. It uses the file that is here.">Run with Magnitude</button>':'')+'</span>')+'</span>'+
         (m.remote||m.unsupported||going?'':'<button class="mb-btn quiet hidden" type="button" data-mem="'+esc(m.name)+'"></button>')+
         '<span class="mb-row-size">'+esc(m.remote?'Cloud':fmtSize(m.size))+'</span>'+
-        '<span class="mb-row-actions">'+mbUseButton(m.name)+(going?'</span></div>':
-        '<button class="icon-btn mb-dots" type="button" data-dots="'+esc(m.name)+'" aria-haspopup="menu" aria-expanded="false" aria-label="More for '+esc(name)+'" title="More"><svg class="ico" aria-hidden="true"><use href="#i-more"/></svg></button></span></div>');
+        '<span class="mb-row-actions">'+mbUseButton(m.name)+(going?'':
+        '<button class="icon-btn mb-dots" type="button" data-dots="'+esc(m.name)+'" aria-haspopup="menu" aria-expanded="false" aria-label="More for '+esc(name)+'" title="More"><svg class="ico" aria-hidden="true"><use href="#i-more"/></svg></button>')+'</span>'+(mb.unfolded.has(m.name)&&!going?mbAbout(m):'')+'</div>';
     }).join(''));
-  mbBindActions(list); memPaint();
+  mbBindActions(list); memPaint(); list.querySelectorAll('.mb-about').forEach(mbBindAbout);
+  // The whole name is the button, and under a thumb so are the lines below it.
+  list.querySelectorAll('.mb-installed .mb-row-main').forEach(main=>main.onclick=e=>{ if(!e.target.closest('[data-engine]')&&main.querySelector('button.mb-unfold')) mbUnfold(main.closest('[data-row]')); });
   list.querySelectorAll('[data-engine]').forEach(b=>b.onclick=()=>mbRunWith(b.dataset.engine));
   list.querySelectorAll('[data-dots]').forEach(b=>b.onclick=e=>{ e.stopPropagation(); showModelCtx(e,b.dataset.dots); });
+}
+// Everything that tells one file from another. Nothing is made up: what the engine doesn't say isn't there.
+function mbAbout(m){
+  const big=isBig(m.name), shared=m.shared||[], page=mbPage(m), own=modelParts(m.name).owner, made=m.again===false&&m.source==='ollama'&&!m.remote;
+  const code=text=>'<code>'+esc(text)+'</code>', tokens=n=>esc(tnK(n))+' tokens';
+  const from=m.source==='found'&&!shared.length?'Another app on this computer':made?'Made on this computer'
+    :page?'<a href="'+esc(page)+'" target="_blank" rel="noopener noreferrer">'+esc(page.replace(/^https:\/\//,''))+'</a>':'';
+  const room=m.remote?'':m.longest?tokens(m.longest)+' at most'+(m.context&&m.context<m.longest?', set to '+esc(tnK(m.context)):''):big&&m.context?tokens(m.context):'';
+  const facts=[
+    ['Exact name',code(m.name)+'<button class="icon-btn mb-copy" type="button" aria-label="Copy the exact name" title="Copy"><svg class="ico sm" aria-hidden="true"><use href="#i-copy"/></svg></button>'],
+    ['Quant',m.remote?'':m.quant?code(m.quant):'The file doesn’t say'],
+    ['Size',m.remote||!m.size?'':esc(fmtSize(m.size))+(m.pictures?', '+esc(fmtSize(m.pictures))+' of it for seeing pictures':'')],
+    ['Parameters',esc(m.params||'')],
+    ['Context',room],
+    ['Sees pictures',m.sees===true?'Yes':m.sees===false?'No':''],
+    ['Architecture',code(m.family||m.architecture||'')],
+    ['Format',esc((m.format||'').toUpperCase())],
+    ['From',from||esc(own)],
+    ['Runs with',m.remote?'Ollama’s cloud':big?'Magnitude':'Ollama'],
+    ['Also called',[...new Set([...shared,...m.also||[]])].map(code).join('<br>')],
+    ['ID in Ollama',m.digest?code(m.digest):''],
+    ['Added',m.modified&&Date.parse(m.modified)?esc(new Date(m.modified).toLocaleDateString(UI_LANG,{year:'numeric',month:'long',day:'numeric'})):''],
+  ];
+  return '<dl class="mb-about">'+facts.filter(([,said])=>said&&said!=='<code></code>').map(([what,said])=>'<div><dt>'+what+'</dt><dd>'+said+'</dd></div>').join('')+'</dl>';
+}
+function mbUnfold(row){
+  const m=mb.installed.find(x=>x.name===row.dataset.row); if(!m) return;
+  const open=!mb.unfolded.has(m.name), had=row.querySelector('.mb-about');
+  mb.unfolded[open?'add':'delete'](m.name);
+  row.querySelector('.mb-unfold').setAttribute('aria-expanded',String(open));
+  if(had) had.remove();
+  if(open){ row.insertAdjacentHTML('beforeend',mbAbout(m)); mbBindAbout(row.querySelector('.mb-about')); }
+}
+function mbBindAbout(about){ about.querySelector('.mb-copy').onclick=()=>mbCopyName(about.closest('[data-row]').dataset.row); }
+function mbCopyName(name){ copyText(name).then(()=>mbToast('Name copied'),()=>mbToast('Couldn’t copy the name.',true)); }
+// Where a model is described; '' for a file that another program left here.
+function mbPage(m){
+  const hub=/^(?:hf\.co|huggingface\.co)\/([^/]+\/[^/:]+)/i.exec(m.name.replace(/^magnitude:hf:/,'hf.co/'));
+  return hub?'https://huggingface.co/'+hub[1]:m.source==='found'?'':'https://ollama.com/library/'+m.name.split(':')[0];
 }
 // What is done now and then to a model, out of the way of the one thing done to it daily. Load, Use
 // and a bin on each row made fifteen buttons for five models.
 function showModelCtx(e,name){
   const m=mbInstalledRow(name); if(!m||_ctxToggles(e)) return;
-  const row=memRow(name), inside=!!row&&(row.state==='loaded'||row.state==='loading'), hub=/^(?:hf\.co|huggingface\.co|magnitude:hf:)\/?([^/]+\/[^/:]+)/i.exec(m.name.replace(/^magnitude:hf:/,'hf.co/'));
-  const page=hub?'https://huggingface.co/'+hub[1]:m.source==='found'?'':'https://ollama.com/library/'+m.name.split(':')[0];
+  const row=memRow(name), inside=!!row&&(row.state==='loaded'||row.state==='loading'), page=mbPage(m);
   const icon=id=>'<svg class="ico sm" aria-hidden="true"><use href="#'+id+'"/></svg> ';
   const item=(act,id,text,cls='')=>'<button class="ctx-item'+cls+'" type="button" role="menuitem" data-do="'+act+'">'+icon(id)+text+'</button>';
   _ctxMode='model'; _ctxOpen(e.currentTarget);
@@ -9808,7 +9862,7 @@ function showModelCtx(e,name){
     const act=b.dataset.do;
     if(act==='mem') memAct(inside?'/api/models/unload':'/api/models/load',{model:name});
     else if(act==='engine') mbRunWith(name);
-    else if(act==='copy') copyText(m.name).then(()=>mbToast('Name copied'),()=>mbToast('Couldn’t copy the name.',true));
+    else if(act==='copy') mbCopyName(m.name);
     else if(act==='delete') mbDelete(name);
   });
   requestAnimationFrame(()=>menu.querySelector('.ctx-item')?.focus());
@@ -9915,6 +9969,7 @@ $('#mbDetail').addEventListener('click',e=>{
   const field=$('#mbSearch'); field.value='magnitudedev'; field.dispatchEvent(new Event('input',{bubbles:true})); field.focus();
 });
 $('#mbSearch').addEventListener('input',e=>$('#mbSearchClear').classList.toggle('hidden',!e.target.value));
+$('#mbSearchClear').onmousedown=e=>e.preventDefault(); // who was writing goes on, with a phone's keyboard still up
 $('#mbSearchClear').onclick=()=>{
   const field=$('#mbSearch'); field.value=''; field.dispatchEvent(new Event('input',{bubbles:true})); field.focus();
 };
@@ -10155,7 +10210,7 @@ $('#mbSearch').addEventListener('input',e=>{
 });
 // As in the menu: wherever one clicked last, what is typed looks for a model.
 $('#modelsModal').addEventListener('keydown',e=>{
-  if(mb.tab!=='recommended'&&!inUse(e.target,FIELDS)&&typesText(e)) $('#mbSearch').focus();
+  if(mb.tab!=='recommended'&&!inUse(e.target,FIELDS)&&typesText(e)) $('#mbSearch').focus({keyboard:true});
 });
 $('#mbSearch').addEventListener('keydown',e=>{
   if(e.key==='Escape') e.preventDefault(); // the browser would empty the box on the way out
@@ -10163,8 +10218,8 @@ $('#mbSearch').addEventListener('keydown',e=>{
   // Installed has a hidden button above its rows, and rows that aren't buttons: neither takes the focus.
   if(e.key==='ArrowDown'){ const row=$('#mbList [data-row]'), other=$('#mbList .mb-empty button'); if(row||other) e.preventDefault(); if(row) mbIntoRow(row); else if(other) other.focus(); }
 });
-function mbIntoRow(row,dots){
-  ((dots&&row.querySelector('.mb-dots'))||(row.tagName!=='BUTTON'&&row.querySelector('button:not(.hidden)'))||row).focus();
+function mbIntoRow(row,same){
+  ((same&&row.querySelector(same))||(row.tagName!=='BUTTON'&&row.querySelector('button:not(.hidden, .mb-unfold)'))||row).focus();
 }
 // How far a key goes in a list of models.
 const LIST_KEYS={ArrowDown:1,ArrowUp:-1,PageDown:7,PageUp:-7,End:1e6,Home:-1e6};
@@ -10173,8 +10228,8 @@ $('#mbList').addEventListener('keydown',e=>{
   const by=LIST_KEYS[e.key]; if(!by) return;
   const rows=[...$('#mbList').querySelectorAll('[data-row]')], row=document.activeElement.closest('[data-row]'), at=rows.indexOf(row);
   if(at<0) return; e.preventDefault();
-  if(e.key==='ArrowUp'&&at===0){ $('#mbSearch').focus(); return; }
-  mbIntoRow(rows[Math.max(0,Math.min(rows.length-1,at+by))],document.activeElement.classList.contains('mb-dots'));
+  if(e.key==='ArrowUp'&&at===0){ $('#mbSearch').focus({keyboard:true}); return; }
+  mbIntoRow(rows[Math.max(0,Math.min(rows.length-1,at+by))],['.mb-dots','.mb-unfold'].find(s=>document.activeElement.matches(s)));
 });
 $('#mbSort').addEventListener('change',e=>{ mb.sort=e.target.value; mb.selected=null; $('#modelsModal .mb-card').classList.remove('mb-show-detail'); mbSearchHf(); });
 $('#mbOrder').addEventListener('change',e=>{ mb.order=e.target.value; mbShowInstalled(); });

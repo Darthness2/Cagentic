@@ -721,9 +721,9 @@ def _instruction_room(window: int) -> int:
 
 # ---------------------------------------------------------------- effort ----
 
-# The effort dial steers how much work the model puts into a turn. Local
-# models have no native "reasoning effort" knob, so we steer it through the
-# system prompt — the one lever that reliably changes a model's thoroughness.
+# The effort dial steers how much work the model puts into a turn. How long it
+# thinks is each client's to set (`_reply_options`); what it does with that, the
+# steps it takes and how much it writes, is said here.
 # Persisted per-gateway via /api/effort; default "medium".
 EFFORT_LEVELS = ("low", "medium", "high")
 
@@ -736,7 +736,9 @@ _EFFORT_GUIDANCE = {
         "- Investigate only as much as you must — a couple of reads, not a "
         "survey.\n"
         "- Skip extra verification / test runs unless the user asked for them.\n"
-        "- Keep the answer short: what came of it, without the way there."
+        "- Think in a few short sentences at most, then answer.\n"
+        "- Keep the answer short: the one thing that helps most, in a few "
+        "sentences, without the way there, alternatives or background."
     ),
     "medium": (
         "Balance speed and rigor (the default):\n"
@@ -750,6 +752,12 @@ _EFFORT_GUIDANCE = {
         "- Explore the relevant context broadly before acting — understand "
         "callers, edge cases, and related files, not just the first match.\n"
         "- Consider failure modes and edge cases; handle errors explicitly.\n"
+        "- Think it through before you answer. Work out anything with numbers, "
+        "logic or facts a second way, and correct yourself where the two "
+        "differ.\n"
+        "- Answer in full: the reasons, the exceptions and what could go wrong, "
+        "with an example where it helps. A greeting or a small question still "
+        "gets a short answer.\n"
         "- After acting, VERIFY: run the relevant command or test and confirm "
         "it passes, and re-read the changed region to be sure it's correct.\n"
         "- Prefer a complete, robust fix over a quick patch — but still act, "
@@ -1389,10 +1397,6 @@ Environment:
 If tools fail or you genuinely can't help:
 - Say so clearly, in one sentence. Suggest a workaround if you have one.
 {ask_back}{look_up}{the_end}"""
-    # How hard the model should work this turn (changeable live via the
-    # gateway's /api/effort or the /effort command).
-    base += _effort_section(getattr(state, "effort", "medium"))
-
     # What the user has written down for this folder, plus any persistent profile / preferences
     # notes they have stashed.
     if found := load_instructions(workspace, home, window):
@@ -1412,7 +1416,10 @@ If tools fail or you genuinely can't help:
         section = _memory.prompt_section(workspace, user_name)
         base += settle(f"memory {workspace}", _memories(workspace), section)
 
-    return base
+    # How hard the model should work this turn (changeable live via the gateway's /api/effort or the
+    # /effort command). Last, because that is what small models go by most, and because a local
+    # model then reads little again when it changes.
+    return base + _effort_section(getattr(state, "effort", "medium"))
 
 
 _MENTION_RX = re.compile(
