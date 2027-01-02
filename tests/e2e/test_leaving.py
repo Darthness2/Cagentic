@@ -903,3 +903,34 @@ def test_nothing_is_asked_while_nothing_goes_on(app, model, window):
     before = len(asked)
     time.sleep(2)
     assert 0 < before == len(asked)
+
+
+def test_the_wait_says_how_far_the_model_has_read(app, model, window, monkeypatch):
+    # "Hey" was "Reading your message" for 19 minutes, and it looked like a hang (Jan 2027).
+    from cagentic.model_memory import blank_row
+
+    name = app._model_spec
+    row = {**blank_row(name), "size": 12 * 10**9, "spilled": True}
+    status = {
+        **{"available": True, "ollama": "running", "problem": "", "unified": True, "total": 1},
+        **{"big": False, "models": [row], "reading": {"share": 0.33, "seconds_left": 720}},
+    }
+    monkeypatch.setattr(app, "_runs_here", lambda _engine: True)
+    monkeypatch.setattr(app, "_in_memory", lambda _spec: (row, True))
+    monkeypatch.setattr(app, "_bring_in_model", lambda *_a: 0)
+    monkeypatch.setattr(app, "memory_status", lambda wait=True: status)
+    model.turn = threading.Lock()
+    model.turn.acquire()  # it is still reading
+    page = window()
+    send(page, "the weather in the alps")
+    until(lambda: page.locator(".thinking-label").inner_text(), "Reading your message")
+    page.evaluate("wait.since-=20000")
+    until(lambda: page.locator(".thinking-at").inner_text(), "\u00b7 33%")
+    hint = page.locator(".thinking-hint")
+    until(lambda: hint.inner_text().startswith("About 12 minutes left. Part of this model"), True)
+    status["reading"], row["spilled"] = None, False
+    until(lambda: page.locator(".thinking-at").inner_text(), "")
+    until(lambda: hint.inner_text().startswith("The first message takes longest"), True)
+    model.turn.release()
+    model.go("the weather in the alps")
+    until(lambda: answering(page), False)
