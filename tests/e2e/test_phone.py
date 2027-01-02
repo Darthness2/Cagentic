@@ -8,7 +8,7 @@ import pytest
 
 sync_api = pytest.importorskip("playwright.sync_api")
 
-from cagentic import tailnet  # noqa: E402
+from cagentic import model_hub, tailnet  # noqa: E402
 
 from .test_browser_smoke import send  # noqa: E402
 from .test_settings_page import gw, pg, until  # noqa: E402, F401
@@ -386,3 +386,49 @@ def test_a_phone_behind_tailscale_serve_comes_back_too(gw, pg, monkeypatch):  # 
             phone.wait_for_selector("#input:enabled")
             context.close()
         serve.shutdown()
+
+
+def test_models_open_without_the_keyboard(phone, monkeypatch):
+    """Every page about models took the search box, and the keyboard came up over half of it."""
+    monkeypatch.setattr(model_hub, "search_hf", lambda *a, **k: [])
+    # Written down as it happens: a box that has the focus for a moment brings the keyboard too.
+    phone.evaluate(
+        "window._wrote=[]; document.addEventListener('focusin',e=>{"
+        " if(e.target.matches('input,textarea')) _wrote.push(e.target.id); })"
+    )
+    wrote = lambda: phone.evaluate("_wrote.splice(0)")  # noqa: E731
+    inside = lambda box: phone.evaluate("s=>$(s).contains(document.activeElement)", box)  # noqa: E731
+
+    # The list under the model's name, also when somebody was writing: the keyboard goes then.
+    phone.tap("#input")
+    assert wrote() == ["input"]
+    phone.tap("#modelSwitch")
+    phone.wait_for_selector("#mmSearch:visible")
+    assert wrote() == [] and inside("#modelMenu")
+    phone.tap("#mmSearch")
+    assert wrote() == ["mmSearch"]
+    phone.keyboard.press("Escape")
+    phone.wait_for_selector("#modelMenu", state="hidden")
+
+    # The Models window, whichever page it opens on, and every way from one page to another.
+    tabs = phone.eval_on_selector_all(".mb-tab", "all=>all.map(t=>t.dataset.tab)")
+    assert {"recommended", "hf", "library", "installed"} <= set(tabs)
+    for tab in tabs:
+        phone.evaluate("tab=>openModels(tab)", tab)
+        assert wrote() == [] and inside("#modelsModal"), tab
+        for other in tabs:
+            phone.tap(f".mb-tab[data-tab='{other}']")
+            phone.wait_for_timeout(50)  # a frame or two: some of it is done later
+            assert wrote() == [] and inside("#modelsModal"), (tab, other)
+        phone.evaluate("closeModels()")
+        phone.wait_for_timeout(50)
+        assert wrote() == []
+
+    # A tap on it still writes there, and so does emptying it in the middle of writing.
+    phone.evaluate("openModels('library')")
+    phone.tap("#mbSearch")
+    phone.keyboard.type("qwen")
+    assert phone.input_value("#mbSearch") == "qwen"
+    phone.tap("#mbSearchClear")
+    assert phone.input_value("#mbSearch") == ""
+    assert phone.evaluate("document.activeElement.id") == "mbSearch"
