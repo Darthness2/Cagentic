@@ -1,0 +1,74 @@
+name: TestFlight
+
+# Builds the iPhone app from main and hands it to App Store Connect, where it turns up in TestFlight
+# some minutes later. From there a build is chosen for the App Store, by a person: nothing here
+# submits one. Started by the comment "/testflight" on a merged pull request (from-anywhere.yml).
+#
+# What it needs, once, from an Apple Developer account:
+#   variable APPLE_TEAM_ID        the ten characters under Membership
+#   secret   APPSTORE_KEY_ID      of a team key with the role Admin (App Store Connect > Users and
+#   secret   APPSTORE_ISSUER_ID   Access > Integrations). Admin, because Apple makes and keeps the
+#   secret   APPSTORE_KEY         certificate for us then. The last one is the text of the .p8 file.
+# The app has to exist in App Store Connect, with the bundle id com.cagentic.mobile.
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: testflight
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  upload:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - name: Is the Apple account set up?
+        env:
+          TEAM: ${{ vars.APPLE_TEAM_ID }}
+          KEY_ID: ${{ secrets.APPSTORE_KEY_ID }}
+          ISSUER: ${{ secrets.APPSTORE_ISSUER_ID }}
+          KEY: ${{ secrets.APPSTORE_KEY }}
+        run: |
+          for name in TEAM KEY_ID ISSUER KEY; do
+            [ -n "${!name}" ] || { echo "::error::$name is missing; the top of testflight.yml says where it comes from"; exit 1; }
+          done
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Signed on export and not here: signing an archive wants a development profile, and Apple
+      # makes none for a team that has registered no iPhone yet.
+      - name: Build
+        env:
+          NUMBER: ${{ github.run_number }}
+        run: |
+          # Not from Homebrew: on an Intel Mac that builds it from source, for eight minutes.
+          curl -sfL --retry 3 -o "$RUNNER_TEMP/xcodegen.zip" https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          (cd iOS && "$RUNNER_TEMP/xcodegen/bin/xcodegen")
+          xcodebuild archive -project iOS/Cagentic.xcodeproj -scheme Cagentic -quiet \
+            -destination generic/platform=iOS -archivePath "$RUNNER_TEMP/Cagentic.xcarchive" \
+            CURRENT_PROJECT_VERSION="$NUMBER" CODE_SIGNING_ALLOWED=NO
+      - name: Sign and upload
+        env:
+          TEAM: ${{ vars.APPLE_TEAM_ID }}
+          KEY_ID: ${{ secrets.APPSTORE_KEY_ID }}
+          ISSUER: ${{ secrets.APPSTORE_ISSUER_ID }}
+          KEY: ${{ secrets.APPSTORE_KEY }}
+        run: |
+          umask 077
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/key.p8"
+          trap 'rm -f "$RUNNER_TEMP/key.p8"' EXIT
+          plutil -create xml1 "$RUNNER_TEMP/options.plist"
+          set_to() { plutil -insert "$1" "-$2" "$3" "$RUNNER_TEMP/options.plist"; }
+          set_to method string app-store-connect
+          set_to destination string upload
+          set_to signingStyle string automatic
+          set_to teamID string "$TEAM"
+          set_to testFlightInternalTestingOnly bool NO
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/Cagentic.xcarchive" \
+            -exportPath "$RUNNER_TEMP/out" -exportOptionsPlist "$RUNNER_TEMP/options.plist" \
+            -allowProvisioningUpdates -authenticationKeyPath "$RUNNER_TEMP/key.p8" \
+            -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER"

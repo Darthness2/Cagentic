@@ -169,8 +169,6 @@ def main() -> None:
     print("desktop app")
     make_desktop_icons()
 
-    # The iOS app is shelved off main (it lives on in git history); only redraw its icon when a
-    # checkout that still has it runs this, rather than recreating a stray iOS/ tree.
     icons = ROOT / "iOS/Cagentic/Resources/Assets.xcassets/AppIcon.appiconset"
     if icons.parent.exists():
         print("iOS app icon")

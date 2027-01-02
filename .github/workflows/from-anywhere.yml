@@ -8,6 +8,7 @@ name: From anywhere
 #   /publish        on a merged pull request that raised the version: publish that version
 #   /rerun          run what failed or was cancelled again: the pull request's checks, or after the
 #                   merge the checks on main and the publishing run
+#   /testflight     on a merged pull request: build the iPhone app from main and upload it to TestFlight
 #   /real-engines   run the "Real engines" workflow on the pull request's branch
 #
 # A thumbs-up on the comment says that it was done, a thumbs-down that it wasn't (the run here says
@@ -26,7 +27,7 @@ on:
   issue_comment:
     types: [created]
   workflow_run:
-    workflows: [CI, Desktop, Real engines]
+    workflows: [CI, Desktop, Real engines, iPhone app]
     types: [completed]
 
 permissions: {}
@@ -59,7 +60,7 @@ jobs:
         run: |
           order=$(printf '%s\n' "$BODY" | head -n 1 | tr -d '\r' | sed 's/ *$//')
           case "$order" in
-          /publish|/rerun|/real-engines) ;;
+          /publish|/rerun|/real-engines|/testflight) ;;
           *) echo "Not for this workflow."; exit 0 ;;
           esac
           pull() { gh api "repos/$REPO/pulls/$NUMBER" -q "$1"; }
@@ -99,7 +100,7 @@ jobs:
             # Only the newest run of each workflow: an older one has been replaced.
             bad='select(.status == "completed" and (.conclusion | IN("failure", "cancelled", "timed_out"))) | .id'
             runs=$(gh api "repos/$REPO/actions/runs?head_sha=$sha&per_page=100" \
-              -q "[.workflow_runs[] | select(.name | IN(\"CI\", \"Desktop\", \"Real engines\"))]
+              -q "[.workflow_runs[] | select(.name | IN(\"CI\", \"Desktop\", \"Real engines\", \"iPhone app\"))]
                   | group_by([.workflow_id, .event]) | map(max_by(.run_number)) | .[] | $bad")
             # A publishing run builds main as it is then, which may be a later commit than the merge.
             if raised_the_version; then
@@ -114,6 +115,11 @@ jobs:
               gh api -X POST "repos/$REPO/actions/runs/$run/rerun-failed-jobs" > /dev/null
               echo "Again: https://github.com/$REPO/actions/runs/$run"
             done
+            ;;
+          /testflight)
+            [ "$MERGED" = true ] && [ "$BASE" = main ] || stop "/testflight goes on a pull request that was merged into main"
+            gh workflow run testflight.yml --repo "$REPO" --ref main
+            echo "Uploading main to TestFlight: see Actions > TestFlight"
             ;;
           /real-engines)
             ref=main

@@ -34,7 +34,7 @@ _RULES = _CSS[_CSS.index("* { box-sizing") :]
 class TestTypeScale(unittest.TestCase):
     def test_the_message_body_is_readable_size(self) -> None:
         """A chat product is a reading product. 12px is dashboard density."""
-        # 16px: Geist runs wide, and 17px (the shelved iOS app's `.body`) read a size too large.
+        # 16px: Geist runs wide, and 17px (the first iOS app's `.body`) read a size too large.
         self.assertIn("--fs-base: 16px;", _CSS)
         body = re.search(r"^\.msg-body \{[^}]*\}", _CSS, re.M).group(0)
         self.assertIn("font-size: var(--fs-base)", body)

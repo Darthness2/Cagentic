@@ -296,15 +296,19 @@ def test_a_secret_this_account_cannot_open_stays_in_the_file(monkeypatch):
     assert on_disk()["providers"]["openai"]["api_key"] == sealed
 
 
-def test_processes_saving_at_the_same_moment_lose_nothing(tmp_path):
-    # Four processes, twenty settings each, all at once: a real lock, not a lucky schedule.
+@pytest.mark.parametrize(("each", "disk"), [(20, 0), (5, 0.12)], ids=["fast disk", "slow disk"])
+def test_processes_saving_at_the_same_moment_lose_nothing(tmp_path, each, disk):
+    # Four processes, several settings each, all at once: a real lock, not a lucky schedule. On a
+    # slow disk one had waited for its turn in vain and saved over what another had just written.
     script = (
-        "import sys\n"
+        "import os, sys, time\n"
         "from cagentic import config\n"
         "me = sys.argv[1]\n"
+        "sync = os.fsync\n"
+        f"os.fsync = lambda fd: (time.sleep({disk}), sync(fd))\n"
         "cfg = config.load()\n"
-        "for n in range(20):\n"
-        "    config.set_value(cfg, f'race.{me}{n}', n)\n"
+        f"for n in range({each}):\n"
+        "    config.set_value(cfg, 'race.' + me + str(n), n)\n"
         "    config.save(cfg)\n"
     )
     env = {**os.environ, "XDG_CONFIG_HOME": str(tmp_path)}
@@ -313,4 +317,4 @@ def test_processes_saving_at_the_same_moment_lose_nothing(tmp_path):
         subprocess.Popen([sys.executable, "-c", script, me], env=env, cwd=root) for me in "abcd"
     ]
     assert [p.wait(timeout=60) for p in running] == [0, 0, 0, 0]
-    assert len(on_disk()["race"]) == 80
+    assert len(on_disk()["race"]) == 4 * each

@@ -322,13 +322,23 @@ def _lock_file(fh: Any, take: bool) -> None:
         fcntl.flock(fh, (fcntl.LOCK_EX | fcntl.LOCK_NB) if take else fcntl.LOCK_UN)
 
 
+_let_go = 0.0  # when this process last gave the lock back
+
+
 @contextlib.contextmanager
 def _one_process_at_a_time() -> Iterator[None]:
     """Hold off the other Cagentic (app or terminal) between reading the file and replacing it.
 
     Best effort: where a folder can't be locked, or the lock stays taken, the save goes ahead. It
-    lasts milliseconds, and not saving at all would be worse.
+    lasts milliseconds, and not saving at all would be worse. On a slow disk it lasts a good part of
+    a second, and with two seconds of patience a setting of the other process was lost (Jan 2027).
+
+    One that saves again and again leaves a gap between two saves that is longer than the others'
+    pause between two tries, or it has the lock again before any of them gets a turn.
     """
+    global _let_go
+    if time.monotonic() - _let_go < 0.03:
+        time.sleep(0.03)
     try:
         fh = open(config_dir() / "config.lock", "a+b")
     except OSError:
@@ -336,7 +346,7 @@ def _one_process_at_a_time() -> Iterator[None]:
         return
     with fh:
         locked = False
-        deadline = time.monotonic() + 2
+        deadline = time.monotonic() + 10
         while not locked:
             try:
                 _lock_file(fh, True)
@@ -353,6 +363,7 @@ def _one_process_at_a_time() -> Iterator[None]:
             if locked:
                 with contextlib.suppress(OSError):
                     _lock_file(fh, False)
+                _let_go = time.monotonic()
 
 
 def _with_changes(stored: dict, before: dict, now: dict) -> dict:

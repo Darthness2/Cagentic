@@ -284,7 +284,9 @@ def test_a_model_that_magnitude_runs_has_no_copy(ollama, monkeypatch) -> None:
     monkeypatch.setattr(picture_part, "run_elsewhere", lambda: elsewhere)
     client = _client(ollama)
     client.list_models_detailed()
-    _until(lambda: any(picture_part.is_copy(n) for n in ollama.models))
+    # Not only until it is there: it is noted a moment later, and a copy that nobody has noted can't
+    # be dropped. The next list deletes it then, and that happens once a minute.
+    _until(lambda: picture_part.name_in_memory(client, SEES))
     (copy,) = [n for n in ollama.models if picture_part.is_copy(n)]
     assert model_key(picture_part.model_of(copy)) == model_key(SEES)
     assert picture_part.model_of("other:7b") == "other:7b"

@@ -69,7 +69,7 @@ Mete owns the project. These are settled; don't reopen or work around them witho
   not only what is broken.
 - **A download that is stopped leaves nothing on the disk.**
 - **The app is the product.** The gateway runs only inside it; there is no hosted version and no
-  server mode. The old iOS app is shelved; its rebuild is pull request 84.
+  server mode.
 - **The look is black and white with the ring logo** ([design-system/](design-system/)).
 - **The Mac app is not signed with an Apple Developer certificate** for now.
 - **Say whose idea something was.** A choice an agent made is written down as the agent's, never
@@ -149,15 +149,19 @@ The whole list is in [CHANGELOG.md](CHANGELOG.md).
 
 ### Under way
 
-The new iPhone app, in pull request 84. It wasn't part of this release. The bug hunts of December are over, and Mete asked to stop there: don't start another round
+- **The iPhone app** (`iOS/`), on its way to the App Store. Mete said "Let's just publish the iOS app.
+  Get started and make it good" on 1 January 2027. That it is native, made for Cagentic alone, has a demo, and
+  leaves out notifications, voice and downloads at first, is the agent's choice. Uploading waits for an Apple
+  Developer membership; `testflight.yml` says what it needs. Read "The iPhone app" in CLAUDE.md.
+
+The bug hunts of December are over, and Mete asked to stop there: don't start another round
 unasked.
 
 ### Next
 
 - Image models, planned for 0.8.5: Mete said yes to them on 1 January 2027.
-- The iPhone app (see above). The old one is in the history (`git checkout 2378967 -- iOS`).
-- With it comes TLS for phones on the same network; until then the app doesn't offer LAN access
-  (`gateway.LAN_PAUSED`). A phone's browser gets in over Tailscale (`tailnet.py`).
+- A browser on the same network still has no way in (`gateway.LAN_PAUSED`), since it would warn about a
+  certificate of our own; the iPhone app has one. A phone's browser gets in over Tailscale (`tailnet.py`).
 - Google Drive, Gmail, Slack and Figma can't be connected with one click, and GitHub not through its
   own sign-in page: each wants Cagentic registered with them, which only Mete can do.
 

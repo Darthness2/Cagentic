@@ -4,6 +4,14 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## Unreleased
+
+- **A way in for the iPhone app.** Settings > Devices > "Cagentic for iPhone" shows a QR code that the app
+  scans once. The connection is encrypted and goes straight to this computer, on your own Wi-Fi or over
+  Tailscale. It is off until you turn it on. The app itself isn't in the App Store yet.
+- **Two Cagentics saving settings at once lose nothing on a slow disk.** The one that waited longer than two
+  seconds for its turn saved over what the other had just written.
+
 ## 0.8.2 — 2027-01-01
 
 - **Talk with Cagentic, hands-free.** The button beside the microphone starts a voice chat. It listens,

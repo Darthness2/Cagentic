@@ -357,3 +357,13 @@ code.inline { padding: 1px 6px; border-radius: 6px; background: var(--tint); }
   *, *::before, *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; animation-delay: 0ms !important; transition-duration: 1ms !important; scroll-behavior: auto !important; }
   .caret::after { animation: none; }
 }
+
+/* Privacy and support: pages to read, one column. */
+.text-page { max-width: 680px; padding-block: 64px 96px; }
+.text-page h1 { font-size: clamp(32px, 6vw, 44px); letter-spacing: -.03em; line-height: 1.1; margin-bottom: 16px; }
+.text-page h2 { font-size: 20px; letter-spacing: -.01em; margin: 40px 0 8px; }
+.text-page p + p, .text-page p + ul, .text-page ul + p { margin-top: 12px; }
+.text-page ul, .text-page ol { margin: 0; padding-left: 22px; }
+.text-page li + li { margin-top: 8px; }
+.text-page p, .text-page li { color: var(--text-2); }
+.text-page strong { color: var(--text); font-weight: 500; }

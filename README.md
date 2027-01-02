@@ -193,10 +193,12 @@ Type `/` in the REPL to see slash-command completions (`/notes`, `/remind`, `/mc
 Type `@` anywhere in a prompt to complete files from the active workspace.
 Use `Esc+Enter` for a newline and Enter to send.
 
-## iPhone and iPad app (shelved)
+## iPhone app
 
-The native SwiftUI client has been taken off `main` while the desktop experience comes
-first. It is intact in git history: `git checkout 2378967 -- iOS` brings it back.
+`iOS/` is a native app for talking to Cagentic on your computer: live replies, approvals, files, models.
+It isn't in the App Store yet. Turn on **Cagentic for iPhone** in Settings > Devices, scan the QR code in
+the app, and it connects straight to your computer, encrypted, on your Wi-Fi or over Tailscale.
+Building it is described in [iOS/README.md](iOS/README.md).
 
 ## How it remembers you
 
