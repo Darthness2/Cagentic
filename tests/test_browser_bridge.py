@@ -219,7 +219,8 @@ def test_two_browsers_do_not_share_the_work(bridge):
     assert {bridge.send("tabs")["result"] for _ in range(3)} == {"edge did tabs"}
 
     edge.close()
-    assert bridge.send("tabs")["result"] == "chrome did tabs"
+    time.sleep(0.1)  # a Mac tells the other end a moment later, and nobody can know before that
+    assert bridge.send("tabs").get("result") == "chrome did tabs"
     chrome.close()
 
 
