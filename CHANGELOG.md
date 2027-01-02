@@ -4,6 +4,13 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## Unreleased
+
+- **On a phone, the message box no longer stays in the middle of the screen** after the keyboard has gone.
+  When you go to another app while writing, the keyboard closes and what you wrote stays.
+- **Swiping along the bottom of the phone to get to another app no longer opens the chats.** A swipe
+  across the rest of the page still does.
+
 ## 0.8.5.2 — 2027-01-02
 
 **The first reply of a model on your computer comes much sooner.**
