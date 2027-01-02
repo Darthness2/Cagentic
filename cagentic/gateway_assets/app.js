@@ -6170,8 +6170,11 @@ else SIDEBAR_MEDIA.addListener(syncSidebarUI);
 (function(){
   const seen=window.visualViewport, root=document.documentElement;
   if(!TOUCHED||!seen) return;
+  // An iPhone doesn't always tell that its keyboard has gone, or still gives the old height (after another
+  // app, say), and the message box stayed in mid-screen. There is no keyboard where nobody is writing.
+  const writing=()=>(document.activeElement||document.body).matches('textarea,[contenteditable],input:not([type=checkbox],[type=radio],[type=range],[type=file])');
   const fit=()=>{
-    const away=innerHeight-seen.height*seen.scale, typing=away>120&&seen.scale<1.05, was=root.classList.contains('typing');
+    const away=innerHeight-seen.height*seen.scale, typing=away>120&&seen.scale<1.05&&writing(), was=root.classList.contains('typing');
     if(!typing&&!was) return;
     root.classList.toggle('typing',typing);
     if(typing){
@@ -6181,6 +6184,10 @@ else SIDEBAR_MEDIA.addListener(syncSidebarUI);
     if(_stick) requestAnimationFrame(()=>scrollDown());
   };
   seen.addEventListener('resize',fit); seen.addEventListener('scroll',fit);
+  // A moment later, since between two fields nothing has the focus.
+  for(const kind of ['focusin','focusout']) document.addEventListener(kind,()=>setTimeout(fit));
+  // Coming back, nothing says whether the keyboard came along. So it goes when the page does.
+  document.addEventListener('visibilitychange',()=>{ if(document.visibilityState==='hidden'&&writing()) document.activeElement.blur(); });
 })();
 // The chats come out from the left with the finger, and go back the same way.
 (function(){
@@ -6204,6 +6211,7 @@ else SIDEBAR_MEDIA.addListener(syncSidebarUI);
       if(Math.abs(dx)<Math.abs(dy)*1.4||(dx>0)===drag.open||!getSelection().isCollapsed){ drop(); return; }
       // At once: a browser that has begun to scroll, or to go back a page, isn't stopped any more.
       if(e.cancelable) e.preventDefault();
+      if(drag.phones) return;
       drag.on=true; drag.x=t.clientX; [panel,backdrop].forEach(el=>el.classList.add('dragged')); backdrop.classList.remove('hidden');
       if(!drag.open&&TOUCHED) input.blur();
       return;
@@ -6213,8 +6221,10 @@ else SIDEBAR_MEDIA.addListener(syncSidebarUI);
     drag.speed=(shown-drag.shown)/Math.max(1,e.timeStamp-drag.at); drag.at=e.timeStamp; drag.shown=shown; paint();
   }
   function drop(){
-    document.removeEventListener('touchmove',move); document.removeEventListener('touchend',end); document.removeEventListener('touchcancel',end); drag=null;
+    document.removeEventListener('touchmove',move); document.removeEventListener('touchend',end); document.removeEventListener('touchcancel',taken); drag=null;
   }
+  // The phone took the finger for itself, to go to another app: all stays as it was.
+  function taken(){ if(drag){ drag.speed=0; drag.shown=drag.open?drag.width:0; } end(); }
   function end(){
     const d=drag; drop();
     if(!d||!d.on) return;
@@ -6228,8 +6238,11 @@ else SIDEBAR_MEDIA.addListener(syncSidebarUI);
     const open=panel.classList.contains('open'), t=e.touches[0];
     // The edge of the screen is the phone's own, for going back.
     if(sideways(e.target)||(!open&&t.clientX<16)) return;
-    drag={x:t.clientX,y:t.clientY,open,width:panel.offsetWidth,shown:open?panel.offsetWidth:0,speed:0,at:e.timeStamp,on:false};
-    document.addEventListener('touchmove',move,{passive:false}); document.addEventListener('touchend',end); document.addEventListener('touchcancel',end);
+    // So is the bottom, for going to another app. That swipe often begins a little higher, on the message box.
+    // It moves nothing here, but isn't let go either, or a browser goes back a page with it.
+    const phones=t.clientY>innerHeight-40||!!e.target.closest('.cmd-area');
+    drag={phones,x:t.clientX,y:t.clientY,open,width:panel.offsetWidth,shown:open?panel.offsetWidth:0,speed:0,at:e.timeStamp,on:false};
+    document.addEventListener('touchmove',move,{passive:false}); document.addEventListener('touchend',end); document.addEventListener('touchcancel',taken);
   },{passive:true});
 })();
 // Copy and edit of an older message of yours come with a tap on it.

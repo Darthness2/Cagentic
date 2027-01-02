@@ -265,7 +265,32 @@ def test_writing_with_a_phones_keyboard(phone):
     until(lambda: phone.locator("#cmdBox").bounding_box()["y"] > 700)
 
 
-def swipe(page, start, end, y=400):
+def test_the_message_box_goes_down_with_the_keyboard(phone):
+    """An iPhone doesn't always say that its keyboard has gone: the box stayed in mid-screen."""
+    at_the_bottom = lambda: phone.locator("#cmdBox").bounding_box()["y"] > 700  # noqa: E731
+    phone.tap("#input")
+    phone.evaluate("_keyboard(336)")
+    until(lambda: not at_the_bottom())
+    phone.evaluate("input.blur()")
+    until(at_the_bottom)
+    # Told late, and wrongly: nobody is writing, so there is no keyboard.
+    phone.evaluate("_keyboard(336)")
+    phone.wait_for_timeout(200)
+    assert at_the_bottom()
+    # The height it knows is still the old one, so the next keyboard changes nothing it could tell.
+    phone.tap("#input")
+    until(lambda: not at_the_bottom())
+    # Off to another app in the middle of writing. What was written stays.
+    phone.keyboard.type("half a")
+    phone.evaluate(
+        "Object.defineProperty(document,'visibilityState',{value:'hidden',configurable:true});"
+        "document.dispatchEvent(new Event('visibilitychange')); delete document.visibilityState"
+    )
+    until(at_the_bottom)
+    assert phone.input_value("#input") == "half a"
+
+
+def swipe(page, start, end, y=400, last="touchEnd"):
     client = page.context.new_cdp_session(page)
     say = lambda kind, points: client.send(  # noqa: E731
         "Input.dispatchTouchEvent", {"type": kind, "touchPoints": points}
@@ -273,7 +298,7 @@ def swipe(page, start, end, y=400):
     say("touchStart", [{"x": start, "y": y}])
     for step in range(1, 9):
         say("touchMove", [{"x": start + (end - start) * step / 8, "y": y}])
-    say("touchEnd", [])
+    say(last, [])
 
 
 def test_the_chats_come_and_go_with_the_finger(phone):
@@ -284,6 +309,27 @@ def test_the_chats_come_and_go_with_the_finger(phone):
     swipe(phone, 300, 30)
     until(lambda: not phone.evaluate(is_open))
     assert phone.evaluate("$('#backdrop').classList.contains('hidden')&&!$('#app').inert")
+
+
+def test_going_to_another_app_leaves_the_chats_shut(phone):
+    panel = phone.locator("#sessionsPanel")
+    is_open = lambda: panel.evaluate("p=>p.classList.contains('open')")  # noqa: E731
+    still = lambda: panel.evaluate(  # noqa: E731
+        "p=>!p.classList.contains('dragged')&&!p.style.transform"
+    )
+    # Along the bottom, over the phone's own bar and the message box's buttons.
+    for y in (838, 800):
+        swipe(phone, 60, 330, y)
+        assert not is_open() and still()
+    # Higher up the phone takes the finger away: that is no swipe of ours.
+    swipe(phone, 60, 330, last="touchCancel")
+    assert not is_open() and still()
+    swipe(phone, 60, 330)
+    until(is_open)
+    until(lambda: panel.bounding_box()["x"] == 0)
+    swipe(phone, 300, 40, 838)
+    swipe(phone, 300, 40, last="touchCancel")
+    assert is_open() and still()
 
 
 def test_settings_are_a_list_and_then_a_page(phone):
