@@ -320,6 +320,14 @@ def test_the_log_says_how_far_it_has_read(log):
     assert ollama_log.reading(host) is None
 
 
+def test_a_context_that_was_set_up_twice_counts_once(log):
+    # Inkling 2 on a Mac: without flash attention it starts over, and logs the same lines again.
+    line = "llama_kv_cache:       MTL0 KV buffer size =  2400.00 MiB\n"
+    off = "resolve_fused_ops: Flash Attention not supported, set to disabled\n"
+    log.write_text(LOAD.replace(line, line + off + line), encoding="utf-8")
+    assert ollama_log.placement("http://localhost:11434", 0).memory == 2400
+
+
 def test_no_log_is_no_problem(monkeypatch, tmp_path):
     for file in (None, tmp_path / "none.log"):
         monkeypatch.setattr(ollama_log, "path", lambda file=file: file)

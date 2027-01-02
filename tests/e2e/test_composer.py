@@ -1122,3 +1122,32 @@ def test_a_table_from_excel_is_pasted_as_its_words(page) -> None:
     assert page.evaluate(PASTE, ['<img src="https://example.com/cat.png">', "", "image.png"])
     assert page.evaluate(PASTE, ["", "cat.png", "cat.png"])
     until(lambda: len(page.query_selector_all("#attachBar .attach-chip")) == 2)
+
+
+def test_a_second_empty_reply_says_so_once(page, app):
+    # Inkling 2 stopped without a word, twice: "the old one is back" stood under no reply at all.
+    gw, _workspace = app
+    gw.engine.client.reply = " "
+    say(page, "one")
+    failure = ".note-row.ending.err:has-text('without writing an answer')"
+    assert until(lambda: len(page.query_selector_all(failure)) == 1 and not busy(page))
+    asked = len(gw.engine.client.requests)
+    page.click(".note-row.ending button:has-text('Try again')")
+    assert until(lambda: len(gw.engine.client.requests) > asked and not busy(page))
+    assert len(page.query_selector_all(".note-row")) == 1 and page.query_selector(failure)
+
+
+def test_a_page_from_before_an_update_loads_itself_again(page, app, monkeypatch):
+    # A phone's page outlives the update of the computer, and went on without what was new.
+    gw, _workspace = app
+    say(page, "one")
+    page.evaluate("() => { window.before = true; }")
+    page.fill("#input", "half a sentence")
+    monkeypatch.setattr("cagentic.__version__", "99.0")
+    page.evaluate("() => memPoll()")
+    assert page.evaluate("() => window.before")
+    page.fill("#input", "")
+    page.evaluate("() => { document.activeElement.blur(); memPoll(); }")
+    assert until(lambda: page.evaluate("() => !window.before && state.bootReady"))
+    page.evaluate("() => { window.before = true; return memPoll(); }")
+    assert page.evaluate("() => window.before") and rows(page)[0] == "one"

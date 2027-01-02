@@ -5005,6 +5005,7 @@ class Gateway:
         answering = any(c.emit is not None for c in self._all_chats())
         at = ollama_log.reading(host) if answering and host else None
         status["reading"] = at._asdict() if at else None
+        status["version"] = __import__("cagentic").__version__  # so an old page notices
         if magnitude.executable() is None:
             return {**status, "big": False}
         rows = [

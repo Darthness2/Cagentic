@@ -4,6 +4,15 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## Unreleased
+
+- **Inkling 2 answers.** Downloaded from Hugging Face, it ended every reply before the first word ("The
+  model stopped without writing an answer"): the download tells Ollama to stop at the marks with which
+  Inkling begins. Cagentic puts that right for every model it happens to, with nothing to download again.
+- Asking again after an empty reply no longer says that an old reply is back when there was none.
+- A page left open on a phone loads itself again after the app was updated, once nobody is using it.
+  It went on as the old version, without the new progress display for one.
+
 ## 0.8.5.2 — 2027-01-02
 
 **The first reply of a model on your computer comes much sooner.**
