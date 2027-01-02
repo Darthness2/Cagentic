@@ -2216,7 +2216,10 @@ def test_an_installed_model_says_exactly_which_file_it_is(dialog: Dialog) -> Non
     name = "hf.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF:IQ3_S"
     more = {"quant": "IQ3_S", "longest": 262144, "context": 65536, "pictures": 38 * GB // 10}
     glimmer = model(name, 164 * GB // 10, params="30B", digest="0123456789ab", **more)
-    dialog.says[INSTALLED] = {"available": True, "models": [glimmer, model("llama3.2:3b", quant="")]}
+    dialog.says[INSTALLED] = {
+        "available": True,
+        "models": [glimmer, model("llama3.2:3b", quant="")],
+    }
     page, expect = dialog.page, sync_api.expect
     page.set_viewport_size({"width": 390, "height": 844})
     page.evaluate("openModels('installed')")
