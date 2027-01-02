@@ -123,6 +123,12 @@ def test_a_repository_keeps_what_coding_takes(tmp_path):
     assert {"multi_edit", "git_diff", "checklist"} <= names and "task_create" not in names
 
 
+def test_plan_mode_can_be_left_and_a_command_looked_after(tmp_path):
+    names = _names(_engine(tmp_path))
+    assert {"bash_async", "task_status", "task_stop"} <= names and "exit_plan_mode" not in names
+    assert "exit_plan_mode" in _names(_engine(tmp_path, plan_mode=True))
+
+
 def test_tool_search_says_how_to_call_what_is_held_back(tmp_path):
     engine = _engine(tmp_path, groups=set(TOOL_GROUPS))
     ctx = SimpleNamespace(state=engine.state, engine=engine)

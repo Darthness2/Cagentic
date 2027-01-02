@@ -32,18 +32,21 @@ _ALWAYS = frozenset(
 # One of each that has a look-alike among those. A small model (Qwen3 4B) that saw the reminder tools
 # and only read of a calendar made a reminder out of an appointment, and a memory out of a goal.
 # Saying that this is no replacement didn't help; seeing the right tool does.
-_IN_FULL = frozenset({"calendar_event_add", "calendar_event_list", "goal_create", "note_write"})
+_LOOK_ALIKES = frozenset({"calendar_event_add", "calendar_event_list", "goal_create", "note_write"})
+# A command in the background is asked about with these, and it can be started.
+_IN_FULL = _LOOK_ALIKES | {"task_status", "task_wait", "task_stop"}
 # In a repository the work is most likely on its code, and looking these up would only take time.
 _IN_A_PROJECT = frozenset({"coding", "git", "planning"})
 
 
-def groups(given: set[str], idle: set[str], project: bool) -> set[str]:
-    """Which of the groups that a model would be *given* it is only told about."""
+def groups(given: set[str], idle: set[str], project: bool, planning: bool = False) -> set[str]:
+    """Which of the groups that a model would be *given* it is only told about. *planning*: in plan
+    mode, which it leaves with a tool."""
     from .tools import TOOL_GROUPS
 
     if "system" not in given:
         return set()  # without tool_search there is no way to them
-    kept = _ALWAYS | (_IN_A_PROJECT if project else frozenset())
+    kept = _ALWAYS | (_IN_A_PROJECT if project else frozenset({"planning"} if planning else ()))
     return {name for name in given - kept if not idle.issuperset(TOOL_GROUPS.get(name, ()))}
 
 

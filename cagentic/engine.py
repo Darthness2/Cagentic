@@ -2371,7 +2371,7 @@ class QueryEngine:
             return set()
         idle = idle_tools(state, self.config)
         project = not idle.issuperset(TOOL_GROUPS["git"])
-        return held_back.groups(self.tool_groups(), idle, project)
+        return held_back.groups(self.tool_groups(), idle, project, state.plan_mode)
 
     def held_back_names(self) -> set[str]:
         return held_back.tools(self.held_back())
