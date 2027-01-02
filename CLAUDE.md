@@ -569,6 +569,24 @@ because the HTTP API has no public route for them. Rules that matter:
   (`context_sizes`) and never during a reply, since the model is loaded again for it.
 - Its speed estimates run high (161 tokens/s promised, 58 measured), so nothing we show uses them.
 
+### Pictures, a third engine
+
+`create_image` makes and changes pictures with stable-diffusion.cpp, which neither Ollama (no pictures
+on Windows) nor Magnitude can. It is no chat engine: nothing of it is in `local_models` or `providers`.
+
+- `image_files.py` has the models and the program, every file pinned by size and checksum, in
+  `images/` in the config folder. Which build is fetched goes by the graphics card; the one for NVIDIA
+  falls back to Vulkan when it finds no card (an old driver). A model is offered only if its licence
+  allows any use. Raising `_TAG` means new checksums and a run of `tests/real/images.py`.
+- `fetch.py` is the download: it waits out what passes, and its waiting room is deleted however it ends.
+- `image_engine.draw` starts the program once for each picture, so Stop is the end of a process and the
+  memory is free again when it ends. Its progress is read from the bars it prints (`_told`).
+- `Gateway._picture_room` empties the graphics card first. While `chat.drawing`, other chats with a model
+  on this computer wait (`_ahead_of`), and `chat.drew` has the chat's own model brought back before its
+  next request. The terminal's is `terminal_models.Engines.picture_room`.
+- The model never sees the picture, and is told so. The page draws it from `body.picture`
+  (`steps.told`), in `gateway_assets/pictures.js`, which also has the Pictures tab.
+
 ### Sub-agents and teams
 
 `subagent.py` forks a child `QueryEngine` with fresh `messages[]`, inherited
@@ -721,6 +739,7 @@ before when only one of them did.
   Mac machines, when a pull request gets the comment `/real-engines` or the drive itself was changed. It
   downloads a few GB. Run it after a change to how an engine is found, started or cleaned up after;
   the stand-ins can't show that.
+- `tests/real/images.py` does the same for pictures, in the same workflow.
 - `tests/test_polish.py` and the gateway command-matrix tests exist to catch
   half-finished features (a command in one catalog but not the other). If one of
   them fails, the fix is almost never to edit the test.

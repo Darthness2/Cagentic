@@ -152,9 +152,11 @@ The whole list is in [CHANGELOG.md](CHANGELOG.md).
 The new iPhone app, in pull request 84. It wasn't part of this release. The bug hunts of December are over, and Mete asked to stop there: don't start another round
 unasked.
 
+Models that make pictures, for 0.8.5: Mete said yes to them on 1 January 2027. Which program and which
+models is the agent's choice (CLAUDE.md, "Pictures, a third engine").
+
 ### Next
 
-- Image models, planned for 0.8.5: Mete said yes to them on 1 January 2027.
 - The iPhone app (see above). The old one is in the history (`git checkout 2378967 -- iOS`).
 - With it comes TLS for phones on the same network; until then the app doesn't offer LAN access
   (`gateway.LAN_PAUSED`). A phone's browser gets in over Tailscale (`tailnet.py`).
@@ -182,6 +184,8 @@ The tests can't show these, so don't call them working, and say so if you get to
   was measured on a processor.
 - Magnitude's own versions on a graphics card, and whether they are faster. An EQ2 file has
   answered on a processor only.
+- Making pictures on a real graphics card: how fast it is, and whether the chat model and the one for
+  pictures take turns there without a hitch. GitHub's machines have none.
 - Voice chat with a real microphone and loudspeaker, above all whether it hears itself through the
   speakers of a computer and interrupts itself. Dictation in the app's own window on Windows, which
   uses the same. And most of the app on a real Mac.

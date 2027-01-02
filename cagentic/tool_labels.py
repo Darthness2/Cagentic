@@ -24,6 +24,7 @@ GROUP_LABELS: dict[str, tuple[str, str]] = {
     "life": ("Calendar and goals", "Keep your events, goals and inbox, and run routines."),
     "browser": ("Browser", "Read and use pages in your Chrome, signed in as you are there."),
     "github": ("GitHub", "Look through repositories, issues and pull requests."),
+    "images": ("Pictures", "Make pictures, and change ones you have."),
     "widgets": ("Charts and tables", "Draw charts, tables and cards in replies."),
     "mcp": ("Connected services", "Work in Notion, Linear and other services you connect."),
     "tasks": ("Task list", "Keep track of the steps of a longer job."),
@@ -200,6 +201,7 @@ _LABELS: dict[str, tuple[str, str]] = {
     "tool_search": ("Looked for a tool", "Looked for tools {n} times"),
     "show_widget": ("Showed a card", "Showed {n} cards"),  # a chart, a table, the weather
     "sleep": ("Waited", "Waited {n} times"),
+    "create_image": ("Made a picture", "Made {n} pictures"),
 }
 
 # Verbs that read naturally in the past tense when a name has to be guessed at.
@@ -379,6 +381,7 @@ _WITH_TARGET: dict[str, tuple[str, str]] = {
     "github_api": ("On GitHub:", "do this on GitHub:"),
     "config_set": ("Changed the setting", "change the setting"),
     "show_widget": ("Showed", "show"),
+    "create_image": ("Made a picture:", "make the picture:"),
     "tool_search": ("Looked for a tool for", "look for a tool for"),
 }
 
@@ -509,6 +512,7 @@ _ASKS: dict[str, str] = {
     "mcp_connect": "Connect a service",
     "agent_call": "Ask a helper",
     "agent_call_async": "Start a helper",
+    "create_image": "Make a picture",
 }
 
 # "Deleted a goal" is asked as "Delete a goal". It used to be "Use goal delete".

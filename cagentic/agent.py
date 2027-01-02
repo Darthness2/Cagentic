@@ -485,6 +485,10 @@ def _render_result(call: dict, result: str, first_line: str, ok: bool, rs: _Rend
             _print_tool_line("✓", heading, "", "", ui.OK)
             ui.card(card)
             return
+    if ok and canonical_name(name) == "create_image":  # a terminal can only say where it is
+        where = str((call.get("body") or {}).get("path") or about)
+        _print_tool_line("✓", heading, where, "", ui.OK)
+        return
     in_short = str(call.get("outcome") or "")
     whole = _whole(result)
     if (

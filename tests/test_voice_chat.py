@@ -13,8 +13,8 @@ import zipfile
 import pytest
 import requests
 
+from cagentic import fetch, voice, voice_files, voice_worker
 from cagentic import gateway as gateway_module
-from cagentic import voice, voice_files, voice_worker
 from cagentic.agent import Agent
 from cagentic.gateway import Gateway
 
@@ -269,7 +269,7 @@ def shop(tmp_path, monkeypatch):
         for u, b in there.files.items()
     ]
     monkeypatch.setattr(voice_files, "pieces", lambda: wanted)
-    monkeypatch.setattr(voice_files, "_PAUSES", (0.01,))
+    monkeypatch.setattr(fetch, "_PAUSES", (0.01,))
     monkeypatch.setattr(requests.Session, "get", lambda s, url, **kw: there.get(s, url, **kw))
     return there
 

@@ -277,6 +277,40 @@ def test_a_file_on_hugging_face_is_judged_by_what_will_be_loaded() -> None:
     assert without["size"] == 27 * gb // 2  # what the download is
 
 
+def test_a_copy_that_goes_while_it_is_made_can_be_made_again(ollama, monkeypatch) -> None:
+    """It was deleted between being made and being looked at, and the model never got one again."""
+    client = _client(ollama)
+    show = ollama.show
+    made, go_on = threading.Event(), threading.Event()
+
+    def slow(name: str) -> dict:
+        if picture_part.is_copy(name):
+            made.set()
+            go_on.wait(5)
+        return show(name)
+
+    monkeypatch.setattr(ollama, "show", slow)
+    client.list_models_detailed()  # has one made beside
+    assert made.wait(5)
+    dropping = threading.Thread(target=picture_part.drop, args=(client, SEES))
+    dropping.start()
+    dropping.join(0.1)
+    go_on.set()
+    dropping.join(5)
+    assert not any(picture_part.is_copy(n) for n in ollama.models)
+
+    def gone(name: str) -> dict:
+        if picture_part.is_copy(name):
+            del ollama.models[name]
+            return {}
+        return show(name)
+
+    monkeypatch.setattr(ollama, "show", gone)
+    assert picture_part.copy_of(client, SEES) == ""
+    monkeypatch.setattr(ollama, "show", show)
+    assert picture_part.copy_of(client, SEES) in ollama.models
+
+
 def test_a_model_that_magnitude_runs_has_no_copy(ollama, monkeypatch) -> None:
     """Magnitude lists a file once. With a copy there it went by the copy's name, couldn't be found
     for "Run with Magnitude", and a model that had moved no longer saw pictures (tried, Jan 2027)."""

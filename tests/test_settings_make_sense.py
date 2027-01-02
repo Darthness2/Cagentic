@@ -433,6 +433,7 @@ def test_tools_are_listed_by_what_a_person_gets_and_the_insides_are_folded(make_
         "Calendar and goals",
         "Browser",
         "GitHub",
+        "Pictures",
         "Charts and tables",
         "Connected services",  # was folded away, where nobody found Notion
     ]

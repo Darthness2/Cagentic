@@ -11,44 +11,25 @@ So it comes with a click, from where its makers put it:
   sentence down in a fraction of a second;
 - Supertonic 3 (OpenRAIL-M), which speaks 31.
 
-Every file is fixed by its checksum, and the models by the revision as well. What arrives waits in a
-folder beside the real one and is moved there when all of it is right, so there is never half of it.
-A download that is stopped leaves nothing behind.
+Every file is fixed by its checksum, and the models by the revision as well. It is moved to its place
+when all of it is right, so there is never half of it, and a download that is stopped leaves nothing
+behind (`fetch`).
 """
 
 from __future__ import annotations
 
 import hashlib
-import logging
 import platform
 import shutil
 import sys
-import threading
 import zipfile
 from pathlib import Path
-from typing import NamedTuple
 
-import requests
-
-from . import hang_up
 from .config import config_dir
-from .fmt import fmt_bytes
-
-_log = logging.getLogger(__name__)
+from .fetch import Download, FetchError, Piece
 
 _HF = "https://huggingface.co"
 _PYPI = "https://files.pythonhosted.org/packages"
-_TIMEOUT = (15.0, 60.0)
-_CHUNK = 256 * 1024
-# Seconds between two tries while the internet is away. The last one goes on for as long as it takes.
-_PAUSES = (1, 2, 5, 10, 20, 30)
-
-
-class Piece(NamedTuple):
-    name: str
-    size: int
-    sha256: str
-    url: str
 
 
 def _model(repo: str, *files: tuple[str, int, str]) -> list[Piece]:
@@ -204,56 +185,34 @@ def installed() -> bool:
     return said == _mark() and all((folder() / name).is_file() for name in library_names())
 
 
-class VoiceFilesError(Exception):
-    """Why it can't be had, for the person."""
-
-
-class _Stopped(Exception):
-    pass
-
-
 class Installer:
-    """One download at a time, on a thread of its own, so that it goes on when the page is closed."""
+    """The download, for `voice.Voice`."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._call: hang_up.Call | None = None  # the download that is running
-        self._done = 0
-        self._waiting = False
-        self.error = ""
+        self._download = Download(_waiting_room)
 
     def status(self) -> dict:
-        total = sum(p.size for p in pieces())
-        with self._lock:
-            running = self._call is not None
-            return {
-                "supported": bool(total),
-                "installed": not running and installed(),
-                "total": total,
-                "downloading": running,
-                "completed": self._done if running else 0,
-                "waiting": running and self._waiting,
-                "problem": self.error,  # not "error", which means that the question failed
-            }
+        total, going = sum(p.size for p in pieces()), self._download
+        running = going.running()
+        return {
+            "supported": bool(total),
+            "installed": not running and installed(),
+            "total": total,
+            "downloading": running,
+            "completed": going.done if running else 0,
+            "waiting": running and going.waiting,
+            "problem": going.error,  # not "error", which means that the question failed
+        }
 
     def running(self) -> bool:
-        return self._call is not None
+        return self._download.running()
 
     def start(self) -> None:
-        with self._lock:
-            if self._call is not None or installed():
-                return
-            self._call, self._done, self._waiting, self.error = hang_up.Call(), 0, False, ""
-            call = self._call
-        threading.Thread(
-            target=self._run, args=(call,), name="cagentic-voice-files", daemon=True
-        ).start()
+        if not installed():
+            self._download.start("voice", sum(p.size for p in pieces()), self._fetch_all)
 
     def cancel(self) -> None:
-        with self._lock:
-            call = self._call
-        if call is not None:
-            call.hang_up()
+        self._download.cancel()
 
     def remove(self) -> None:
         """Delete it all. OSError when something of it is still in use."""
@@ -263,44 +222,14 @@ class Installer:
             shutil.rmtree(target)
 
     def clean_up(self) -> None:
-        """What a download left that the end of the app or of the computer cut off."""
-        if self._call is None:
-            shutil.rmtree(_waiting_room(), ignore_errors=True)
+        self._download.clean_up()
 
-    def _run(self, call: hang_up.Call) -> None:
-        room, error = _waiting_room(), ""
-        try:
-            shutil.rmtree(room, ignore_errors=True)
-            self._fetch_all(room, call)
-        except _Stopped:
-            pass
-        except VoiceFilesError as exc:
-            error = str(exc)
-        except OSError as exc:
-            _log.warning("could not store the voice files", exc_info=True)
-            error = f"The files couldn’t be saved: {exc.strerror or exc}."
-        except Exception:
-            _log.exception("the voice download failed")
-            error = "The download didn’t work. Try again."
-        finally:
-            shutil.rmtree(room, ignore_errors=True)
-            with self._lock:
-                self._call, self.error = None, error
-
-    def _fetch_all(self, room: Path, call: hang_up.Call) -> None:
+    def _fetch_all(self, room: Path) -> None:
         todo = pieces()
         if not todo:
-            raise VoiceFilesError("Voice chat doesn’t work on this kind of computer yet.")
-        room.mkdir(parents=True, exist_ok=True)
-        need = sum(p.size for p in todo) + 200_000_000
-        free = shutil.disk_usage(room).free
-        if free < need:
-            raise VoiceFilesError(
-                f"There isn’t enough space on the disk: it needs {fmt_bytes(need)}, "
-                f"and {fmt_bytes(free)} are free."
-            )
+            raise FetchError("Voice chat doesn’t work on this kind of computer yet.")
         for piece in todo:
-            self._fetch(piece, room / piece.name, call)
+            self._download.fetch(piece, room / piece.name)
         wheel = room / todo[0].name
         with zipfile.ZipFile(wheel) as packed:
             for name in library_names():
@@ -309,76 +238,9 @@ class Installer:
                         shutil.copyfileobj(source, target)
         wheel.unlink()
         (room / "complete").write_text(_mark(), encoding="utf-8")
-        if call.ended:
-            raise _Stopped
+        self._download.check()
         shutil.rmtree(folder(), ignore_errors=True)
         room.replace(folder())
-
-    def _fetch(self, piece: Piece, target: Path, call: hang_up.Call) -> None:
-        """One file, for as long as it takes. What has arrived is kept between two tries."""
-        digest, have, tries = hashlib.sha256(), 0, 0
-        with open(target, "wb") as out:
-            while have < piece.size:
-                before = have
-                try:
-                    headers = {"Accept-Encoding": "identity", "User-Agent": "cagentic"}
-                    if have:
-                        headers["Range"] = f"bytes={have}-"
-                    with requests.Session() as session, hang_up.on(call):
-                        hang_up.listen(session)
-                        with session.get(
-                            piece.url, headers=headers, stream=True, timeout=_TIMEOUT
-                        ) as r:
-                            _check(r, have)
-                            for block in r.iter_content(_CHUNK):
-                                if call.ended:
-                                    raise _Stopped
-                                have += len(block)
-                                if have > piece.size:
-                                    raise VoiceFilesError(_CHANGED)
-                                digest.update(block)
-                                out.write(block)
-                                self._done += len(block)
-                                self._waiting = False
-                except (requests.RequestException, _Busy) as exc:
-                    if call.ended:
-                        raise _Stopped from exc
-                    _log.info("the voice download waits: %s", exc)
-                if call.ended:
-                    raise _Stopped
-                if have < piece.size:
-                    tries = 0 if have > before else tries + 1
-                    self._waiting = True
-                    if call.wait(_PAUSES[min(tries, len(_PAUSES) - 1)]):
-                        raise _Stopped
-        if digest.hexdigest() != piece.sha256:
-            raise VoiceFilesError(_CHANGED)
-
-
-_CHANGED = (
-    "What arrived isn’t the file it should be, so it was deleted. Something in your network may "
-    "have changed it. Try again, or from another network."
-)
-
-
-class _Busy(Exception):
-    """The server can't answer now."""
-
-
-def _check(r: requests.Response, have: int) -> None:
-    if r.status_code in (408, 425, 429) or r.status_code >= 500:
-        raise _Busy(f"HTTP {r.status_code}")
-    if r.status_code == (206 if have else 200):
-        return
-    if have and r.status_code == 200:
-        # It begins at the start again. Skip what is here already.
-        left = have
-        while left and (block := r.raw.read(min(left, _CHUNK))):
-            left -= len(block)
-        if not left:
-            return
-        raise _Busy("cut off")
-    raise VoiceFilesError(f"The download was refused (HTTP {r.status_code}). Try again later.")
 
 
 def _waiting_room() -> Path:

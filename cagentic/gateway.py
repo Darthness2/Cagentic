@@ -58,6 +58,8 @@ from . import (
     documents,
     hang_up,
     hardware,
+    image_engine,
+    image_files,
     inbox,
     integrations,
     local_models,
@@ -488,6 +490,8 @@ class _Chat:
         self.rests = False
         self.behind: _Chat | None = None
         self.held_up = 0.0
+        self.drawing = False  # a step makes a picture, for which its model left the graphics card
+        self.drew = False  # and it has to come back before it is asked again
         self.free = 0.0  # since when a step of its reply is at work, 0 while its model is needed
         self.saved_mark: tuple[list[str], str, str] = ([], "", "")  # as it was last stored
         # Where it began, to see that it was moved, and the folder it should have.
@@ -1198,6 +1202,8 @@ class Gateway:
         )
         self._restarting_ollama = threading.Lock()
         self.pulls.recall()
+        self.images = image_files.Files()
+        self.images.clean_up()
         self.voice = voice.Voice()
         self.voice.files.clean_up()
         self.model_memory = model_memory.ModelMemory(
@@ -1417,6 +1423,8 @@ class Gateway:
             _log.warning("could not advertise the gateway over mDNS", exc_info=True)
 
     def stop(self) -> None:
+        image_engine.close_all()
+        self.images.download.cancel()
         self.voice.close()
         background.close_all()  # before the errands: a helper is one, and has its own way to end
         self._ahead.stop()
@@ -1446,6 +1454,7 @@ class Gateway:
         deadline = time.monotonic() + 8
         for pulls in (self.pulls, self.big_pulls):
             pulls.stop(max(0.0, deadline - time.monotonic()))
+        self.images.download.cancel(max(0.5, deadline - time.monotonic()))
         # Only the copy this process started: it is holding a model's worth of memory.
         magnitude.engine.stop()
 
@@ -2059,6 +2068,7 @@ class Gateway:
             question, options, chat
         )
         engine.executor.progress = lambda call, text: self._tell_progress(chat, call, text)
+        engine.executor.picture_room = functools.partial(self._picture_room, chat)
         # What a chat has running in the background makes way for a message, in whichever chat, and
         # what ends there is told to its chat.
         engine.background.errand = self._background_errand
@@ -2479,7 +2489,8 @@ class Gateway:
         """
         # A restart would kill a model download mid-stream. Ollama keeps the
         # layers, but the user would see their progress bar silently vanish.
-        if self.pulls.active() or self.big_pulls.active() or self.voice.files.running():
+        downloading = self.images.download.running() or self.voice.files.running()
+        if self.pulls.active() or self.big_pulls.active() or downloading:
             return True
         return self._answering() or bool(background.running())
 
@@ -2565,7 +2576,7 @@ class Gateway:
         errand?"""
         # The one the reply began with; another can have been chosen for the next message.
         chats = [c for c in self._all_chats() if c.emit is not None and c is not but]
-        needed = [self._spec_of(c.engine) for c in chats if not (c.rests or c.behind)]
+        needed = [self._spec_of(c.engine) for c in chats if not (c.rests or c.behind or c.drawing)]
         needed += [errand.model for errand in list(self._errands) if not errand.ended]
         return any(self._model_id(model) in self._ids(spec) for model in needed if model)
 
@@ -3085,13 +3096,16 @@ class Gateway:
         }, 200
 
     def read_picture(self, path: str) -> tuple[bytes, str] | None:
-        """A picture someone sent, for the page to show in their message. Only what save_upload
-        wrote, and only pictures: this is not a way to read the workspace."""
+        """A picture someone sent, for the page to show in their message, or one that was made
+        here. Only what save_upload or create_image wrote, and only pictures: this is not a way to
+        read the workspace."""
         from .tools import PathEscapeError, _resolve_contained
 
         kind = _PICTURE_TYPES.get(Path(path).suffix.lower())
         if kind is None:
             return None
+        with contextlib.suppress(PathEscapeError, OSError, ValueError):
+            return _resolve_contained(path, image_engine.folder()).read_bytes(), kind
         # The chat may have been held while Cagentic worked in another folder, or was moved since.
         here = (
             *(chat.engine.state.workspace for chat in self._all_chats()),
@@ -3113,7 +3127,8 @@ class Gateway:
 
         found: Path | None = None
         workspace = (chat or self._open).engine.state.workspace
-        for folder in (workspace, self._default_workspace, *self._remembered(_WORKED_IN)):
+        places = (workspace, self._default_workspace, *self._remembered(_WORKED_IN))
+        for folder in (*places, image_engine.folder()):
             try:
                 there = _resolve_contained(path, folder)
                 found = there if found is None or there.exists() else found
@@ -4833,6 +4848,10 @@ class Gateway:
         night's work used to go that way without a word.
         """
         rows = [*self.pulls.unfinished(), *self.big_pulls.unfinished()]
+        if not rows and self.images.download.running():
+            going = image_files.by_id(self.images.download.what)
+            name = going.name if going else "A model for pictures"
+            return f"{name} is still downloading. If you quit now, what has arrived is deleted."
         if not rows and self.voice.files.running():
             lost = "If you quit now, what has arrived is deleted."
             return f"Voice chat is still downloading. {lost}"
@@ -5079,6 +5098,82 @@ class Gateway:
                 return
             why = "load" if coming else "reply" if answering else "room"
             time.sleep(0.1)
+
+    @contextlib.contextmanager
+    def _picture_room(
+        self, chat: _Chat, say: Callable[[str], None], stopping: Callable[[], bool]
+    ) -> Iterator[None]:
+        """The graphics card, for as long as *chat* has a picture made.
+
+        A chat model and one for pictures don't fit on most cards together, and the second then runs
+        from ordinary memory, for minutes instead of seconds. So every model in memory leaves. One
+        that is answering in another chat goes on until that reply needs the next step; from then
+        on it waits here (see `_ahead_of`), and its model comes back after the picture.
+        """
+        chat.drawing = True
+        try:
+            self._end_errands("A picture was being made, which needs the graphics card.")
+            self._empty_the_card(chat, say, stopping)
+            yield
+        finally:
+            chat.drawing, chat.drew = False, True
+
+    def _empty_the_card(
+        self, chat: _Chat, say: Callable[[str], None], stopping: Callable[[], bool]
+    ) -> None:
+        memories: list[Any] = [self.big_memory]
+        if self._ollama_is_here():
+            memories.append(self.model_memory)
+        asked: set[str] = set()
+        patience = time.monotonic() + model_memory.UNLOAD_GRACE
+        while not stopping():
+            answering, inside = False, self.big_memory.leaving()
+            for memory in memories:
+                for row in memory.rows():
+                    if row["state"] not in ("loaded", "loading", "unloading"):
+                        continue
+                    inside = True
+                    if self._at_work(row["name"], but=chat):
+                        answering = True
+                    elif row["name"] not in asked:
+                        asked.add(row["name"])
+                        try:
+                            memory.unload(row["name"])
+                        except Exception:
+                            _log.debug("could not free %s", row["name"], exc_info=True)
+            if answering:
+                patience = time.monotonic() + model_memory.UNLOAD_GRACE
+            if not inside or time.monotonic() > patience:
+                return
+            say("waiting for the reply in another chat" if answering else "making room for it")
+            time.sleep(0.1)
+
+    def image_models(self) -> dict:
+        return self.images.status(str(_config.get_value(self.config, "images.model") or ""))
+
+    def change_image_models(self, what: str, name: str) -> tuple[dict, int]:
+        """Download, cancel, remove or choose a model for pictures."""
+        if what == "cancel":
+            self.images.download.cancel()
+        elif image_files.by_id(name) is None:
+            return {"error": "There is no such model."}, 400
+        elif what == "download":
+            self.images.start(name)
+        elif what == "choose":
+            _config.set_value(self.config, "images.model", name)
+            _config.save(self.config)
+        elif what == "remove":
+            if image_engine.busy():
+                return {"error": "A picture is being made. Delete it when that is done."}, 409
+            try:
+                self.images.remove(name)
+            except OSError as exc:
+                _log.warning("could not delete a picture model", exc_info=True)
+                why = exc.strerror or str(exc)
+                return {"error": f"It couldn\u2019t be deleted completely: {why}."}, 500
+        else:
+            raise _Refused(404, NO_SUCH_ROUTE)
+        return self.image_models(), 200
 
     def delete_local_model(self, model: str, then: str = "") -> tuple[dict, int]:
         """Delete a model from this computer. *then* is the one the question before it named as
@@ -7181,6 +7276,9 @@ class Gateway:
         mine = self._spec_of(engine)
         if not self._runs_here(engine):
             return None
+        # A picture needs the graphics card for itself, whichever model asked for it.
+        if drawing := next((c for c in self._all_chats() if c.drawing and c is not chat), None):
+            return drawing
         for other in sorted(self._all_chats(), key=lambda c: c.place):
             theirs = self._spec_of(other.engine)
             if not 0 < other.place < chat.place or other.rests or not self._runs_here(other.engine):
@@ -7351,7 +7449,8 @@ class Gateway:
                         emit(ev.kind, ev.data)
                         if ev.kind == "context":  # the model is asked next
                             waited = place and self._wait_in_line(chat, call)
-                            if waited or place not in (0, chat.place):
+                            if waited or chat.drew or place not in (0, chat.place):
+                                chat.drew = False
                                 # Another chat's model can have pushed this one out meanwhile. If
                                 # it can't be loaded again, the request says why.
                                 with contextlib.suppress(_NoReply):
@@ -8231,8 +8330,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_phone_page()
             elif path == "/pair.js":
                 self._send(_PAIR_JS.encode("utf-8"), "application/javascript; charset=utf-8")
-            elif path in _VOICE_JS:
-                self._send(_VOICE_JS[path].encode("utf-8"), "application/javascript; charset=utf-8")
+            elif path in _SCRIPTS:
+                self._send(_SCRIPTS[path].encode("utf-8"), "application/javascript; charset=utf-8")
             elif path == "/app-icon.png":
                 self._send(_app_icon(), "image/png")
             elif path == "/":
@@ -8327,6 +8426,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(self._gw().model_recommendations())
         elif path == "/api/models/installed":
             self._json(self._gw().installed_models())
+        elif path == "/api/images":
+            self._json(self._gw().image_models())
         elif path == "/api/models/loaded":
             self._json(self._gw().memory_status())
         elif path == "/api/models/pulls":
@@ -8753,6 +8854,11 @@ class _Handler(BaseHTTPRequestHandler):
             gw.read_ahead(self._shown_chat(self._body(), away=True))
             self._json({"ok": True})
             return
+        if path.startswith("/api/images/"):
+            asked = str(self._body().get("model") or "")
+            result, status = gw.change_image_models(path.removeprefix("/api/images/"), asked)
+            self._json(result, status=status)
+            return
         if path == "/api/models/engine":
             data = self._body()
             result, status = gw.run_with(
@@ -8988,9 +9094,9 @@ _CSS = _asset_text("app.css")
 _JS = _asset_text("app.js")
 _PAIR_HTML = _asset_text("pair.html")
 _PAIR_JS = _asset_text("pair.js")
-# Voice chat, and the part of it that runs on the browser's own thread for sound.
-_VOICE_JS = {f"/{name}": _asset_text(name) for name in ("voice.js", "voice-mic.js")}
-_PAGE = ("/", "/app.css", "/app.js", "/pair.js", "/app-icon.png", *_VOICE_JS)
+# Pictures, voice chat, and the part of that which runs on the browser's own thread for sound.
+_SCRIPTS = {f"/{name}": _asset_text(name) for name in ("pictures.js", "voice.js", "voice-mic.js")}
+_PAGE = ("/", "/app.css", "/app.js", "/pair.js", "/app-icon.png", *_SCRIPTS)
 
 
 @functools.lru_cache(maxsize=1)

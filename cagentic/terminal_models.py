@@ -513,6 +513,25 @@ class Engines:
             else:
                 ui.info(f"{name} is unloaded" + (f", which frees {size}." if size else "."))
 
+    @contextlib.contextmanager
+    def picture_room(
+        self, say: Callable[[str], None], stopping: Callable[[], bool]
+    ) -> Iterator[None]:
+        """The graphics card for as long as a picture is made: see `Gateway._picture_room`. The
+        request after it brings the chat's model back."""
+        self._end_errands("A picture was being made, which needs the graphics card.")
+        asked: set[str] = set()
+        end = time.monotonic() + model_memory.UNLOAD_GRACE
+        while (names := self.inside()) and not stopping() and time.monotonic() < end:
+            say("making room for it")
+            for name in names:
+                if name not in asked:
+                    asked.add(name)
+                    with contextlib.suppress(OllamaError):
+                        self._memory_of(name).unload(name)
+            time.sleep(self.LOOK_EVERY)
+        yield
+
     def reply_over(self) -> None:
         """Call this after every reply: with "Unload right away", now is when that is."""
         self.memory.reply_over()

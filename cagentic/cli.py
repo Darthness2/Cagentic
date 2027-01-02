@@ -1504,6 +1504,7 @@ def repl(
     agent.engine.session_id = session["id"]
     beside = Beside(agent, session, _persist_session, terminal_models.engines(cfg))
     agent.engine.get_ready = lambda: terminal_models.engines(cfg).get_ready(agent.engine)
+    agent.engine.executor.picture_room = terminal_models.engines(cfg).picture_room
 
     if resumed:
         ui.info(f"resumed {resumed['id']} — {resumed.get('title', '')}")
@@ -3705,6 +3706,7 @@ def _run_until_over(args: RuntimeOptions, clean_up: list[Callable[[], None]]) ->
         return 0
 
     agent.engine.get_ready = lambda: terminal_models.engines(cfg).get_ready(agent.engine)
+    agent.engine.executor.picture_room = terminal_models.engines(cfg).picture_room
     if args.prompt is not None:
         agent.engine.background.closed_to_new = _ENDS_WITH_ITS_ANSWER
 

@@ -238,6 +238,11 @@ def _make(client: Any, host: str, model: str, name: str) -> int | None:
     try:
         client.create_from(host, name, recipe)
         made = client.show_at(host, name)
+        if not made:
+            # Deleted again meanwhile, or no answer. That says nothing about the model, and taken for
+            # "there can be no copy" it got none until Cagentic was started again.
+            client.remove(name, host)
+            return None
         if _is_the_same(shown, made):
             return client.size_at(host, name) or None
         _log.warning("%s without its picture part came out as another model", model)
@@ -315,11 +320,12 @@ def model_of(name: str) -> str:
 
 def drop(client: Any, model: str) -> None:
     """Delete the copy of *model*, if there is one. Raises OllamaError."""
-    name = name_in_memory(client, model)
-    if name:
-        client.remove(name, client.host)
-        with _lock:
-            _COPIES.get(client.host, {}).pop(name.partition(":")[2], None)
+    with _making:  # one that was just being made wasn't there yet, and stayed
+        name = name_in_memory(client, model)
+        if name:
+            client.remove(name, client.host)
+            with _lock:
+                _COPIES.get(client.host, {}).pop(name.partition(":")[2], None)
 
 
 def forget(host: str) -> None:
