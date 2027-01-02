@@ -9776,21 +9776,21 @@ function mbRenderInstalled(again){
     rows.map(m=>{
       const active=mbKey(state.settings.model)===mbKey(m.name), name=modelTitle(m.name), owner=modelParts(m.name).owner, going=mb.deleting.has(mbKey(m.name))||mb.moving.has(mbKey(m.name));
       return '<div class="mb-row mb-installed'+(active?' active':'')+'" data-row="'+esc(m.name)+'">'+
-        '<span class="mb-row-main"><button class="mb-unfold" type="button" data-unfold="'+esc(m.name)+'" aria-expanded="'+mb.unfolded.has(m.name)+'" title="'+esc(m.name)+'"><span class="mb-row-title">'+esc(name)+'</span>'+
+        '<span class="mb-row-main">'+(going?'<span class="mb-unfold">':'<button class="mb-unfold" type="button" aria-expanded="'+mb.unfolded.has(m.name)+'" title="'+esc(m.name)+'">')+'<span class="mb-row-title">'+esc(name)+'</span>'+
         // Which of its files this is. Two of one model have it in their names already.
         (m.quant&&!m.remote&&!name.toUpperCase().includes(m.quant.toUpperCase())?'<span class="mb-row-quant">'+esc(m.quant)+'</span>':'')+
-        '<svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg></button>'+
+        (going?'</span>':'<svg class="ico sm" aria-hidden="true"><use href="#i-chevron-right"/></svg></button>')+
         (m.unsupported?'<span class="mb-row-sub is-bad">'+esc(m.unsupported)+'</span>'
           :(m.remote?'':'<span class="mb-row-sub mem-detail hidden" data-mem-detail="'+esc(m.name)+'"></span>')+
            '<span class="mb-row-sub mm-facts">'+mbLine([m.remote||m.can_chat===false?'':fitWords(m.fit,m.fit_note,isBig(m.name)),m.modified?'Added '+mbAgo(m.modified):'',m.source==='found'&&!(m.shared||[]).length?'From another app':'',owner])+(m.takes==='better'&&!going?' \u00b7 <button class="mb-linkbtn" type="button" data-engine="'+esc(m.name)+'" title="Magnitude is made for models that are bigger than the graphics card. It uses the file that is here.">Run with Magnitude</button>':'')+'</span>')+'</span>'+
         (m.remote||m.unsupported||going?'':'<button class="mb-btn quiet hidden" type="button" data-mem="'+esc(m.name)+'"></button>')+
         '<span class="mb-row-size">'+esc(m.remote?'Cloud':fmtSize(m.size))+'</span>'+
         '<span class="mb-row-actions">'+mbUseButton(m.name)+(going?'':
-        '<button class="icon-btn mb-dots" type="button" data-dots="'+esc(m.name)+'" aria-haspopup="menu" aria-expanded="false" aria-label="More for '+esc(name)+'" title="More"><svg class="ico" aria-hidden="true"><use href="#i-more"/></svg></button>')+'</span>'+(mb.unfolded.has(m.name)?mbAbout(m):'')+'</div>';
+        '<button class="icon-btn mb-dots" type="button" data-dots="'+esc(m.name)+'" aria-haspopup="menu" aria-expanded="false" aria-label="More for '+esc(name)+'" title="More"><svg class="ico" aria-hidden="true"><use href="#i-more"/></svg></button>')+'</span>'+(mb.unfolded.has(m.name)&&!going?mbAbout(m):'')+'</div>';
     }).join(''));
   mbBindActions(list); memPaint(); list.querySelectorAll('.mb-about').forEach(mbBindAbout);
   // The whole name is the button, and under a thumb so are the lines below it.
-  list.querySelectorAll('.mb-installed .mb-row-main').forEach(main=>main.onclick=e=>{ if(!e.target.closest('[data-engine]')) mbUnfold(main.closest('[data-row]')); });
+  list.querySelectorAll('.mb-installed .mb-row-main').forEach(main=>main.onclick=e=>{ if(!e.target.closest('[data-engine]')&&main.querySelector('button.mb-unfold')) mbUnfold(main.closest('[data-row]')); });
   list.querySelectorAll('[data-engine]').forEach(b=>b.onclick=()=>mbRunWith(b.dataset.engine));
   list.querySelectorAll('[data-dots]').forEach(b=>b.onclick=e=>{ e.stopPropagation(); showModelCtx(e,b.dataset.dots); });
 }
