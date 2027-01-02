@@ -303,8 +303,11 @@ turn to turn goes into the system prompt, or a local model reads the whole chat 
 A reply gets no longer than the context (`OllamaClient._apply_keep_alive`), because Ollama doesn't end
 one that fills it: it lets the model forget the question and write on.
 `token_count.py` counts provider-aware with a deterministic fallback. The **effort dial**
-(`/effort`, `/api/effort`) steers how hard the model works by injecting a system-prompt section —
-local models have no native reasoning knob. Thresholds (`COMPACT_TOKENS`, `LOOP_THRESHOLD`) are
+(`/effort`, `/api/effort`) is two things: a section at the end of the system prompt, and how long the
+model may think, which each client sets in the way the model takes (`_as_asked`, `_reply_options`):
+its own levels (cloud, gpt-oss, Muse Glimmer in Magnitude), "Reasoning strength" (Muse in Ollama) or
+`reasoning.BUDGETS`. Ollama has no such limit, so `chat_stream_assembled` ends the thoughts itself and
+has the model go on from them, closed (`_can_be_cut` says which templates allow that). Thresholds (`COMPACT_TOKENS`, `LOOP_THRESHOLD`) are
 constants at the top of `engine.py`, commented with why they were retuned; read those before
 changing them.
 

@@ -545,6 +545,10 @@ def test_effort_section_in_system_prompt(tmp_path):
     assert "EFFORT LEVEL: HIGH" in fetch_system_prompt_parts(state)
     state.effort = "low"
     assert "EFFORT LEVEL: LOW" in fetch_system_prompt_parts(state)
+    # Last, where small models heed it, and where a change costs a local model little reading.
+    (tmp_path / "AGENTS.md").write_text("Use tabs.", encoding="utf-8")
+    prompt = fetch_system_prompt_parts(state)
+    assert prompt.index("EFFORT LEVEL: LOW") > prompt.index("Use tabs.")
 
 
 # ---------------------------------------------------- gateway compat surface --

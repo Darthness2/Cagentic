@@ -90,6 +90,8 @@ def isolated(monkeypatch, tmp_path):
     monkeypatch.setattr(magnitude, "engine", magnitude.Engine())
     monkeypatch.setattr(magnitude_client, "_contexts", {})
     monkeypatch.setattr(magnitude_client, "_always_think", set())
+    monkeypatch.setattr(magnitude_client, "_efforts", {})
+    monkeypatch.setattr(magnitude_client, "_no_effort", set())
     monkeypatch.setattr(magnitude_client, "_sees", {})
 
 
@@ -420,6 +422,48 @@ def test_whether_a_model_always_thinks_is_known_from_its_listing(server):
     client.models()
     client.chat(MODEL, ASK)
     assert len(server.bodies) == 1 and "enable_thinking" not in server.bodies[0]
+
+
+def _with_efforts(server, *efforts, **kw):
+    server.models = [{"id": MODEL, "reasoning": {"supported_efforts": list(efforts)}}]
+    message = {"message": {"content": "hi"}}
+    server.reply = lambda body: (200, json.dumps({"choices": [message]}).encode())
+    client = _client(server, **kw)
+    client.models()
+    return client
+
+
+def test_the_effort_reaches_a_model_with_levels(server):
+    """Magnitude was never told, and Muse Glimmer thought at full strength on Low (Jan 2027)."""
+    client = _with_efforts(server, "low", "medium", "high", "xhigh", think=True)
+    for effort in ("low", "medium", "high"):
+        client.chat(MODEL, ASK, options={"effort": effort})
+        assert server.bodies[-1]["reasoning_effort"] == effort
+        assert "enable_thinking" not in server.bodies[-1], "it refuses the two together"
+    client.chat(MODEL, ASK, options={"effort": "high", "think": False})
+    assert server.bodies[-1]["enable_thinking"] is False
+    assert "reasoning_effort" not in server.bodies[-1]
+
+
+def test_the_effort_limits_the_thoughts_of_a_model_without_levels(server):
+    client = _with_efforts(server, "none", "high", think=True)
+    for effort, most in (("low", 512), ("medium", 4096), ("high", 16384)):
+        client.chat(MODEL, ASK, options={"effort": effort})
+        assert server.bodies[-1]["thinking_budget_tokens"] == most
+        assert server.bodies[-1]["enable_thinking"] is True
+    # One that doesn't think at all is asked nothing about it.
+    _with_efforts(server, "none").chat(MODEL, ASK, options={"effort": "low"})
+    assert "thinking_budget_tokens" not in server.bodies[-1]
+
+
+def test_a_magnitude_that_knows_no_efforts_still_answers(server):
+    client = _with_efforts(server, "low", "medium", "high")
+    error = json.dumps({"error": {"message": "unknown field reasoning_effort"}}).encode()
+    fine = server.reply
+    server.reply = lambda body: (400, error) if "reasoning_effort" in body else fine(body)
+    for _ in range(2):
+        assert client.chat(MODEL, ASK, options={"effort": "low"})["content"] == "hi"
+    assert len(server.bodies) == 3, "refused once, and not asked again"
 
 
 def test_the_context_window_is_the_one_magnitude_serves(server):

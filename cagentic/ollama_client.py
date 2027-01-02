@@ -22,7 +22,7 @@ import requests
 
 from . import hang_up, loopback, model_names, ollama_env, ollama_log, picture_part
 from .hang_up import Call
-from .reasoning import answer_in, split
+from .reasoning import ENOUGH, answer_in, budget, split
 from .tuning import BY_KEY, MEMORY_OPTIONS, frees_at_once, in_seconds, never_frees, problem
 
 _log = logging.getLogger(__name__)
@@ -216,6 +216,13 @@ _FEW_THOUGHTS = "Reasoning strength: 8."
 # thought about with 512 (Jan 2027).
 _STRENGTHS = {"low": 8, "medium": 32, "high": 256}
 _LEVELS = re.compile(r"\.ThinkLevel|\breasoning_effort\b")
+# A model without either is stopped when it has thought enough (`reasoning.BUDGETS`), and goes on from
+# its own thoughts, handed back closed. That takes a template that leaves them in the last answer:
+# those of DeepSeek R1 cut away all that stands before the closing tag.
+_CUTS_THOUGHTS = re.compile(r"split\(\s*['\"]</think>['\"]\s*\)\s*\[-1\]")
+_KEEPS_THOUGHTS = re.compile(r"\breasoning_content\b")
+# What Ollama's own library has instead of a template for the newer models of Qwen.
+_QWEN = re.compile(r"^RENDERER\s+qwen3", re.MULTILINE)
 # For a model that says nothing about its temperature. Ollama would take 0.8, which is a lot for a
 # small one that has to write a tool call. 0.6 is what Qwen and DeepSeek name for thinking models.
 USUAL_TEMPERATURE = 0.6
@@ -252,10 +259,29 @@ class _Template(NamedTuple):
     goes_by_strength: bool = False  # see `_FEW_THOUGHTS`
     takes_levels: bool = False  # "think" may be "low", "medium" or "high" (gpt-oss)
     warmth: float | None = None  # the temperature it brings along itself
+    can_be_cut: bool = False  # goes on from its own thoughts, see `_CUTS_THOUGHTS`
 
 
 # By server and file.
 _TEMPLATES: dict[tuple[str, str], _Template] = {}
+
+
+def _can_be_cut(shown: dict) -> bool:
+    """Whether the thoughts of a model (from `/api/show`) can be ended for it."""
+    template = str(shown.get("template") or "")
+    if _QWEN.search(str(shown.get("modelfile") or "")):
+        return True
+    if "<think>" not in template or "</think>" not in template:
+        return False
+    return not _CUTS_THOUGHTS.search(template) or bool(_KEEPS_THOUGHTS.search(template))
+
+
+def _levels(shown: dict) -> bool:
+    """Whether "think" may be a level. Newer versions of Ollama say so, also for cloud models."""
+    told = shown.get("thinking")
+    if isinstance(told, dict) and isinstance(told.get("values"), list):
+        return set(_STRENGTHS) <= {v for v in told["values"] if isinstance(v, str)}
+    return bool(_LEVELS.search(str(shown.get("template") or "")))
 
 
 def _skips_thoughts(shown: dict) -> bool | None:
@@ -1241,9 +1267,12 @@ class OllamaClient:
 
     def _as_asked(self, payload: dict, effort: str | None) -> None:
         """What a reply goes by besides the chat: how much to think, and the temperature."""
-        if passes_on(str(payload.get("model"))):
-            return  # the other side knows its models better
         template = self._template(str(payload.get("model")))
+        if passes_on(str(payload.get("model"))):
+            # The other side knows its models better, except for what the person chose.
+            if template and template.takes_levels and payload.get("think") is True:
+                payload["think"] = effort if effort in _STRENGTHS else True
+            return
         options = payload.get("options") or {}
         if "temperature" not in options and (template is None or template.warmth is None):
             payload["options"] = {**options, "temperature": USUAL_TEMPERATURE}
@@ -1264,10 +1293,21 @@ class OllamaClient:
                 _skips_thoughts(shown),
                 _shows_tools(shown),
                 bool(_STRENGTH.search(str(shown.get("template") or ""))),
-                bool(_LEVELS.search(str(shown.get("template") or ""))),
+                _levels(shown),
                 _own_sampling(shown).get("temperature"),
+                _can_be_cut(shown),
             )
         return _TEMPLATES[file]
+
+    def _may_think(self, model: str, options: dict | None) -> int:
+        """After how many tokens the thoughts of this reply are ended for the model. 0 is never."""
+        most = budget(str((options or {}).get("effort")), self.num_ctx or 4096)
+        if not most or passes_on(model):
+            return 0
+        template = self._template(model)
+        if template is None or template.goes_by_strength or template.takes_levels:
+            return 0
+        return most if template.can_be_cut else 0
 
     def shows_tools(self, model: str) -> bool:
         """Whether *model* sees the tools that go with a request. Yes where that isn't known."""
@@ -2379,9 +2419,41 @@ class OllamaClient:
         except _ThinkingUnsupported:
             stream = self.chat_stream(model, messages, tools, options, think=False)
             first = next(stream, None)
-        chunks = iter(()) if first is None else _chain(first, stream)
-        for chunk in chunks:
+        chunks: Any = iter(()) if first is None else _chain(first, stream)
+        most, thoughts, began = -1, 0, time.monotonic_ns()
+        writing = began
+        handed_back = 0  # how many of its thoughts the model went on from
+        before = wrote = 0  # nanoseconds until its thoughts were ended, and of writing them
+        while True:
+            chunk = next(chunks, None)
+            if chunk is None:
+                break
             msg = chunk.get("message") or {}
+            if most < 0 and msg.get("thinking"):
+                most = self._may_think(model, options)
+            if most > 0 and msg.get("thinking"):
+                writing = writing if thoughts else time.monotonic_ns()
+                thoughts += 1  # one piece is one token
+                if thoughts > most:
+                    # Ollama can't limit it, and told only in words a model thinks as long as ever.
+                    # It has still read all of this, so going on costs next to nothing.
+                    most, handed_back = 0, thoughts
+                    chunks.close()
+                    before, wrote = (time.monotonic_ns() - t for t in (began, writing))
+                    thinking += ENOUGH
+                    yield ("thinking", ENOUGH)
+                    so_far = f"<think>\n{thinking.strip()}\n</think>\n\n"
+                    left = dict(options or {})
+                    if int(left.get("num_predict") or 0) > 0:
+                        left["num_predict"] = max(1, left["num_predict"] - thoughts)
+                    chunks = self.chat_stream(
+                        model,
+                        [*messages, {"role": "assistant", "content": so_far}],
+                        tools,
+                        left,
+                        think=think,
+                    )
+                    continue
             if msg.get("role"):
                 role = msg["role"]
             thought = msg.get("thinking") or ""
@@ -2405,11 +2477,15 @@ class OllamaClient:
                             "thinking": thinking,
                             "tool_calls": tool_calls,
                         },
-                        "eval_count": int(chunk.get("eval_count") or 0),
-                        "prompt_eval_count": int(chunk.get("prompt_eval_count") or 0),
-                        "total_duration_ns": int(chunk.get("total_duration") or 0),
+                        "eval_count": int(chunk.get("eval_count") or 0) + handed_back,
+                        # The thoughts it was handed back are counted above.
+                        "prompt_eval_count": max(
+                            0,
+                            int(chunk.get("prompt_eval_count") or 0) - handed_back,
+                        ),
+                        "total_duration_ns": int(chunk.get("total_duration") or 0) + before,
                         "load_duration_ns": int(chunk.get("load_duration") or 0),
-                        "eval_duration_ns": int(chunk.get("eval_duration") or 0),
+                        "eval_duration_ns": int(chunk.get("eval_duration") or 0) + wrote,
                         # "stop", or "length" when the reply ran into a limit
                         "stop_reason": chunk.get("done_reason"),
                     },

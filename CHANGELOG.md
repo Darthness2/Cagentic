@@ -4,6 +4,20 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## 0.8.5.1 — 2027-01-02
+
+- **Effort changes how long a model on your computer thinks, not only what it is told.** On Low it
+  answers after a short thought, on Medium it thinks for up to about 3,000 words, and on High for
+  four times that, but never so long that no room is left for the answer. Models that run with
+  Magnitude were never told the effort at all.
+- **Low answers short, High in full**: with reasons, exceptions and a second look at numbers.
+- **Models > Installed says exactly which file you have.** The quant stands beside each name, as its
+  maker calls it (IQ3_S, UD-Q4_K_XL), and a tap on a model opens the rest: exact name, where it is from,
+  size, parameters, context length, format and which engine runs it. On a phone the whole name is shown.
+- **On a phone, the pages about models leave the keyboard alone.** The model menu and every page of the
+  Models window put the cursor in their search box, and the keyboard covered half the list. It comes
+  when you tap the box.
+
 ## 0.8.5 — 2027-01-02
 
 **Cagentic makes pictures, on your own computer.** Ask for one in any chat.

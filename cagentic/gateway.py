@@ -4544,6 +4544,7 @@ class Gateway:
             family = str(details.get("family") or "")
             # Listed by Ollama but run on its servers, so never in this PC's memory.
             remote = bool(m.get("remote_host"))
+            longest = int(details.get("context_length") or 0)
             models.append(
                 {
                     "name": name,
@@ -4553,7 +4554,14 @@ class Gateway:
                     "modified": m.get("modified_at") or "",
                     "family": family,
                     "params": details.get("parameter_size") or "",
-                    "quant": details.get("quantization_level") or "",
+                    "quant": model_hub.exact_quant(
+                        name, str(details.get("quantization_level") or "")
+                    ),
+                    # What tells this file from another one, for who opens its row.
+                    "digest": str(m.get("digest") or "").removeprefix("sha256:")[:12],
+                    "longest": longest,
+                    "context": min(context, longest or context),  # what it is loaded with
+                    "pictures": max(0, size - loads_size(m)),  # of its size, the part that sees
                     "format": details.get("format") or "",
                     "remote": remote,
                     # An embedding model takes up room like any other, but is no use in a chat.
@@ -4575,9 +4583,7 @@ class Gateway:
                     **(
                         {"fit": "", "fit_note": ""}
                         if remote
-                        else fits(
-                            loads_size(m), name, family, int(details.get("context_length") or 0)
-                        )
+                        else fits(loads_size(m), name, family, longest)
                     ),
                 }
             )

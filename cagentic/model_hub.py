@@ -1395,6 +1395,19 @@ def quant_of(filename: str) -> str:
     return ("UD-" if tokens[found[-1] - 1] == "UD" else "") + tokens[found[-1]]
 
 
+def exact_quant(name: str, said: str) -> str:
+    """The quantization of a model of Ollama's, as whoever made the file calls it. *said* is Ollama's.
+
+    Ollama goes by a number in the file, which has no entry for many of them: "unknown", or the
+    nearest one that it has, so "UD-Q4_K_XL" was "Q4_K_M". For a file from Hugging Face the tag says
+    which it is. A name from elsewhere anybody can have typed, so it only counts where Ollama is silent.
+    """
+    said = "" if said.lower() == "unknown" else said
+    tagged = quant_of(name.rpartition(":")[2]) if ":" in name else ""
+    hub = name.lower().startswith(("hf.co/", "huggingface.co/"))
+    return tagged if tagged and (hub or not said) else said
+
+
 # Files a repo ships beside the model that are not a model to chat with: draft heads for
 # speculative decoding, adapters, partial files, the data a quantizer worked from.
 # unsloth/Qwen4-35B-A3B-GGUF (Dec 2026) had a 240 MB `MTP/dflash-…-Q4_K_M.gguf`

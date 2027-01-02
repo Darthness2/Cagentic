@@ -2,9 +2,9 @@
 
 For an agent (or a person) who has never seen this project and should start working now.
 
-**Current as of 0.8.5** (2027-01-02). Everything under [Where it stands](#where-it-stands) is
+**Current as of 0.8.5.1** (2027-01-02). Everything under [Where it stands](#where-it-stands) is
 rewritten with every release; a test fails when the version here isn't the one being released.
-What changed after that is in `git log v0.8.5..origin/main` and the open pull requests.
+What changed after that is in `git log v0.8.5.1..origin/main` and the open pull requests.
 
 ## Start here
 
@@ -77,7 +77,20 @@ Mete owns the project. These are settled; don't reopen or work around them witho
 
 ## Where it stands
 
-### What 0.8.5 changed
+### What 0.8.5.1 changed
+
+Mete asked for all three: effort that really changes an answer, a phone whose keyboard stays closed when a
+page about models opens, and the exact quant "and everything" of an installed model. How each works is the
+agents' choice. What changes how you should work here:
+
+- Effort limits how long a model thinks (`reasoning.py`, `ollama_client.py`, `magnitude_client.py`), and its
+  section is the last part of the prompt. Don't put anything behind it.
+- The quant of a model of Ollama's comes from `model_hub.exact_quant`, never from `quantization_level`
+  alone: Ollama says "unknown" or the nearest one it knows for many files from Hugging Face.
+- A fact about an installed model goes into `mbAbout` in `app.js`. What the engine doesn't say stays out.
+- On a phone nothing takes the focus into a text field by itself, or the keyboard opens.
+
+From 0.8.5:
 
 Mete asked whether Cagentic should make pictures, and said yes to building it. The program, the two models
 and how it looks are the agent's choice. What changes how you should work here; the rest is in
@@ -211,8 +224,10 @@ The tests can't show these, so don't call them working, and say so if you get to
 - The Word, Excel, PowerPoint and PDF files in Microsoft Office. LibreOffice opens them, and they follow
   Office's own schemas.
 - Real OpenAI and Anthropic keys, mailboxes and calendars; a real OneDrive.
+- Effort with a finished Muse Glimmer reply through Magnitude, on a graphics card, and with Gemma 4. Qwen 3.5
+  on High was never run to its end.
 - Changing the context length of a large Magnitude model: tried with a 350M model on a processor.
-- The in-app update from a four-part version (0.8.1.2) to this one. The comparison of versions is
+- The in-app update from and to a four-part version (0.8.1.2, 0.8.5.1). The comparison of versions is
   tested; pressing the button isn't.
 
 ### Known and not fixed

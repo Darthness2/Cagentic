@@ -272,7 +272,7 @@ def _ollamas(client: Any, rows: list[dict], here: _Here) -> list[Model]:
             _model(
                 name,
                 str(details.get("parameter_size") or ""),
-                str(details.get("quantization_level") or ""),
+                model_hub.exact_quant(name, str(details.get("quantization_level") or "")),
                 size,
                 where="runs on Ollama's servers" if away else "",
                 cant=cant,
