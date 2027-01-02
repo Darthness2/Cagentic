@@ -4,6 +4,14 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## Unreleased
+
+- **A phone is paired once.** The code was asked for again whenever the browser had lost its cookie, which
+  iPhones do now and then, and in every other place the page was opened in (Safari, the home screen,
+  the sheet that another computer opens in). Cagentic now knows a phone again by what Tailscale says it
+  is, and by a second copy of its key. Phones paired before this enter a code one last time if they
+  come back without a cookie. Removing a device in Settings still shuts it out.
+
 ## 0.8.2 — 2027-01-01
 
 - **Talk with Cagentic, hands-free.** The button beside the microphone starts a voice chat. It listens,

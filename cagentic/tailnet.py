@@ -18,6 +18,7 @@ phone gets through, and for that nothing has to be restarted or switched on twic
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import ipaddress
 import json
@@ -161,6 +162,36 @@ def read_peers(text: str) -> list[tuple[str, str]]:
     return found
 
 
+def read_phone(text: str, address: str) -> str:
+    """Who the phone or tablet at *address* is for Tailscale, or "" for anything else.
+
+    Tailscale only lets a packet in from an address if the device that holds its key sent it, so
+    this can't be claimed. Phones only, and the person's own: there every program is shut off from
+    the others, where on a computer any of them could ask in the browser's name.
+    """
+    try:
+        said = json.loads(text)
+    except ValueError:
+        return ""
+    own, peers = (said.get("Self"), said.get("Peer")) if isinstance(said, dict) else (None, None)
+    owner = own.get("UserID") if isinstance(own, dict) else None
+    if not owner or not isinstance(peers, dict):
+        return ""
+    for peer in peers.values():
+        if not isinstance(peer, dict) or peer.get("UserID") != owner or peer.get("ShareeNode"):
+            continue
+        if str(peer.get("OS") or "").lower() not in ("ios", "android"):
+            continue
+        if address in (peer.get("TailscaleIPs") or []):
+            return str(peer.get("ID") or "")
+    return ""
+
+
+def phone_at(address: str) -> str:
+    command = program() if in_range(address) else None
+    return read_phone(_ask(command) or "", address) if command else ""
+
+
 def peers() -> list[tuple[str, str]]:
     command = program()
     return read_peers(_ask(command) or "") if command else []
@@ -222,15 +253,20 @@ class Door:
     """Keeps a listener on the Tailscale address for as long as the person wants one.
 
     *listen* gets the address and returns a server that is bound to it. *open_already* says whether
-    the gateway can be reached there without one.
+    the gateway can be reached there without one. In that case every call comes from this computer
+    itself, and nobody can tell which device it is from, so *beside* opens a small listener that can.
     """
 
     SOON, LATER = 15.0, 60.0
 
     def __init__(
-        self, listen: Callable[[str], HTTPServer], open_already: Callable[[str], bool]
+        self,
+        listen: Callable[[str], HTTPServer],
+        open_already: Callable[[str], bool],
+        beside: Callable[[str], HTTPServer],
     ) -> None:
-        self._listen, self._open_already = listen, open_already
+        self._listen, self._open_already, self._listen_beside = listen, open_already, beside
+        self._beside: HTTPServer | None = None
         self._lock = threading.Lock()
         self._server: HTTPServer | None = None
         self._found = Found()
@@ -245,6 +281,12 @@ class Door:
     def address(self) -> str:
         """Where a phone gets through right now; "" while it can't."""
         return self._found.address if self.wanted else ""
+
+    @property
+    def ticket_address(self) -> str:
+        """Where a phone shows which one it is, when its calls reach us through somebody else."""
+        beside = self._beside
+        return f"http://{self.address}:{beside.server_address[1]}" if beside else ""
 
     @property
     def names(self) -> frozenset[str]:
@@ -298,14 +340,20 @@ class Door:
                     _log.warning("can't listen on the Tailscale address: %s", exc)
                     self.problem = PORT_TAKEN
                     return
+                with contextlib.suppress(OSError):  # without it a lost key takes a code again
+                    self._beside = beside = self._listen_beside(found.address)
+                    threading.Thread(target=beside.serve_forever, daemon=True).start()
             else:
                 threading.Thread(target=server.serve_forever, daemon=True).start()
             self._found = found
 
     def _shut(self) -> None:
-        server, self._server = self._server, None
+        servers = (self._server, self._beside)
+        self._server = self._beside = None
         self._found = Found()
-        if server is not None:
+        for server in servers:
+            if server is None:
+                continue
             try:
                 server.shutdown()
                 server.server_close()

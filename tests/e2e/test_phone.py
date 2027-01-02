@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 import pytest
 
 sync_api = pytest.importorskip("playwright.sync_api")
@@ -313,3 +315,68 @@ def test_a_chat_at_the_size_of_a_phone(phone):
     assert phone.evaluate(left) == 0
     phone.tap("#newMissionBtn")
     until(lambda: phone.evaluate("$('#app').classList.contains('empty-chat')"))
+
+
+def test_the_code_is_asked_for_once(gw, pg, monkeypatch):  # noqa: F811
+    """Mete, Jan 2027: half an hour later the page asked for the code again."""
+    monkeypatch.setattr(tailnet, "look", lambda: tailnet.Found(HERE, ("my-pc",)))
+    monkeypatch.setattr(tailnet, "in_range", lambda address: address.startswith("127."))
+    gw.tailnet.open(wait=True)
+    address = f"http://{HERE}:{gw.port}"
+    context = pg.context.browser.new_context(**PHONE, user_agent=AGENT)
+    phone = context.new_page()
+    phone.goto(address)
+    phone.locator("#code").press_sequentially(gw.begin_pairing()["code"])
+    phone.wait_for_selector("#input:enabled")
+    context.clear_cookies()  # the key that the page keeps is enough
+    phone.goto(address)
+    phone.wait_for_selector("#input:enabled")
+    context.close()
+
+    # Another browser on the phone, or one that lost all of it: Tailscale says which phone it is.
+    monkeypatch.setattr(tailnet, "phone_at", lambda _address: "phone")
+    for code in (True, False):
+        context = pg.context.browser.new_context(**PHONE, user_agent=AGENT)
+        phone = context.new_page()
+        phone.goto(address)
+        if code:
+            phone.locator("#code").press_sequentially(gw.begin_pairing()["code"])
+        phone.wait_for_selector("#input:enabled")
+        if code:
+            context.close()
+
+    for device in gw.list_devices()["devices"]:
+        gw.remove_device({"id": device["id"]})
+    phone.evaluate("sessionStorage.clear()")
+    phone.goto(address)
+    phone.wait_for_selector("#code:visible")
+    context.close()
+
+
+def test_a_phone_behind_tailscale_serve_comes_back_too(gw, pg, monkeypatch):  # noqa: F811
+    """The real page, with the listener beside it: its policy has to let it ask there."""
+    from test_phone_over_tailscale import _Serve
+
+    from cagentic import gateway
+
+    def called_from_the_phone(handler):
+        handler.client_address = (HERE, 1)  # a browser on this computer has 127.0.0.1 there, too
+        super(gateway._TicketHandler, handler).setup()
+
+    monkeypatch.setattr(gateway._TicketHandler, "setup", called_from_the_phone, raising=False)
+    monkeypatch.setattr(tailnet, "look", lambda: tailnet.Found(HERE, ("my-pc",)))
+    monkeypatch.setattr(tailnet, "in_range", lambda a: a.startswith("127.") and a != "127.0.0.1")
+    monkeypatch.setattr(tailnet, "phone_at", lambda a: "phone" if a == HERE else "")
+    with _Serve((HERE, gw.port)) as serve:
+        threading.Thread(target=serve.serve_forever, daemon=True).start()
+        gw.tailnet.open(wait=True)
+        assert gw.tailnet.ticket_address
+        for code in (True, False):
+            context = pg.context.browser.new_context(**PHONE, user_agent=AGENT)
+            phone = context.new_page()
+            phone.goto(f"http://{HERE}:{gw.port}")
+            if code:
+                phone.locator("#code").press_sequentially(gw.begin_pairing()["code"])
+            phone.wait_for_selector("#input:enabled")
+            context.close()
+        serve.shutdown()

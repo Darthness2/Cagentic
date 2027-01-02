@@ -633,7 +633,10 @@ the page for this computer holds the gateway's own key. On a phone the page is l
 `app.js`: small and touched, never just narrow.
 `/` gives a phone `pair.html` until it has a
 cookie from `/api/pair`, then the page with the phone's own key in it; the cookie never opens `/api/`.
+A phone that lost the cookie gets in without a code (`/api/pair/again`): by the key in its `localStorage`, or by who
+Tailscale says it is (`paired_devices.known_again`; the person's own phones only, `tailnet.read_phone`).
 Where `tailscale serve --tcp` holds the port already, calls come in on 127.0.0.1 with that address as Host: that counts too.
+Which phone is calling can't be seen then, so `_TicketHandler` on a port beside it tells the page.
 Another computer is another address (`/api/computers`, the sidebar's `#computerBtn`, on a phone only): it asks the
 person's own Tailscale devices for `/api/presence`, which tells the network a name and nothing more.
 What the page says about the computer comes from it (`computer` in the bootstrap, `theComputer` in `app.js`),

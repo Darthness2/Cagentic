@@ -26,6 +26,7 @@
   }
   @media (max-height: 480px) { body { padding-top: 24px; } }
   main { width: 100%; max-width: 340px; }
+  [hidden] { display: none; }
   svg { width: 40px; height: 40px; display: block; margin-bottom: 24px; }
   h1 { margin: 0 0 8px; font-size: 24px; line-height: 1.25; font-weight: 600; letter-spacing: -.01em; }
   p { margin: 0; color: var(--dim); text-wrap: pretty; }
@@ -47,7 +48,8 @@
 </style>
 </head>
 <body>
-<main>
+<p id="wait">Opening Cagentic…</p>
+<main hidden>
   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.36 12.36A8.37 8.37 0 0 0 15.86 4.58M12.36 3.64A8.37 8.37 0 0 0 4.58 8.14M3.64 11.64A8.37 8.37 0 0 0 8.14 19.42M11.64 20.36A8.37 8.37 0 0 0 19.42 15.86" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
   <h1>Pair this device</h1>
   <p>In Cagentic on your computer, open <strong>Settings</strong>, then <strong>Devices</strong>, and press <strong>Show pairing code</strong>.</p>
