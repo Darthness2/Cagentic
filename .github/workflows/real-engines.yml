@@ -51,7 +51,7 @@ jobs:
   pictures:
     name: ${{ matrix.os }}, pictures
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 50
+    timeout-minutes: 90  # a Mac without a graphics chip took 48
     strategy:
       fail-fast: false
       matrix:

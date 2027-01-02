@@ -2,9 +2,9 @@
 
 For an agent (or a person) who has never seen this project and should start working now.
 
-**Current as of 0.8.2** (2027-01-01). Everything under [Where it stands](#where-it-stands) is
+**Current as of 0.8.5** (2027-01-02). Everything under [Where it stands](#where-it-stands) is
 rewritten with every release; a test fails when the version here isn't the one being released.
-What changed after that is in `git log v0.8.2..origin/main` and the open pull requests.
+What changed after that is in `git log v0.8.5..origin/main` and the open pull requests.
 
 ## Start here
 
@@ -77,7 +77,25 @@ Mete owns the project. These are settled; don't reopen or work around them witho
 
 ## Where it stands
 
-### What 0.8.2 changed
+### What 0.8.5 changed
+
+Mete asked whether Cagentic should make pictures, and said yes to building it. The program, the two models
+and how it looks are the agent's choice. What changes how you should work here; the rest is in
+[CLAUDE.md](CLAUDE.md), under "Pictures, a third engine":
+
+- The model that makes pictures is no chat model: nothing of it is in `providers` or `local_models`.
+- It and the chat model take turns on the graphics card (`Gateway._picture_room`). Whatever brings a model
+  into memory has to respect `chat.drawing`.
+- `fetch.py` is the downloader for files that no engine downloads for us. Voice chat uses it too.
+- `tests/real/images.py` prints its pictures into the log as base64, so an agent in the cloud can look at them.
+
+Mete's phone was asked for the pairing code again and again. How that is solved is the agent's choice:
+
+- A phone that lost its cookie gets in by the key in its `localStorage` or by who Tailscale says it is
+  (`paired_devices.known_again`). One device can hold several keys now, all in one record, so removing it
+  ends them all. Only the person's own phones and tablets are known that way, never a computer.
+
+From 0.8.2:
 
 Mete picked deep research, real files, voice chat and the work on Magnitude from a list the agent had made,
 and asked for the smaller context memory. How each works is the agents' choice. What changes how you
@@ -149,11 +167,8 @@ The whole list is in [CHANGELOG.md](CHANGELOG.md).
 
 ### Under way
 
-The new iPhone app, in pull request 84. It wasn't part of this release. The bug hunts of December are over, and Mete asked to stop there: don't start another round
-unasked.
-
-Models that make pictures, for 0.8.5: Mete said yes to them on 1 January 2027. Which program and which
-models is the agent's choice (CLAUDE.md, "Pictures, a third engine").
+The new iPhone app, in pull request 84. Mete said to wait with it, so it isn't part of this release.
+The bug hunts of December are over, and Mete asked to stop there: don't start another round unasked.
 
 ### Next
 
@@ -170,6 +185,9 @@ The tests can't show these, so don't call them working, and say so if you get to
 - What 0.8.1.1 made of the phone page, on a real phone: the swipe and the room for the keyboard were
   tried in Chromium with a stand-in for the keyboard. (Pairing and chatting over a real Tailscale
   work on Mete's iPhone.) A second computer in the switcher, and Windows' question about the firewall.
+  How Mete's phone lost its pairing wasn't found out, and the new ways back in were tried with stand-ins
+  only: no real iPhone, no real `tailscale status` with a phone in it, and not whether Windows' firewall
+  lets the small listener for `tailscale serve` through (if not, it asks for a code as before).
   Since 0.8.2 the phone names the computer it is on; a real Mac telling its own name hasn't been seen.
 - Signing in at a real service (Notion and the others). What each says about its sign-in was read,
   except for Jira's, and a stand-in does the rest. Taking GitHub's account from Git on Windows.
@@ -185,7 +203,8 @@ The tests can't show these, so don't call them working, and say so if you get to
 - Magnitude's own versions on a graphics card, and whether they are faster. An EQ2 file has
   answered on a processor only.
 - Making pictures on a real graphics card: how fast it is, and whether the chat model and the one for
-  pictures take turns there without a hitch. GitHub's machines have none.
+  pictures take turns there without a hitch. GitHub's machines have none, and both models made their
+  pictures there on the processor. Apple's graphics chips haven't been tried either.
 - Voice chat with a real microphone and loudspeaker, above all whether it hears itself through the
   speakers of a computer and interrupts itself. Dictation in the app's own window on Windows, which
   uses the same. And most of the app on a real Mac.
@@ -193,7 +212,7 @@ The tests can't show these, so don't call them working, and say so if you get to
   Office's own schemas.
 - Real OpenAI and Anthropic keys, mailboxes and calendars; a real OneDrive.
 - Changing the context length of a large Magnitude model: tried with a 350M model on a processor.
-- The in-app update from a four-part version (0.7.1.2) to this one. The comparison of versions is
+- The in-app update from a four-part version (0.8.1.2) to this one. The comparison of versions is
   tested; pressing the button isn't.
 
 ### Known and not fixed

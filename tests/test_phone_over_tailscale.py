@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import os
@@ -296,9 +297,19 @@ class _Serve(socketserver.ThreadingTCPServer):
     class RequestHandlerClass(socketserver.BaseRequestHandler):
         def handle(self):
             with socket.create_connection(("127.0.0.1", self.server.server_address[1])) as on:
-                on.sendall(self.request.recv(65536))
-                while piece := on.recv(65536):
-                    self.request.sendall(piece)
+                # Both ways at once, since a browser sends several requests over one connection.
+                back = threading.Thread(target=self._pass, args=(on, self.request), daemon=True)
+                back.start()
+                self._pass(self.request, on)
+                back.join(5)
+
+        @staticmethod
+        def _pass(given, to):
+            with contextlib.suppress(OSError):
+                while piece := given.recv(65536):
+                    to.sendall(piece)
+            with contextlib.suppress(OSError):
+                to.shutdown(socket.SHUT_WR)
 
     def __init__(self, address):
         super().__init__(address, self.RequestHandlerClass)
@@ -361,3 +372,104 @@ def test_it_is_back_after_a_restart(gw, tail):
             break
         time.sleep(0.05)
     assert ask(gw, "/")[0] == 200
+
+
+# -- paired once --------------------------------------------------------------
+
+
+def _phones(*addresses, **changes) -> str:
+    peers = {
+        str(n): _peer(address, OS="iOS", ID=f"node{n}", **changes)
+        for n, address in enumerate(addresses)
+    }
+    return json.dumps({"Self": {"UserID": 7}, "Peer": peers})
+
+
+def test_only_the_persons_own_phone_is_known_by_its_address():
+    there = "100.64.0.9"
+    assert tailnet.read_phone(_phones("100.64.0.8", there), there) == "node1"
+    assert tailnet.read_phone(_phones("100.64.0.8"), there) == ""
+    for other in ({"UserID": 8}, {"ShareeNode": True}):
+        said = json.loads(_phones(there))
+        said["Peer"]["0"].update(other)
+        assert tailnet.read_phone(json.dumps(said), there) == ""
+    said["Peer"]["0"] = _peer(there, ID="mac")  # any program on it could ask
+    assert tailnet.read_phone(json.dumps(said), there) == ""
+    for broken in ("", "[]", "{}"):
+        assert tailnet.read_phone(broken, there) == ""
+
+
+def again(gw, **body):
+    status, text, headers = ask(
+        gw, "/api/pair/again", body=body, Origin=f"http://{HERE}:{gw.port}", Connection="close"
+    )
+    assert status == 200
+    return json.loads(text), (headers["Set-Cookie"] or "").split(";")[0]
+
+
+def test_a_phone_that_lost_everything_needs_no_second_code(gw, monkeypatch):
+    """Mete, Jan 2027: "it should be a one and done thing"."""
+    gw.update_settings({"tailscale": True})
+    assert again(gw)[0] == {"paired": False, "ask": ""}
+    monkeypatch.setattr(tailnet, "phone_at", lambda _address: "phone")
+    assert again(gw)[0]["paired"] is False  # the first time takes a code, whoever it is
+    first = pair(gw)[1].split(";")[0]
+    told, second = again(gw)
+    assert told == {"paired": True} and second != first
+    paired_devices.forget_cache()  # the app was restarted
+    for cookie in (first, second):
+        assert "cagentic-token" in ask(gw, "/", Cookie=cookie)[1]
+    pair(gw)
+    [device] = paired_devices.list_devices()  # one phone is one row, however often it came back
+
+    monkeypatch.setattr(tailnet, "phone_at", lambda _address: "another")
+    assert again(gw)[0]["paired"] is False
+    monkeypatch.setattr(tailnet, "phone_at", lambda _address: "phone")
+    gw.remove_device({"id": device["id"]})
+    assert again(gw, key=second.split("=")[1])[0]["paired"] is False
+    for cookie in (first, second):
+        assert "Pair this device" in ask(gw, "/", Cookie=cookie)[1]
+
+
+def test_the_key_a_page_kept_brings_the_cookie_back(gw):
+    gw.update_settings({"tailscale": True})
+    cookie = pair(gw)[1].split(";")[0]
+    assert again(gw, key=cookie.split("=")[1]) == ({"paired": True}, cookie)
+    assert again(gw, key="wrong")[0]["paired"] is False
+    key = {"key": cookie.split("=")[1]}
+    for origin in ("http://evil.example", ""):
+        assert ask(gw, "/api/pair/again", body=key, Origin=origin)[0] == 403
+
+
+def test_a_phone_is_known_behind_tailscale_serve(gw, monkeypatch):
+    """Every call comes from 127.0.0.1 there, so the phone shows a ticket for its address."""
+    monkeypatch.setattr(tailnet, "in_range", lambda a: a.startswith("127.") and a != "127.0.0.1")
+    monkeypatch.setattr(tailnet, "phone_at", lambda a: "phone" if a == HERE else "")
+    with _Serve((HERE, gw.port)) as serve:
+        threading.Thread(target=serve.serve_forever, daemon=True).start()
+        gw.update_settings({"tailscale": True})
+        page = f"http://{HERE}:{gw.port}"
+
+        def ticket(origin=page):
+            beside = int(gw.tailnet.ticket_address.rsplit(":", 1)[1])
+            call = http.client.HTTPConnection(HERE, beside, timeout=10, source_address=(HERE, 0))
+            call.request("GET", "/ticket", headers={"Origin": origin})
+            answer = call.getresponse()
+            text = answer.read()
+            call.close()
+            return json.loads(text)["ticket"] if answer.status == 200 else None
+
+        assert (
+            gw.tailnet.ticket_address
+            in ask(gw, "/", Connection="close")[2]["Content-Security-Policy"]
+        )
+        assert ticket("http://evil.example") is None
+        code = gw.begin_pairing()["code"]
+        body = {"code": code, "ticket": ticket()}
+        assert ask(gw, "/api/pair", body=body, Origin=page, Connection="close")[0] == 200
+
+        assert again(gw)[0] == {"paired": False, "ask": gw.tailnet.ticket_address}
+        shown = ticket()
+        assert again(gw, ticket=shown)[0] == {"paired": True}
+        assert again(gw, ticket=shown)[0]["paired"] is False  # good for once
+        serve.shutdown()

@@ -4,7 +4,7 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
-## Unreleased
+## 0.8.5 — 2027-01-02
 
 **Cagentic makes pictures, on your own computer.** Ask for one in any chat.
 
@@ -16,6 +16,13 @@ publishes a release.
 - **The chat model makes room by itself.** Both rarely fit on a graphics card together, so it leaves the
   memory while a picture is made and comes back for the rest of the reply.
 - A download that you cancel leaves nothing behind, and Stop ends a picture at once.
+- **A phone is paired once.** The code was asked for again whenever the browser had lost its cookie, and
+  in every other place the page was opened in (Safari, the home screen, the sheet that another
+  computer opens in). Cagentic now knows a phone again by what Tailscale says it is, and by a second
+  copy of its key. Phones paired before this enter a code one last time if they come back without a
+  cookie. Removing a device in Settings still shuts it out.
+- Fixed: with "Load the picture part only when needed" on, a model could be left without its smaller
+  copy until Cagentic was started again.
 
 ## 0.8.2 — 2027-01-01
 
