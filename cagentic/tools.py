@@ -4620,6 +4620,19 @@ def t_tool_search(args: dict, ctx: ToolContext) -> str:
     def words(text: str) -> set[str]:
         return set(re.findall(r"[^\W\d_]{3,}", text.lower()))
 
+    # A group by its name, of those that a local model is only told about (held_back.py).
+    engine: Any = getattr(ctx, "engine", None)
+    held = engine.held_back() if hasattr(engine, "held_back") else set()
+    asked = str(args.get("query") or "").strip().lower()
+    if asked in held:
+        names = [name for name in TOOL_GROUPS[asked] if name in known]
+        return "\n".join(
+            [
+                "These are in your list now, call them directly:",
+                *map(_call_form, map(known.__getitem__, names)),
+            ]
+        )
+
     if not (wanted := words(str(args.get("query") or "")) - _SAID_ANYWAY):
         off = [g for g, names in TOOL_GROUPS.items() if set(names) & (known.keys() - have)]
         out = [

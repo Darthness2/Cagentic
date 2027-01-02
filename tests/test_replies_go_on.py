@@ -326,6 +326,7 @@ def test_nobody_reads_on_for_a_page_that_is_gone(gw, model) -> None:
         return len([t for t in here if "process_request" in t.name])
 
     page, chat = send(gw, "tell me a story"), gw.session["id"]
+    page.first("user")  # there is nothing to join before the reply has begun
     others = [join(gw, chat) for _ in range(5)]
     until(lambda: readers() == 6)
     for other in (page, *others):

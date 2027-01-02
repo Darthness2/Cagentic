@@ -274,6 +274,14 @@ than skipping a call. If the engine declines to run a call (loop guard, early
 abort), it still records a synthetic result (`_record_unrun_call`). Compaction
 has the same duty: a view must never hold a call without its result.
 
+**A model on this computer isn't given every tool.** It reads all definitions before its first word, so
+`held_back.py` gives it what ordinary chats take (in a repository also what code takes) and one line for each
+other group that is on. Such a group comes in for the rest of the chat when a message has one of its words
+(`_ASKS_FOR`) or `tool_search` found it, which costs a second reading. That follows from the messages alone
+(`asked_for`), so nothing is stored. A new group needs its words there, and a tool that a given one could be
+mistaken for (the calendar for a reminder) belongs in `_IN_FULL`, with all that goes with it: a small model takes
+what it has and doesn't look for more. Cloud models, helpers and routines get what they always got.
+
 ### Providers
 
 `providers.py` is the only place mapping `"provider:model"` → client. Only
@@ -508,6 +516,14 @@ routines and helpers are `hang_up.Errand`s (`Gateway._errand`), and a learning p
 `QueryEngine.next_request()` has to stay the same as what a turn sends. Every
 request to this computer goes through `loopback.py`: no proxy, and no two seconds per request on
 Windows for `localhost`.
+
+`ollama_log.py` reads what only Ollama's log tells, on macOS and Windows: how far a model has read its request
+(`reading` in `/api/models/loaded`), and after a load whether a part of it missed the graphics card for want of
+room (`spilled` on its row, the only sign of that on a Mac). If a smaller batch makes it fit, `OllamaClient.load`
+loads it again with that and keeps the number for this model and context (`_batch_that_fits`), which goes out with
+every request like a `load` dial. Where no batch is small enough the context gets shorter (`_SHORTENED`, until Cagentic
+is closed, never below 32K when it was chosen, and then said in the chat): `context_of(model)` is what a model gets, not
+`num_ctx`. Nobody should have to change settings for a usable speed. A batch or number of layers set by hand stands. Without the log nothing changes.
 
 `picture_part.py` leaves the part of an Ollama model that sees pictures out of memory until a chat has
 one (`ollama.pictures_on_demand`, off by default). Ollama has no switch for it, so there is a second entry

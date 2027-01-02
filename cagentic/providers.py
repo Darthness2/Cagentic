@@ -129,13 +129,15 @@ def context_window_for(model_spec: str, cfg: dict, default: int = 8192) -> int:
 
     if provider == "ollama":
         from . import tuning
-        from .ollama_client import known_facts
+        from .ollama_client import context_that_fits, known_facts
 
         # A local model's usable window is whatever Ollama was told to allocate, and Ollama goes
         # no further than what the model was made for. The meter used to say "22% of 32K" about
         # an 8K model whose chat no longer fitted (Dec 2026).
         longest = known_facts(ollama_host(cfg), name)["context"]
         asked = tuning.context_length(cfg)
+        if tuning.read(cfg, "num_batch") is None and tuning.read(cfg, "num_gpu") is None:
+            asked = context_that_fits(ollama_host(cfg), name, asked)
         return min(asked, longest) if longest else asked
 
     if provider == "magnitude":

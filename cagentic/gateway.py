@@ -74,6 +74,7 @@ from . import (
     model_memory,
     model_names,
     ollama_env,
+    ollama_log,
     ollama_support,
     paired_devices,
     permissions,
@@ -4999,6 +5000,11 @@ class Gateway:
             for row in status["models"]:
                 about = {"name": row["name"], "context_length": row["context"]}
                 row["reload"] |= row["state"] == "loaded" and later.loads_again(about)
+        # How far a model has read what it was sent, for the page that waits for its first word.
+        host = str(getattr(self.model_memory._client(), "host", ""))
+        answering = any(c.emit is not None for c in self._all_chats())
+        at = ollama_log.reading(host) if answering and host else None
+        status["reading"] = at._asdict() if at else None
         if magnitude.executable() is None:
             return {**status, "big": False}
         rows = [
@@ -7341,7 +7347,7 @@ class Gateway:
         if not isinstance(engine.client, OllamaClient):
             return {}
         pictures = not engine.client.pictures_on_demand or engine.has_pictures()
-        return {**engine.client.memory_options(), "pictures": pictures}
+        return {**engine.client.memory_options(engine.model), "pictures": pictures}
 
     def _wait_in_line(self, chat: _Chat, call: hang_up.Call) -> bool:
         """Wait until no reply comes before the one in *chat*. Returns whether there was any."""

@@ -230,7 +230,7 @@ def _on_its_way(spec: str, row: dict) -> str:
 
 def _how(row: dict) -> str:
     """How a loaded model is there, as the app's list has it: " (24 GB, partly on the processor)"."""
-    share = 0 if _is_apple_silicon() else row["cpu_percent"]
+    share = (50 if row.get("spilled") else 0) if _is_apple_silicon() else row["cpu_percent"]
     slow = "partly on the processor" if 0 < share < 100 else "on the processor" if share else ""
     said = ", ".join(filter(None, [size_text(row["size"]), slow]))
     return f" ({said})" if said else ""

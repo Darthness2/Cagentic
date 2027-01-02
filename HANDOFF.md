@@ -2,9 +2,9 @@
 
 For an agent (or a person) who has never seen this project and should start working now.
 
-**Current as of 0.8.5.1** (2027-01-02). Everything under [Where it stands](#where-it-stands) is
+**Current as of 0.8.5.2** (2027-01-02). Everything under [Where it stands](#where-it-stands) is
 rewritten with every release; a test fails when the version here isn't the one being released.
-What changed after that is in `git log v0.8.5.1..origin/main` and the open pull requests.
+What changed after that is in `git log v0.8.5.2..origin/main` and the open pull requests.
 
 ## Start here
 
@@ -67,6 +67,7 @@ Mete owns the project. These are settled; don't reopen or work around them witho
 - **No agent needs Mete's computers.** "You shouldn't ever need my PC again" (1 January 2027).
 - **Annoyances count as bugs.** "Just make things MAKE SENSE": fix what is clumsy or confusing,
   not only what is broken.
+- **Nobody has to change settings to get a usable speed** (2 January 2027).
 - **A download that is stopped leaves nothing on the disk.**
 - **The app is the product.** The gateway runs only inside it; there is no hosted version and no
   server mode. The old iOS app is shelved; its rebuild is pull request 84.
@@ -77,7 +78,19 @@ Mete owns the project. These are settled; don't reopen or work around them witho
 
 ## Where it stands
 
-### What 0.8.5.1 changed
+### What 0.8.5.2 changed
+
+Mete asked for a faster first reply, after "Hey" took a model 19 minutes, and said that nobody should have to
+"fidget with stuff like batch size" for a usable speed. How it is solved is the agent's choice. What changes
+how you should work here; the rest is in [CLAUDE.md](CLAUDE.md):
+
+- A local model starts with few tools (`held_back.py`). A new group of tools needs its words in `_ASKS_FOR`.
+  Look at what a small real model does with a change there: two designs that looked right failed with one.
+- What a model is loaded with is `OllamaClient.context_of(model)` and `memory_options(model)`, never the
+  setting: both get smaller by themselves when a model missed the graphics card.
+- `ollama_log.py` reads Ollama's log, whose lines can change with any version. Everything works without it.
+
+From 0.8.5.1:
 
 Mete asked for all three: effort that really changes an answer, a phone whose keyboard stays closed when a
 page about models opens, and the exact quant "and everything" of an installed model. How each works is the
@@ -226,13 +239,17 @@ The tests can't show these, so don't call them working, and say so if you get to
 - Real OpenAI and Anthropic keys, mailboxes and calendars; a real OneDrive.
 - Effort with a finished Muse Glimmer reply through Magnitude, on a graphics card, and with Gemma 4. Qwen 3.5
   on High was never run to its end.
+- A model that is loaded again with a smaller batch or a shorter context, on a real graphics chip. It was
+  tried with the log lines of a Mac on which one didn't fit.
 - Changing the context length of a large Magnitude model: tried with a 350M model on a processor.
-- The in-app update from and to a four-part version (0.8.1.2, 0.8.5.1). The comparison of versions is
+- The in-app update from and to a four-part version (0.8.1.2, 0.8.5.1, 0.8.5.2). The comparison of versions is
   tested; pressing the button isn't.
 
 ### Known and not fixed
 
 - Tasks are listed nowhere on the page.
+- On Linux, Ollama's log is out of reach, so there is no reading progress, and a model that missed the
+  graphics card isn't loaded again. The words that bring tools in are English; `tool_search` is for the rest.
 - Small models of the two engines are never in memory together.
 - The making of room for a model exists twice, in the gateway and in the terminal.
 - On Windows with ripgrep, file search gave full paths and three tests failed (24 December).

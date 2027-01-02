@@ -4,6 +4,21 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 The version lives in `cagentic/__init__.py`; a `v*` tag matching it is what
 publishes a release.
 
+## 0.8.5.2 — 2027-01-02
+
+**The first reply of a model on your computer comes much sooner.**
+
+- **Much less to read before the first word.** A new chat starts with the tools that everyday requests
+  take. Chrome, GitHub, your notes and the others come in when a message asks for them, or when the
+  model looks for them, which costs one longer wait in that chat. With every group of tools switched
+  on, a local model reads less than half of what it did. Cloud models get everything as before.
+- **Models that missed the graphics chip for want of room are loaded again so that they fit** (Mac and
+  Windows). Cagentic takes a smaller batch, and remembers it. Where that isn't enough it shortens the
+  context for that model until Cagentic is closed. A length you chose stays at 32K or more, and the chat
+  says so. A batch size or a number of layers you set yourself is left alone.
+- **You see how far the model has read**, in percent, and about how long it still takes (Mac and Windows).
+- A Mac says when a part of a model runs on the processor, and why it is slow.
+
 ## 0.8.5.1 — 2027-01-02
 
 - **Effort changes how long a model on your computer thinks, not only what it is told.** On Low it

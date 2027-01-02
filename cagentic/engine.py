@@ -26,6 +26,7 @@ from . import (
     calls_in_words,
     connected_tools,
     hang_up,
+    held_back,
     hooks,
     image_files,
     known_folders,
@@ -169,6 +170,7 @@ NO_ROOM_FOR_TOOLS = (
     "load it again with a context length of 16,000 or more."
 )
 _told_no_tools: set[tuple[str, int]] = set()  # which model and length, once while Cagentic runs
+_told_shortened: set[tuple[str, int, int]] = set()
 TOO_LONG = (
     "This chat is too long for this model, even with the older messages summed up. Give the model "
     "a longer context length, or start a new chat."
@@ -1323,13 +1325,14 @@ def fetch_system_prompt_parts(
     window: int = 0,
     settle: Callable[[str, dict[str, str], str], str] = lambda _what, _items, text: text,
     offered: connected_tools.Offer = connected_tools.NOTHING,
+    held: set[str] | frozenset[str] = frozenset(),
 ) -> str:
     """Assemble the personal-assistant system prompt.
 
     `groups` are the tool groups the model is given, when its *window* is too small for all
     of the chosen ones. `settle` decides whether a section that grows in the background is
     written anew; see `QueryEngine._as_the_chat_began`. `offered` are the tools of connected
-    services that the model is given.
+    services that the model is given, and `held` the groups it is only told about.
     """
     from .providers import parse_model
     from .tools import shell_description
@@ -1365,7 +1368,9 @@ def fetch_system_prompt_parts(
     tool_sections = ""
     if groups and state.tools_enabled:
         services = _about_servers(servers, user_name, offered)
-        sections = _tool_sections(groups, user_name, services, idle)
+        sections = _tool_sections(groups - held, user_name, services, idle)
+        if held:
+            sections += "\n" + held_back.in_the_prompt(set(held))
         tool_sections = f"Tools you have:\n{sections}\n"
     look_up = ""
     if "web" in groups and state.tools_enabled:
@@ -2335,6 +2340,8 @@ class QueryEngine:
         allowlist = getattr(self.state, "tool_allowlist", None)
         if allowlist is not None:
             schemas = [s for s in schemas if ((s.get("function") or {}).get("name")) in allowlist]
+        held = self.held_back_names()
+        schemas = [s for s in schemas if s["function"]["name"] not in held]
         connected = self._connected()
         unused = idle_tools(self.state, self.config)
         if not getattr(self.state, "panels_enabled", True):
@@ -2345,10 +2352,33 @@ class QueryEngine:
         schemas = [s for s in schemas if ((s.get("function") or {}).get("name")) not in unused]
         return schemas + connected.schemas
 
-    def _connected(self) -> connected_tools.Offer:
-        """The tools of connected services that the model gets as its own."""
+    def _runs_at_home(self) -> bool:
+        """Whether the model runs on a computer of one's own, and reads at the speed of that."""
         from .providers import parse_model
 
+        provider, name = parse_model(self._spec)
+        return self.own_server() or (provider in ("ollama", "magnitude") and not passes_on(name))
+
+    def held_back(self) -> set[str]:
+        """The groups this model is only told about, until it needs one (held_back.py)."""
+        state = self.state
+        if (
+            self.sent_from is not None  # a helper gets the few it was sent off with
+            or state.unattended
+            or getattr(state, "tool_allowlist", None) is not None
+            or not self._runs_at_home()
+        ):
+            return set()
+        idle = idle_tools(state, self.config)
+        project = not idle.issuperset(TOOL_GROUPS["git"])
+        held = held_back.groups(self.tool_groups(), idle, project, state.plan_mode)
+        return held - held_back.asked_for(list(getattr(self, "messages", ())))
+
+    def held_back_names(self) -> set[str]:
+        return held_back.tools(self.held_back())
+
+    def _connected(self) -> connected_tools.Offer:
+        """The tools of connected services that the model gets as its own."""
         allowlist = getattr(self.state, "tool_allowlist", None)
         servers = _servers(self.state, self.config)
         if (
@@ -2361,9 +2391,7 @@ class QueryEngine:
             from .mcp_client import MCPManager
 
             self.state.update(mcp=MCPManager(self.config or {}))
-        provider, name = parse_model(self._spec)
-        local = self.own_server() or (provider in ("ollama", "magnitude") and not passes_on(name))
-        room = connected_tools.room(self.context_window(ask=False), local)
+        room = connected_tools.room(self.context_window(ask=False), self._runs_at_home())
         offer = connected_tools.offer(self.state.mcp, servers, room)
         calls_in_words.CONNECTED.update(offer.names)
         return offer
@@ -2529,6 +2557,25 @@ class QueryEngine:
             },
         )
 
+    def _tell_if_shortened(self) -> Iterator[Message]:
+        """Say once that a context length somebody chose had no room and was made shorter."""
+        chosen = tuning.read(self.config, "num_ctx")
+        context_of = getattr(self.client, "context_of", None)
+        given = context_of(self.model) if chosen and callable(context_of) else chosen
+        if not given or given >= chosen or (told := (self._spec, chosen, given)) in _told_shortened:
+            return
+        _told_shortened.add(told)
+        yield Message(
+            "warn",
+            {
+                "text": (
+                    f"With the {chosen:,} tokens of context you set, this model doesn't fit on the "
+                    f"graphics chip and gets very slow. Cagentic uses {given:,} for it, until you "
+                    "close Cagentic."
+                )
+            },
+        )
+
     def _make_room(self, *, new_turn: bool = False) -> Iterator[Message]:
         """Shorten what the model is sent so that the next request fits (services/compact.py).
 
@@ -2647,7 +2694,8 @@ class QueryEngine:
         groups, connected = self.tool_groups(), self._connected()
         usable = _servers(self.state, self.config), idle_tools(self.state, self.config)
         told = list(connected.names), connected.complete
-        return _today(), self._spec, self.state.tools_enabled, groups, usable, told, files
+        held = self.held_back()
+        return _today(), self._spec, self.state.tools_enabled, groups, held, usable, told, files
 
     def instructions(self) -> list[Instructions]:
         """The files of instructions this chat goes by, as far as the model has room for them."""
@@ -2669,6 +2717,7 @@ class QueryEngine:
 
     def _system_content(self) -> str:
         self._prompt_made_for = self._prompt_facts()
+        self._held_told = self.held_back()
         window = self.context_window(ask=False)
         if self.sent_from is not None:
             prompt = helper_prompt(
@@ -2683,6 +2732,7 @@ class QueryEngine:
                 window=window,
                 settle=self._as_the_chat_began,
                 offered=self._connected(),
+                held=self.held_back(),
             )
         if self.project_system_prompt:
             prompt += "\n\n=== PROJECT INSTRUCTIONS ===\n" + self.project_system_prompt
@@ -3136,6 +3186,7 @@ class QueryEngine:
             self.executor.waited = 0.0
 
         self._look_at_the_prompt()
+        yield from self._tell_if_shortened()
         yield from self._warn_if_hopeless()
         yield from self._warn_if_cut()
         self._refusals = 0
@@ -3153,6 +3204,10 @@ class QueryEngine:
             if self.stopping():
                 return
         for step in range(max_steps):
+            # With the definitions, not with the next message: each of them has a local model read
+            # everything again.
+            if step and self.held_back() != self._held_told:
+                self.refresh_system_prompt()
             for note in self.background.drain_notifications(self.session_id or "", self.messages):
                 self.messages.append(ended := background_message(note))
                 row = reported(ended)
