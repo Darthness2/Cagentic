@@ -6,8 +6,18 @@ publishes a release.
 
 ## Unreleased
 
+**Cagentic makes pictures, on your own computer.** Ask for one in any chat.
+
+- **Two models to choose from**, in Models > Pictures: Z-Image Turbo for lifelike pictures, and
+  FLUX.2 Klein 4B, which also changes a picture you attach or one it made before. Both are free to use
+  for anything (Apache 2.0). Cagentic downloads the program they run with (stable-diffusion.cpp) along
+  with the first one.
+- **The picture stands in the reply**, and is saved in the folder Cagentic in your Pictures.
+- **The chat model makes room by itself.** Both rarely fit on a graphics card together, so it leaves the
+  memory while a picture is made and comes back for the rest of the reply.
+- A download that you cancel leaves nothing behind, and Stop ends a picture at once.
 - **A phone is paired once.** The code was asked for again whenever the browser had lost its cookie, which
-  iPhones do now and then, and in every other place the page was opened in (Safari, the home screen,
+  iPhones can do, and in every other place the page was opened in (Safari, the home screen,
   the sheet that another computer opens in). Cagentic now knows a phone again by what Tailscale says it
   is, and by a second copy of its key. Phones paired before this enter a code one last time if they
   come back without a cookie. Removing a device in Settings still shuts it out.

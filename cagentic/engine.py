@@ -27,6 +27,7 @@ from . import (
     connected_tools,
     hang_up,
     hooks,
+    image_files,
     known_folders,
     learn,
     mcp_catalog,
@@ -597,6 +598,9 @@ def _summarize_args(name: str, args: dict) -> str:
         return cmd if len(cmd) < 80 else cmd[:77] + "…"
     if name in ("note_write", "note_get", "note_delete"):
         return str(args.get("name", ""))
+    if name == "create_image":
+        said = str(args.get("prompt", ""))
+        return said if len(said) < 80 else said[:77] + "…"
     if name == "note_search":
         return str(args.get("query", ""))
     if name == "send_message":
@@ -825,6 +829,13 @@ _TOOL_SECTIONS: tuple[tuple[str, str], ...] = (
         "files",
         '- **Files** (read_file, write_file, edit_file, list_dir, grep, glob): work\n  with the files in the working dir. For files elsewhere, switch to their\n  folder with set_workspace first.\n  read_file also reads PDF, Word, Excel, PowerPoint and LibreOffice files.\n  write_file makes Word, Excel, PowerPoint and PDF files from Markdown:\n  write_file("plan.docx", "# Plan\\n…"). Needs no script or package.',
     ),
+    # Pictures
+    (
+        "images",
+        "- **Pictures** (create_image): makes a picture from a description, and changes one\n"
+        "  they have or you made (source: its path). Use it when they want a picture, not for\n"
+        "  charts. Fill a short wish out with subject, setting, style and light.",
+    ),
     # Shell
     (
         "shell",
@@ -1017,7 +1028,7 @@ def _tool_sections(groups: set[str], user_name: str, servers: str, idle: set[str
     out: list[str] = []
     powershell = "" if "powershell" in idle else ", powershell"
     for group, text in _TOOL_SECTIONS:
-        if group == "git" and "git_status" in idle:
+        if group == "git" and "git_status" in idle or group == "images" and "create_image" in idle:
             continue
         if group in groups and text not in seen:
             seen.add(text)
@@ -1039,6 +1050,7 @@ _ABILITIES: tuple[tuple[str, str], ...] = (
     ("life", "keeping goals and a calendar, running a task every morning or week"),
     ("files", "working with files"),
     ("shell", "opening apps and running commands"),
+    ("images", "making pictures"),
     ("browser", "using their Chrome browser"),
     ("git", "working with Git"),
     ("github", "reading and opening issues, pull requests and files on GitHub"),
@@ -1122,6 +1134,8 @@ def idle_tools(state: AppState, config: dict | None) -> set[str]:
     # Every Windows has one, and looking for it there goes through hundreds of names.
     if sys.platform != "win32" and not (shutil.which("pwsh") or shutil.which("powershell")):
         idle.add("powershell")
+    if not image_files.supported():
+        idle.add("create_image")
     return idle
 
 
@@ -1747,6 +1761,7 @@ class StreamingToolExecutor:
         self.ask_user: Callable[[str, list[str]], str] | None = None
         # Told what a long call is at (its id, and a few words). Can come from any thread.
         self.progress: Callable[[str, str], None] | None = None
+        self.picture_room: Any = None  # see ToolContext
         # Seconds of this turn spent on a person who was asked something.
         self.waited = 0.0
         # Calls the person said no to since their last message. Models repeat a
@@ -1938,6 +1953,7 @@ class StreamingToolExecutor:
             read_cache=getattr(self.engine, "_read_cache", None),
             widget_action=self.widget_action,
             ask_user=self.ask_user and self._waiting(self.ask_user),
+            picture_room=self.picture_room,
         )
 
         def run() -> Iterator[str]:

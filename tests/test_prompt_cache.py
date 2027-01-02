@@ -254,13 +254,14 @@ def test_what_is_planned_stays_as_the_chat_began(tmp_path, monkeypatch):
 
 
 def test_what_is_over_changes_no_instructions(tmp_path, monkeypatch):
-    import time
+    from datetime import datetime
 
     from cagentic import reminders
     from cagentic.plans import Plans
 
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    now = time.time()
+    # Noon, since a new day is a new text: two minutes before midnight this failed.
+    now = datetime.now().replace(hour=12, minute=0).timestamp()
     call = reminders.add("Call mum", due_at=now + 60)
     kept = reminders.add("Post the letter", due_at=now + 3 * 86400)
     plans = Plans()

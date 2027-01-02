@@ -230,7 +230,7 @@ _NOT_FOR_A_HELPER = frozenset(
     }
 )
 _GROUPS_NOT_FOR_A_HELPER = frozenset(
-    {"interaction", "planning", "tasks", "teams", "subagent", "memory", "widgets"}
+    {"interaction", "planning", "tasks", "teams", "subagent", "memory", "widgets", "images"}
 )
 
 

@@ -34,6 +34,9 @@ _PROSE = re.compile(
     r"personal_|task_|inbox_|reminder_|goal_|calendar_|routine_|team|coordinator_"
 )
 
+# What `create_image` answers.
+_MADE = re.compile(r"OK: made (.+) \((\d+ \u00d7 \d+), (.+)\)$")
+_NO_MODEL = re.compile(r"no model for pictures|model for pictures on this computer can only")
 _EXIT = re.compile(r"(?:PASS|FAIL) \(exit code (-?\d+)\)")
 _HTTP = re.compile(r"HTTP (\d{3})\b")
 _SIZE = re.compile(r".+ {2}\(([^()]+)\)(?: {2}(.+))?$")  # notes.md  (5 lines), or a time
@@ -116,6 +119,9 @@ _UNREACHED = "The page couldn\u2019t be reached"
 # Why a step failed, by the beginning of the tool's own message. The first match counts, and
 # whatever isn't here says its first sentence. The message itself opens under the step.
 _FAILED: tuple[tuple[str, str], ...] = (
+    (r"there is no model for pictures", "There is no model for pictures yet"),
+    (r"the model for pictures on this", "It needs another model for that"),
+    (r"there wasn't enough free memory for the picture", "There wasn\u2019t enough free memory"),
     (r"(?:file|folder) not found|not found$|no such file", "It isn\u2019t there"),
     (
         r"no (?:note named|reminder|goal|(?:calendar )?event|routine|inbox item|\w+ connection|"
@@ -323,6 +329,8 @@ def _outcome(tool: str, args: dict, first: str, result: str, about: str) -> str:
     if tool in _ROWS:
         return _count(len([row for row in rows if row.strip()]), *_ROWS[tool])
     said = re.sub(r"^OK:\s*", "", first)
+    if tool == "create_image":
+        return ""
     if size := _SIZE.match(said):
         more = size[1] + (f", {size[2]}" if size[2] else "")
         if about or not _HAS_IDS.match(tool):
@@ -431,6 +439,12 @@ def _body(tool: str, args: dict, result: str, outcome: str) -> dict[str, Any] | 
     if _PROSE.match(tool):
         shown["prose"] = True
         shown["markdown"] = not shown.get("error") and _is_markdown(tool, args, first)
+    if tool == "create_image":
+        if made := _MADE.match(first):
+            shown["text"] = str(args.get("prompt") or "")
+            shown |= {"path": made[1], "opens": True, "prose": True, "picture": made[1]}
+        elif _NO_MODEL.search(first):
+            return {"needs": "picture model"}  # the page has a button for it
     shown = {key: value for key, value in shown.items() if value}
     return shown if shown.keys() & {"command", "text", "diff", "path", "url"} else None
 

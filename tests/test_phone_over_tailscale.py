@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import os
@@ -296,9 +297,19 @@ class _Serve(socketserver.ThreadingTCPServer):
     class RequestHandlerClass(socketserver.BaseRequestHandler):
         def handle(self):
             with socket.create_connection(("127.0.0.1", self.server.server_address[1])) as on:
-                on.sendall(self.request.recv(65536))
-                while piece := on.recv(65536):
-                    self.request.sendall(piece)
+                # Both ways at once, since a browser sends several requests over one connection.
+                back = threading.Thread(target=self._pass, args=(on, self.request), daemon=True)
+                back.start()
+                self._pass(self.request, on)
+                back.join(5)
+
+        @staticmethod
+        def _pass(given, to):
+            with contextlib.suppress(OSError):
+                while piece := given.recv(65536):
+                    to.sendall(piece)
+            with contextlib.suppress(OSError):
+                to.shutdown(socket.SHUT_WR)
 
     def __init__(self, address):
         super().__init__(address, self.RequestHandlerClass)
