@@ -3423,7 +3423,7 @@ function waitHint(seconds){
   if(phase!=='reading'||seconds<12||wait.again) return '';
   const row=memRow(wait.spec), toGo=mem.reading&&mem.reading.seconds_left;
   return (toGo>=10?'About '+(toGo<90?Math.round(toGo/10)*10+' seconds':Math.round(toGo/60)+' minutes')+' left. ':'')+
-    (row&&/^partly/.test(memSlow(row))&&!memFine(row)?'Part of this model runs on the processor, which is slow. A shorter context length in Settings > Tuning can help.'
+    (row&&/^partly/.test(memSlow(row))&&!memFine(row)?'Part of this model runs on the processor, because there is too little memory for all of it. That makes it slow.'
     :getThread().querySelectorAll('.msg-row.user').length>1?'It reads the whole chat before it answers.'
     :'The first message takes longest: the model reads Cagentic’s instructions too.');
 }
@@ -5380,7 +5380,7 @@ function memSet(row){ return row.reload||isBig(row.name)?null:(state.settings.tu
 // Why it is slow. With all of it on the processor there may be no graphics card to blame at all.
 function memWhy(row){
   const share=row.cpu_percent, set=memSet(row);
-  if(mem.unified) return 'Part of it runs on the processor, because there is too little memory for it with this context length. That makes it much slower.';
+  if(mem.unified) return 'Part of it runs on the processor, because there is too little memory for all of it. That makes it much slower.';
   if(set!=null) return (share<100?share+'% of it':'All of it')+' runs on the processor, because “Layers on the graphics card” is '+set+' in Settings > Tuning. That makes it slower.';
   if(memFine(row)) return share+'% of it runs on the processor, which suits this kind of model: it uses only a small part of itself for each word.';
   return share<100?share+'% of it runs on the processor, because the graphics card is too small for all of it. That makes it slower.'
@@ -8185,9 +8185,11 @@ function tnPaintStatus(){
   const spec=state.settings.model, st=modelState(spec), row=st.row||{}, now=$('#tnLoaded');
   const cpu=mem.unified?0:row.cpu_percent||0, slow=st.kind==='loaded'&&!!memSlow(row), tuned=state.settings.tuning||{};
   const loaded=()=>!row.size?'Loaded.':'Loaded'+(row.context?' with '+tnK(row.context)+' context':'')+', using '+fmtSize(row.size)+
-    // A length that leaves
-    // little room for the chat, which the row below says, is not to be made shorter still.
-    (slow?'. '+memWhy(row)+(cpu<100&&(row.context||Infinity)>16384&&(tuned.num_gpu==null||row.reload)?' A shorter context leaves more room '+(mem.unified?'for it.':'on the card.'):''):mem.unified?' of memory.':', all of it on the graphics card.')+
+    // With `spilled` Cagentic has seen it in Ollama's log, and a shorter context that helps is in use
+    // already (`_fits_now`). Otherwise it is for the person, but not where little room is left as it is.
+    (slow?'. '+memWhy(row)+(row.spilled?(tuned.num_gpu==null&&tuned.num_batch!=null?' With “Batch size” on automatic, Cagentic finds one that fits.':'')
+      :cpu<100&&(row.context||Infinity)>16384&&(tuned.num_gpu==null||row.reload)?' A shorter context leaves more room '+(mem.unified?'for it.':'on the card.'):''):mem.unified?' of memory.':', all of it on the graphics card.')+
+    (row.context_asked&&!row.reload?' With '+tnK(row.context_asked)+' it would not fit there and get very slow, so Cagentic made the context shorter.':'')+
     (row.reload?' Your next message loads it again, with the settings you have now.':'');
   const text=st.kind==='none'?'No model is chosen yet.'
     :isBig(spec)?'Magnitude runs this one, and manages its memory itself.'

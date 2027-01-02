@@ -37,6 +37,12 @@ _SPILLED: set[tuple[str, str]] = set()
 # (server, model, context) -> tokens, 0 for none.
 _BATCHES: dict[tuple[str, str, int], int] = {}
 _BATCHES_KEPT = "ollama_batches"
+# The same for the context, where no batch is small enough: people shouldn't have to know of either
+# to get a usable speed. Only until Cagentic is closed, since what was short of room may have been a
+# game that was open.
+_SHORTENED: dict[tuple[str, str, int], int] = {}
+# How short it may get: a length that the person chose is a wish for long chats.
+_SHORTEST, _SHORTEST_CHOSEN = 16_000, 32_000
 # Settings with which the person decides that themselves.
 _BY_HAND = frozenset({"num_batch", "num_gpu"})
 # The stay of a load that only finds out whether a model can be loaded; see `load_check`.
@@ -113,6 +119,13 @@ def names_of(host: str, model: str, digest: str = "") -> list[str]:
 def memory_key(host: str, model: str, digest: str = "") -> str:
     """One key per model in memory, whichever of its names is asked about."""
     return model_key(names_of(host, model, digest)[0])
+
+
+def context_that_fits(host: str, model: str, asked: int) -> int:
+    """The context *model* is loaded with when *asked* for is that much; see `_SHORTENED`."""
+    if not _SHORTENED:
+        return asked
+    return _SHORTENED.get((host, memory_key(host, model), asked), asked)
 
 
 def _note_under_new_names(host: str, before: dict[str, tuple[str, str]]) -> None:
@@ -1120,7 +1133,7 @@ class OllamaClient:
         if opts is not None and (batch := self._batch_that_fits(model)):
             opts.setdefault("num_batch", batch)
         if self.num_ctx and opts is not None:
-            opts.setdefault("num_ctx", self.num_ctx)
+            opts.setdefault("num_ctx", self.context_of(model))
         for key, value in self.load_options.items():
             if opts is not None:
                 opts.setdefault(key, value)
@@ -1235,7 +1248,10 @@ class OllamaClient:
     def _fit_to_model(self, payload: dict) -> None:
         """Leave out what the model can't take: Ollama refuses the whole message over it."""
         facts = known_facts(self.host, str(payload.get("model")))
-        if min(self.num_ctx or 4096, facts["context"] or 4096) >= 4096:
+        if (
+            min(self.context_of(str(payload.get("model"))) or 4096, facts["context"] or 4096)
+            >= 4096
+        ):
             # A chat longer than the context is refused as well now, and the engine shortens it.
             # Ollama's own way is to cut the start off, instructions first, and to say nothing.
             # That is left to it where the instructions alone hardly fit.
@@ -1301,7 +1317,7 @@ class OllamaClient:
 
     def _may_think(self, model: str, options: dict | None) -> int:
         """After how many tokens the thoughts of this reply are ended for the model. 0 is never."""
-        most = budget(str((options or {}).get("effort")), self.num_ctx or 4096)
+        most = budget(str((options or {}).get("effort")), self.context_of(model) or 4096)
         if not most or passes_on(model):
             return 0
         template = self._template(model)
@@ -1381,10 +1397,16 @@ class OllamaClient:
         """What this client has *model* loaded with. With others Ollama loads it again."""
         batch = self._batch_that_fits(model)
         return {
-            **({"num_ctx": self.num_ctx} if self.num_ctx else {}),
+            **({"num_ctx": self.context_of(model)} if self.num_ctx else {}),
             **({"num_batch": batch} if batch else {}),
             **self.load_options,
         }
+
+    def context_of(self, model: str) -> int | None:
+        """The context length that *model* gets: the one from the settings, or what has room."""
+        if not self.num_ctx or self.load_options.keys() & _BY_HAND:
+            return self.num_ctx
+        return context_that_fits(self.host, model, self.num_ctx)
 
     def _batch_that_fits(self, model: str) -> int:
         """What `_fits_now` has found out about *model* with this context, in this run or before."""
@@ -1404,7 +1426,7 @@ class OllamaClient:
 
     def _fits_now(self, model: str, since: int) -> bool:
         """After a load: False when a part of the model is on the processor and another load, with
-        a smaller batch, puts it on the graphics card. *since* is where the log ended before it."""
+        a smaller batch or a shorter context, puts it on the graphics card. *since* is where the log ended before it."""
         placed = ollama_log.placement(self.host, since)
         if placed is None:
             return True  # it was there already, or nobody says
@@ -1412,14 +1434,28 @@ class OllamaClient:
         (_SPILLED.add if placed.spilled else _SPILLED.discard)(used)
         if not self.num_ctx or self.load_options.keys() & _BY_HAND:
             return True  # how much goes where is the person's own choice
-        batch, before = placed.smaller_batch(), self._batch_that_fits(model)
-        if not batch or before and batch >= before:
-            return True
-        from . import storage
+        from . import tuning
 
-        _log.info("%s fits with a batch of %d, not with %d", model, batch, placed.batch)
+        by_hand = self.num_ctx != tuning.AUTO_CONTEXT
+        fits = placed.what_fits(_SHORTEST_CHOSEN if by_hand else _SHORTEST)
+        if fits is None:
+            return True
+        context, batch = fits
+        had, before = self.context_of(model) or 0, self._batch_that_fits(model) or placed.batch
+        # Always less than the last time, or this would never end.
+        if not (context < min(had, placed.context) or batch < before):
+            return True
+        _log.info(
+            "%s fits with %d context and a batch of %d, not %s", model, context, batch, placed
+        )
         key = (*used, self.num_ctx)
         _BATCHES[key] = batch
+        if context < min(had, placed.context):
+            _SHORTENED[key] = context
+        if key in _SHORTENED:
+            return False  # the batch goes with that context, and is as little worth keeping
+        from . import storage
+
         try:
             storage.put(_BATCHES_KEPT, json.dumps(key), batch)
         except Exception:
@@ -1437,20 +1473,20 @@ class OllamaClient:
         name = names_of(self.host, str(m.get("name") or ""), str(m.get("digest") or ""))[0]
         if "without_pictures" in m and picture_part.is_other(self, name, m["without_pictures"]):
             return True
-        wanted = self.memory_options(name)
+        wanted, asked = self.memory_options(name), self.context_of(name)
         if _LAST_ASKED.get((self.host, model_key(name)), wanted) != wanted:
             return True
         loaded = int(m.get("context_length") or 0)
-        if not loaded or not self.num_ctx or loaded == self.num_ctx:
+        if not loaded or not asked or loaded == asked:
             return False
-        if loaded > self.num_ctx:
+        if loaded > asked:
             return True
         # Ollama doesn't go beyond what the model was made for, so a shorter one can be right.
         facts = self.facts(name)
         if not facts["context"] and (self.host, model_key(name)) in _LAST_ASKED:
             facts["context"] = loaded  # we asked for more, and this is what there was to have
         longest = facts["context"]
-        return bool(longest) and loaded != min(self.num_ctx, longest)
+        return bool(longest) and loaded != min(asked, longest)
 
     def facts(self, model: str) -> dict[str, Any]:
         """What *model* can do ("tools", "thinking", "vision", …; None when Ollama doesn't say)

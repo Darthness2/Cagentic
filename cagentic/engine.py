@@ -170,6 +170,7 @@ NO_ROOM_FOR_TOOLS = (
     "load it again with a context length of 16,000 or more."
 )
 _told_no_tools: set[tuple[str, int]] = set()  # which model and length, once while Cagentic runs
+_told_shortened: set[tuple[str, int, int]] = set()
 TOO_LONG = (
     "This chat is too long for this model, even with the older messages summed up. Give the model "
     "a longer context length, or start a new chat."
@@ -2556,6 +2557,25 @@ class QueryEngine:
             },
         )
 
+    def _tell_if_shortened(self) -> Iterator[Message]:
+        """Say once that a context length somebody chose had no room and was made shorter."""
+        chosen = tuning.read(self.config, "num_ctx")
+        context_of = getattr(self.client, "context_of", None)
+        given = context_of(self.model) if chosen and callable(context_of) else chosen
+        if not given or given >= chosen or (told := (self._spec, chosen, given)) in _told_shortened:
+            return
+        _told_shortened.add(told)
+        yield Message(
+            "warn",
+            {
+                "text": (
+                    f"With the {chosen:,} tokens of context you set, this model doesn't fit on the "
+                    f"graphics chip and gets very slow. Cagentic uses {given:,} for it, until you "
+                    "close Cagentic."
+                )
+            },
+        )
+
     def _make_room(self, *, new_turn: bool = False) -> Iterator[Message]:
         """Shorten what the model is sent so that the next request fits (services/compact.py).
 
@@ -3166,6 +3186,7 @@ class QueryEngine:
             self.executor.waited = 0.0
 
         self._look_at_the_prompt()
+        yield from self._tell_if_shortened()
         yield from self._warn_if_hopeless()
         yield from self._warn_if_cut()
         self._refusals = 0

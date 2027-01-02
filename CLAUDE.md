@@ -521,7 +521,9 @@ Windows for `localhost`.
 (`reading` in `/api/models/loaded`), and after a load whether a part of it missed the graphics card for want of
 room (`spilled` on its row, the only sign of that on a Mac). If a smaller batch makes it fit, `OllamaClient.load`
 loads it again with that and keeps the number for this model and context (`_batch_that_fits`), which goes out with
-every request like a `load` dial. A batch or number of layers set by hand stands. Without the log nothing changes.
+every request like a `load` dial. Where no batch is small enough the context gets shorter (`_SHORTENED`, until Cagentic
+is closed, never below 32K when it was chosen, and then said in the chat): `context_of(model)` is what a model gets, not
+`num_ctx`. Nobody should have to change settings for a usable speed. A batch or number of layers set by hand stands. Without the log nothing changes.
 
 `picture_part.py` leaves the part of an Ollama model that sees pictures out of memory until a chat has
 one (`ollama.pictures_on_demand`, off by default). Ollama has no switch for it, so there is a second entry

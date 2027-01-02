@@ -24,6 +24,7 @@ common_params_fit_impl: cannot meet free memory target of 2372 MiB, need to redu
 common_params_fit_impl:   - MTL0 (Apple M2 Max): 49 layers,  22371 MiB used,   3187 MiB free
 common_params_fit_impl:   - MTL0 (Apple M2 Max): 49 layers (45 overflowing),  23155 MiB used,   2403 MiB free
 load_tensors: offloaded 49/49 layers to GPU
+llama_kv_cache:       MTL0 KV buffer size =  2400.00 MiB
 sched_reserve:       MTL0 compute buffer size = 18911.23 MiB
 sched_reserve:        CPU compute buffer size =   649.02 MiB
 mtmd_context:       MTL0 compute buffer size =   114.80 MiB
@@ -45,7 +46,12 @@ READS = (
 @pytest.fixture(autouse=True)
 def _own_folder(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    for noted in (ollama_client._BATCHES, ollama_client._SPILLED, ollama_client._LAST_ASKED):
+    for noted in (
+        ollama_client._BATCHES,
+        ollama_client._SPILLED,
+        ollama_client._SHORTENED,
+        ollama_client._LAST_ASKED,
+    ):
         noted.clear()
 
 
@@ -194,25 +200,30 @@ def test_tool_search_by_words_brings_it_in_too(tmp_path):
 def test_the_log_says_what_missed_the_graphics_card(log):
     log.write_text("older\n" + LOAD, encoding="utf-8")
     placed = ollama_log.placement("http://127.0.0.1:11434", 6)
-    assert placed == Placement(True, 1024, 8082, 18911.23)
-    assert placed.smaller_batch() == 512
+    assert placed == Placement(True, 1024, 8082, 18911.23, 64000, 2400)
+    assert placed.what_fits(32000) == (64000, 512)
     log.write_text(LOAD + FITS, encoding="utf-8")
-    assert ollama_log.placement("http://127.0.0.1:11434", 0) == Placement(False, 512, 0, 9455.6)
+    assert ollama_log.placement("http://127.0.0.1:11434", 0) == Placement(
+        False, 512, 0, 9455.6, 64000
+    )
     assert ollama_log.placement("http://127.0.0.1:11434", len(LOAD + FITS)) is None
     assert ollama_log.placement("http://192.168.1.5:11434", 0) is None  # its log isn't here
 
 
 @pytest.mark.parametrize(
-    "placed, batch",
+    "placed, fits",
     [
-        (Placement(True, 512, 9772, 18700), 128),
-        (Placement(True, 1024, 9000, 400), 0),  # the model itself is too big
-        (Placement(False, 1024, 8082, 18911), 0),
-        (Placement(True, 0, 8082, 18911), 0),
+        (Placement(True, 512, 9772, 18700, 128000, 4000), (128000, 128)),
+        (Placement(True, 512, 5000, 300, 128000, 12000), (64000, 512)),  # the chat takes the room
+        (Placement(True, 512, 6200, 300, 128000, 12000), (64000, 128)),
+        (Placement(True, 512, 11500, 300, 128000, 12000), None),  # only below the shortest
+        (Placement(True, 1024, 9000, 400, 64000, 2000), None),  # the model itself is too big
+        (Placement(False, 1024, 8082, 18911, 64000, 2000), None),
+        (Placement(True, 0, 8082, 18911), None),
     ],
 )
-def test_a_smaller_batch_only_where_it_makes_the_model_fit(placed, batch):
-    assert placed.smaller_batch() == batch
+def test_less_only_where_it_makes_the_model_fit(placed, fits):
+    assert placed.what_fits(32000) == fits
 
 
 class _Ollama:
@@ -255,6 +266,37 @@ def test_it_ends_when_no_batch_is_small_enough(log, monkeypatch):
     client = _client()
     client.load("inkling")
     assert len(ollama.asked) <= 4 and client.spilled("inkling")
+
+
+def test_a_chosen_context_without_room_is_made_shorter_and_that_is_said(log, tmp_path, monkeypatch):
+    """Mete: nobody should have to change settings to get a usable speed."""
+    asked = []
+
+    def loads(client, model, call):
+        options = client.memory_options(model)
+        asked.append(options["num_ctx"])
+        short = 5000 if options["num_ctx"] > 64000 else 0
+        need = f"need to reduce device memory by {short} MiB\n9 layers (4 overflowing)\n"
+        with open(log, "a", encoding="utf-8") as out:
+            out.write(
+                f'msg="starting llama-server" cmd="x -c {options["num_ctx"]} -ub 512"\n'
+                f"{need if short else ''}MTL0 KV buffer size = 12000.00 MiB\n"
+            )
+
+    monkeypatch.setattr(OllamaClient, "_load", loads)
+    engine = _engine(tmp_path)
+    engine.config = {"host": "http://127.0.0.1:11434", "ollama": {"num_ctx": 128000}}
+    engine.client = OllamaClient("http://127.0.0.1:11434", num_ctx=128000)
+    model = engine.model
+    engine.client.load(model)
+    assert asked == [128000, 64000] and not engine.client.spilled(model)
+    assert engine._window_told() == 64000  # the chat is shortened in time, and the meter is right
+    (said,) = engine._tell_if_shortened()
+    assert "128,000" in said.data["text"] and "64,000" in said.data["text"]
+    assert not list(engine._tell_if_shortened())
+    ollama_client._SHORTENED.clear()  # the next start: what was short of room may be gone
+    ollama_client._BATCHES.clear()
+    assert engine.client.memory_options(model) == {"num_ctx": 128000}
 
 
 @pytest.mark.parametrize("dial", [{"num_batch": 1024}, {"num_gpu": 20}])

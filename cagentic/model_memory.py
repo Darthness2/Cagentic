@@ -592,8 +592,15 @@ class ModelMemory:
                 key: _named(_loaded_row(m), host, str(m.get("digest") or ""))
                 for key, m in self._listed(answer).items()
             }
-            spilled = getattr(self._client(), "spilled", None)
+            client = self._client()
+            spilled, context_of = (
+                getattr(client, "spilled", None),
+                getattr(client, "context_of", None),
+            )
             for row in rows.values():
+                asked = getattr(client, "num_ctx", None) or 0
+                if context_of and asked and context_of(row["name"]) != asked:
+                    row["context_asked"] = asked
                 row["spilled"] = bool(spilled and spilled(row["name"]))
             now = time.monotonic()
             loading = [op["asked"] for op in self._ops.values() if op.get("asked")]
@@ -729,6 +736,7 @@ def blank_row(name: str) -> dict:
         "spilled": False,  # a part missed the graphics card for want of room, also on a Mac
         "mixture": False,  # of experts: with a part on the processor it is still quick
         "context": 0,
+        "context_asked": 0,  # the longer one from the settings, which had no room
         "expires_in": None,
         "error": "",  # why it couldn't be loaded; on a loaded one, why it couldn't be freed
         "code": "",  # what kind of error, see ERROR_CODES in ollama_client.py

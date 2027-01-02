@@ -27,6 +27,8 @@ _AT_RX = re.compile(
 # What is logged once it has read everything, or has been stopped.
 _OVER_RX = re.compile(r"init_sampler|prompt eval time|stop processing|cancel|release:|" + _START)
 _BATCH_RX = re.compile(r" -ub (\d+)")
+_CONTEXT_RX = re.compile(r" -c (\d+)")
+_MEMORY_RX = re.compile(r"KV buffer size =\s*([\d.]+) MiB")
 _SHORT_RX = re.compile(r"need to reduce device memory by (\d+) MiB")
 _BUFFER_RX = re.compile(r"sched_reserve:\s+(\S+) compute buffer size =\s*([\d.]+) MiB")
 _LAYERS_RX = re.compile(r"offloaded (\d+)/(\d+) layers to GPU")
@@ -48,20 +50,31 @@ class Placement(NamedTuple):
     batch: int = 0  # how many tokens it reads at once
     short: int = 0  # MiB that were missing on the graphics card
     buffer: float = 0  # MiB of working memory there, which goes by the batch
+    context: int = 0
+    memory: float = 0  # MiB that the context takes, which goes by its length
 
-    def smaller_batch(self) -> int:
-        """The batch with which all of it would fit; 0 when it does, or none helps.
+    def what_fits(self, shortest: int) -> tuple[int, int] | None:
+        """The context and the batch with which all of it would fit. None when it does, or when
+        nothing helps: the model itself is too big. The context stays as long as it can, and never
+        gets shorter than *shortest*.
 
         For a longer context Ollama takes a bigger batch, by a rule that doesn't know what some
         models need for it: 18.9 GB for a model of 11, at 64K and 1,024. Nearly all of its experts
         went to the processor for that, and it read 30 tokens a second.
         """
-        batch = self.batch if self.spilled and self.short else 0
-        while batch // 2 >= SMALLEST_BATCH:
-            batch //= 2
-            if self.buffer * (1 - batch / self.batch) >= self.short:
-                return batch
-        return 0
+        if not (self.spilled and self.short and self.batch):
+            return None
+        context = self.context
+        while True:
+            saved = self.memory * (1 - context / self.context) if self.context else 0
+            batch = self.batch
+            while batch >= SMALLEST_BATCH:
+                if saved + self.buffer * (1 - batch / self.batch) >= self.short:
+                    return context, batch
+                batch //= 2
+            context //= 2
+            if not context or context < shortest:
+                return None
 
 
 def path() -> Path | None:
@@ -125,7 +138,9 @@ def placement(host: str, since: int) -> Placement | None:
     if start < 0:
         return None
     text = text[start:]
-    layers, batch = _LAYERS_RX.findall(text), _BATCH_RX.search(text.partition("\n")[0])
+    command = text.partition("\n")[0]
+    layers, batch = _LAYERS_RX.findall(text), _BATCH_RX.search(command)
+    context = _CONTEXT_RX.search(command)
     short, over = _SHORT_RX.findall(text), _OVERFLOW_RX.findall(text)
     buffers = [
         float(size)
@@ -140,6 +155,8 @@ def placement(host: str, since: int) -> Placement | None:
         batch=int(batch[1]) if batch else 0,
         short=int(short[-1]) if short else 0,
         buffer=max(buffers, default=0),
+        context=int(context[1]) if context else 0,
+        memory=sum(map(float, _MEMORY_RX.findall(text))),
     )
     _log.info("loaded: %s", found)
     return found
