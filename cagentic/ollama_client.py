@@ -2352,7 +2352,7 @@ class OllamaClient:
             stream = self.chat_stream(model, messages, tools, options, think=False)
             first = next(stream, None)
         chunks: Any = iter(()) if first is None else _chain(first, stream)
-        most, thoughts, began = self._may_think(model, options), 0, time.monotonic_ns()
+        most, thoughts, began = -1, 0, time.monotonic_ns()
         writing = began
         before = wrote = 0  # nanoseconds until its thoughts were ended, and of writing them
         while True:
@@ -2360,7 +2360,9 @@ class OllamaClient:
             if chunk is None:
                 break
             msg = chunk.get("message") or {}
-            if most and msg.get("thinking"):
+            if most < 0 and msg.get("thinking"):
+                most = self._may_think(model, options)
+            if most > 0 and msg.get("thinking"):
                 writing = writing if thoughts else time.monotonic_ns()
                 thoughts += 1  # one piece is one token
                 if thoughts > most:
