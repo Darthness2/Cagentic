@@ -273,6 +273,7 @@ class _Template(NamedTuple):
     takes_levels: bool = False  # "think" may be "low", "medium" or "high" (gpt-oss)
     warmth: float | None = None  # the temperature it brings along itself
     can_be_cut: bool = False  # goes on from its own thoughts, see `_CUTS_THOUGHTS`
+    stops: tuple[str, ...] | None = None  # in place of its own list, see `_mended_stops`
 
 
 # By server and file.
@@ -337,6 +338,31 @@ def _own_sampling(shown: dict) -> dict[str, float]:
             with contextlib.suppress(ValueError):
                 out[name] = float(raw.strip().strip('"'))
     return out
+
+
+# Marks with which a model begins its reply, or a part of it.
+_BEGINS_WITH = re.compile(
+    r"<\|(?:message_model|content_(?:text|thinking)|channel|message|start_(?:response|thinking|text))\|>"
+    r"|<\|channel>|<think>|<\|?tool_calls?(?:_begin|_start)?\|?>|\[TOOL_CALLS\]",
+    re.IGNORECASE,
+)
+
+
+def _mended_stops(shown: dict) -> tuple[str, ...] | None:
+    """What a model (from `/api/show`) is to stop at, where its own list ends the reply at once.
+
+    Hugging Face writes that list for the files it hands to Ollama, out of all the marks in the chat
+    template. Inkling 2 begins every reply with one of them, so each was over after one token and
+    empty (Mete, Jan 2027). Where a reply really ends stands in the file itself, and Ollama goes by
+    that as well. What is left is what somebody wrote in themselves. None: the list is fine."""
+    stops = []
+    for line in str(shown.get("parameters") or "").splitlines():
+        name, _, raw = line.strip().partition(" ")
+        if name == "stop":
+            stops.append(raw.strip().strip('"'))
+    if not any(_BEGINS_WITH.fullmatch(stop) for stop in stops):
+        return None
+    return tuple(stop for stop in stops if not re.search(r"<\||\|>|^<.*>$|^\[.*\]$", stop))
 
 
 def _shows_tools(shown: dict) -> bool:
@@ -1262,6 +1288,10 @@ class OllamaClient:
             del payload["think"]
         if payload.get("think") is False:
             self._without_thoughts(payload)
+        model = str(payload.get("model"))
+        template = None if passes_on(model) else self._template(model)
+        if template is not None and template.stops is not None:
+            payload.setdefault("options", {}).setdefault("stop", list(template.stops))
 
     def _without_thoughts(self, payload: dict) -> None:
         """Have a model answer without thoughts that thinks whatever it is asked.
@@ -1312,6 +1342,7 @@ class OllamaClient:
                 _levels(shown),
                 _own_sampling(shown).get("temperature"),
                 _can_be_cut(shown),
+                _mended_stops(shown),
             )
         return _TEMPLATES[file]
 

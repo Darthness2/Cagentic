@@ -442,6 +442,7 @@ class TestToolResultsNameTheirTool(unittest.TestCase):
 
         history = copy.deepcopy(self.HISTORY)
         client = OllamaClient("http://127.0.0.1:9")
+        client._show = lambda model: {}
         with mock.patch("cagentic.ollama_client.requests.post", side_effect=self._post):
             self.assertEqual(client.chat("m", history)["content"], "Done")
             events = list(client.chat_stream_assembled("m", history))
@@ -516,6 +517,7 @@ class TestModelCrashMidReply(unittest.TestCase):
                 yield from lines
 
         client = OllamaClient(num_ctx=131072)
+        client._show = lambda model: {}
         with mock.patch("cagentic.ollama_client.requests.post", return_value=Resp()):
             stream = client.chat_stream_assembled("m", [{"role": "user", "content": "hi"}])
             self.assertEqual(next(stream), ("delta", "Sure"))

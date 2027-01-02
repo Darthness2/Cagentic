@@ -28,6 +28,8 @@ _AT_RX = re.compile(
 _OVER_RX = re.compile(r"init_sampler|prompt eval time|stop processing|cancel|release:|" + _START)
 _BATCH_RX = re.compile(r" -ub (\d+)")
 _CONTEXT_RX = re.compile(r" -c (\d+)")
+# With flash attention missing it sets the context up a second time, and logs all of it again.
+_AGAIN = "Flash Attention not supported"
 _MEMORY_RX = re.compile(r"KV buffer size =\s*([\d.]+) MiB")
 _SHORT_RX = re.compile(r"need to reduce device memory by (\d+) MiB")
 _BUFFER_RX = re.compile(r"sched_reserve:\s+(\S+) compute buffer size =\s*([\d.]+) MiB")
@@ -156,7 +158,7 @@ def placement(host: str, since: int) -> Placement | None:
         short=int(short[-1]) if short else 0,
         buffer=max(buffers, default=0),
         context=int(context[1]) if context else 0,
-        memory=sum(map(float, _MEMORY_RX.findall(text))),
+        memory=sum(map(float, _MEMORY_RX.findall(text.rpartition(_AGAIN)[2]))),
     )
     _log.info("loaded: %s", found)
     return found

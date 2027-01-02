@@ -92,9 +92,10 @@ def test_automatic_sends_nothing_new(sent) -> None:
     client = build_client({}, "ollama")
     client.chat("m", [], options={"temperature": 0.4})
     # How long a reply may get is the context, and Ollama wouldn't end it there by itself.
-    assert set(sent[0]["options"]) == {"temperature", "num_ctx", "num_predict"}
-    assert sent[0]["options"]["num_predict"] == sent[0]["options"]["num_ctx"]
-    assert "think" not in sent[0]
+    asked = sent[-1]
+    assert set(asked["options"]) == {"temperature", "num_ctx", "num_predict"}
+    assert asked["options"]["num_predict"] == asked["options"]["num_ctx"]
+    assert "think" not in asked
 
 
 def test_dials_reach_the_right_requests(gw, sent) -> None:
@@ -711,6 +712,38 @@ def test_a_cloud_model_through_ollama_hears_the_effort_if_it_knows_levels(
         client = OllamaClient("http://127.0.0.1:1")
         list(client.chat_stream("big:671b-cloud", [], None, {"effort": "low"}))
         assert sent[-1]["think"] == think
+
+
+_HUGGING_FACE = """\
+temperature                    0.7
+stop                           "<|message_system|>"
+stop                           "<|content_text|>"
+stop                           "<|end_message|>"
+stop                           "<|message_user|>"
+stop                           "<|message_model|>"
+stop                           "<|content_model_end_sampling|>"
+stop                           "<|message_user|><|content_text|>\""""
+
+
+@pytest.mark.parametrize(
+    "parameters, stops",
+    [
+        (_HUGGING_FACE, []),  # Inkling 2
+        (_HUGGING_FACE + '\nstop    "The end."', ["The end."]),  # somebody's own stays
+        ('stop "<|start|>"\nstop "<|channel|>"\nstop "tart|>user<|message|>"', []),  # gpt-oss
+        ('stop "<|im_start|>"\nstop "<|im_end|>"', None),  # Qwen 3, which begins with neither
+        ("temperature 0.7", None),
+    ],
+)
+def test_a_model_is_not_stopped_at_the_mark_it_begins_with(
+    sent, monkeypatch, parameters, stops
+) -> None:
+    """Every reply of Inkling 2 from Hugging Face was over after one token, and empty (Jan 2027)."""
+    monkeypatch.setattr("cagentic.ollama_client._TEMPLATES", {})
+    monkeypatch.setattr(OllamaClient, "_show", lambda self, model: {"parameters": parameters})
+    client = OllamaClient("http://127.0.0.1:1")
+    list(client.chat_stream("hf.co/x/Inkling:IQ3_S", [], None, {}))
+    assert (sent[-1].get("options") or {}).get("stop") == stops
 
 
 def test_the_old_temperature_counts_only_where_somebody_chose_it(tmp_path, monkeypatch) -> None:

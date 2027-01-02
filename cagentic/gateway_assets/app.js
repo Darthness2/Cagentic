@@ -2227,7 +2227,7 @@ async function streamEdit(idx,text,edit){
     if(undone){
       // Where the old one had failed too, one line says why, the newest, with what to do about it.
       if(undone.ending&&outcome.errorText){ undone.ending.remove(); addEnding({how:'failed',text:outcome.errorText,code:outcome.code}); }
-      else addNote('There is no new reply, so the old one is back. '+outcome.errorText,true);
+      else addNote((undone.answer?'There is no new reply, so the old one is back. ':'There is no new reply. ')+outcome.errorText,true);
       undone.reopen(); return;
     }
     if(outcome.refused) await reconcileCurrent(outcome.errorText);
@@ -3155,6 +3155,8 @@ async function followReply(response, ctrl){
         const d=ev.data||{}; tries=0;
         // `refused`: the turn never began, so the saved chat doesn't have this message.
         if(ev.kind==='error'){ out.ok=false; out.errorText=String(d.text||''); out.code=d.code; out.refused=!!d.refused; }
+        // A model that stopped without a word is no error on the way: only its ending says so.
+        if(!out.errorText&&d.ending&&d.ending.how==='failed'){ out.errorText=String(d.ending.text||''); out.code=d.ending.code; }
         if(ev.kind==='end'){ out.undone=!!d.undone; if(d.undone||d.ending) out.ok=false; }
         takeEvent(ev);
       });
@@ -5032,6 +5034,7 @@ async function boot(){
     state.chats=b.chats||[]; state.settings=b.settings; state.projects=b.projects||[];
     state.userName=b.user_name||''; state.commands=b.commands||[]; paintFree(); setComputer(b.computer);
     const vs=$('#versionSpan'); if(vs) vs.textContent=b.version||'--';
+    _pageVersion=b.version||'';
     setBootReady(true); loadComputers();
     setCurrent(b.current); takeBackUnsent(b.current); noteStandIn(b.current); renderSessions(); setConnectionState('online');
     stNoteFileProblem([b.settings.data_problem,b.settings.file_problem].filter(Boolean).join(' '));
@@ -5514,9 +5517,18 @@ document.addEventListener('click',e=>{
 // A click on a link, which the desktop window opens in the browser.
 function openSite(url){ Object.assign(document.createElement('a'),{href:url,target:'_blank',rel:'noopener noreferrer'}).click(); }
 function getOllama(){ openSite('https://ollama.com/download'); }
+// A phone's page stays open for days, and its key outlives an update, so it went on as it was: what an
+// update had brought wasn't there (Mete, Jan 2027). It is loaded again when that disturbs nothing.
+let _pageVersion='';
+function keepPageNew(version){
+  if(!version||!_pageVersion||version===_pageVersion||!state.bootReady||state.busy) return;
+  const inUse=input.value.trim()||_attachments.length||_queue.length||vc.on||vc.dictating||vc.starting
+    ||document.querySelector('[role$="dialog"]:not(.hidden),.msg-row.editing')||document.activeElement?.value;
+  if(!inUse) location.reload();
+}
 async function memPoll(){
   clearTimeout(mem.timer); const seq=++mem.seq;
-  try{ const r=await apiNewest('loaded','/api/models/loaded',mem.patience); if(seq===mem.seq){ memFound(); memApply(r); } }
+  try{ const r=await apiNewest('loaded','/api/models/loaded',mem.patience); if(seq===mem.seq){ memFound(); memApply(r); } keepPageNew(r.version); }
   catch(e){ if(seq===mem.seq) memLost(e); }
   if(seq===mem.seq) mem.timer=setTimeout(memPoll,memEvery());
 }
