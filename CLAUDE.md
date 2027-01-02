@@ -279,7 +279,8 @@ has the same duty: a view must never hold a call without its result.
 other group that is on. `tool_search` shows those tools and `use_tool` calls them. The list never grows during a
 chat, or the model reads everything again. `held_back.meant` turns such a call into the one it stands for before
 the rules see it, and `held_back.through` turns it back for the model. A held tool that a given one could be mistaken for (the calendar for a
-reminder) belongs in `_IN_FULL`. Cloud models, helpers and routines get what they always got.
+reminder) belongs in `_IN_FULL`. Small models don't look for a tool they only read about, so a message with one of the words in `_ASKS_FOR`
+brings the tools along at its own end (`with_message`): a new group needs its words there. Cloud models, helpers and routines get what they always got.
 
 ### Providers
 

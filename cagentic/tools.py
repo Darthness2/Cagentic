@@ -4600,6 +4600,51 @@ def _call_form(fn: dict) -> str:
     return f"{fn.get('name', '')}({', '.join(sorted(names, key=lambda n: n.endswith('?')))})"
 
 
+def _words(text: str) -> set[str]:
+    return set(re.findall(r"[^\W\d_]{3,}", text.lower()))
+
+
+def _best_of(
+    known: dict[str, dict], wanted: set[str], group_of: dict[str, str]
+) -> tuple[list[str], bool]:
+    """Which of these tools the *wanted* words describe best, and whether all of them fit the first."""
+    from .tool_labels import GROUP_LABELS
+
+    hits: dict[str, dict[str, int]] = {}
+    for name, fn in known.items():
+        named = _words(name)
+        said = _words(f"{fn.get('description')} {GROUP_LABELS.get(group_of[name], ('',))[0]}")
+        for word in wanted:
+            if any(_same_word(word, w) for w in named):
+                hits.setdefault(name, {})[word] = 2
+            elif any(_same_word(word, w) for w in said):
+                hits.setdefault(name, {})[word] = 1
+    # A word that few tools know says more than one that many do.
+    knows = {word: sum(word in found for found in hits.values()) for word in wanted}
+    score = {name: sum(n / knows[w] for w, n in found.items()) for name, found in hits.items()}
+    best = sorted(score, key=lambda name: -score[name])[:_TOOLS_AT_ONCE]
+    best = [name for name in best if score[name] * 2 >= score[best[0]]]
+    return best, bool(best) and len(hits[best[0]]) >= len(wanted)
+
+
+def best_tools(text: str, names: list[str], most: int) -> list[str]:
+    """Which of the tools in *names* the words of a message are about, the likeliest first."""
+    known = {n: fn for n, fn in _known_tools().items() if n in names}
+    group_of = {name: group for group, tools in TOOL_GROUPS.items() for name in tools}
+    return _best_of(known, _words(text) - _SAID_ANYWAY, group_of)[0][:most]
+
+
+def in_full(name: str) -> str:
+    """A tool in one line, for a model that doesn't have its definition."""
+    fn = _known_tools()[name]
+    return f"{_spelled_out(fn)}: {_in_short(fn.get('description') or '')}"
+
+
+def _known_tools() -> dict[str, dict]:
+    schemas = all_tool_schemas(set(TOOL_GROUPS), compact=False)
+    return {s["function"]["name"]: s["function"] for s in schemas}
+
+
 def t_tool_search(args: dict, ctx: ToolContext) -> str:
     """Which tool does this? The best few, for words in any order.
 
@@ -4650,14 +4695,11 @@ def t_tool_search(args: dict, ctx: ToolContext) -> str:
             ]
         return out
 
-    def words(text: str) -> set[str]:
-        return set(re.findall(r"[^\W\d_]{3,}", text.lower()))
-
     asked = str(args.get("query") or "").strip().lower()
     if whole := [n for n in TOOL_GROUPS.get(asked, ()) if n in held & known.keys()]:
         return "\n".join(listed(whole))
 
-    if not (wanted := words(str(args.get("query") or "")) - _SAID_ANYWAY):
+    if not (wanted := _words(str(args.get("query") or "")) - _SAID_ANYWAY):
         off = [g for g, names in TOOL_GROUPS.items() if set(names) & (known.keys() - have)]
         out = [
             f"{g}: {', '.join(n for n in names if n in have)}" for g, names in TOOL_GROUPS.items()
@@ -4665,20 +4707,7 @@ def t_tool_search(args: dict, ctx: ToolContext) -> str:
         out = [line for line in out if not line.endswith(": ")]
         return "\n".join(["You have:", *out, *([switched_off(off)] if off else [])])
 
-    hits: dict[str, dict[str, int]] = {}
-    for name, fn in known.items():
-        named = words(name)
-        said = words(f"{fn.get('description')} {label(group_of[name])}")
-        for word in wanted:
-            if any(_same_word(word, w) for w in named):
-                hits.setdefault(name, {})[word] = 2
-            elif any(_same_word(word, w) for w in said):
-                hits.setdefault(name, {})[word] = 1
-    # A word that few tools know says more than one that many do.
-    knows = {word: sum(word in found for found in hits.values()) for word in wanted}
-    score = {name: sum(n / knows[w] for w, n in found.items()) for name, found in hits.items()}
-    best = sorted(score, key=lambda name: -score[name])[:_TOOLS_AT_ONCE]
-    best = [name for name in best if score[name] * 2 >= score[best[0]]]
+    best, all_fit = _best_of(known, wanted, group_of)
     if not best:
         return (
             "No tool is described in these words. Try others, in English, or do it with the tools "
@@ -4691,7 +4720,7 @@ def t_tool_search(args: dict, ctx: ToolContext) -> str:
             f"{_call_form(known[name])}: {_in_short(known[name].get('description') or '')}"
             for name in missing
         ]
-    if len(hits[best[0]]) < len(wanted):
+    if not all_fit:
         out.insert(0, "Not all of these words fit one tool. The nearest there are:")
     return "\n".join(out)
 

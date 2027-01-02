@@ -3164,6 +3164,13 @@ class QueryEngine:
             self._turn_started = time.monotonic()
             self.executor.waited = 0.0
 
+        if held := self.held_back():  # only now it is settled which model answers
+            seen = "\n".join(str(m.get("content") or "") for m in view(self.messages))
+            if more := held_back.with_message(visible_prompt[:4000], held, seen):
+                if "_display_content" not in user_msg:
+                    user_msg["_display_content"] = visible_prompt
+                    user_msg["_nothing_read"] = True  # see `permissions.fetch_is_novel`
+                user_msg["content"] += more
         self._look_at_the_prompt()
         yield from self._warn_if_hopeless()
         yield from self._warn_if_cut()

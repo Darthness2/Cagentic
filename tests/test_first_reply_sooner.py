@@ -140,6 +140,50 @@ def test_tool_search_says_how_to_call_what_is_held_back(tmp_path):
 
 
 @pytest.mark.parametrize(
+    "asked, brings",
+    [
+        ("My appointment moved to 16:30, please change it in my calendar", "calendar_event_update"),
+        ("Delete my running goal", "goal_list"),
+        ("Which tabs do I have open in Chrome?", "browser_tabs"),
+        ("List the open issues of my GitHub repository", "gh_list_issues"),
+        ("What did we talk about in the last chat?", "chat_search"),
+    ],
+)
+def test_the_tools_come_with_a_message_that_asks_for_them(asked, brings):
+    """Qwen3 4B didn't look for a tool it only read about: 3 of 3 such requests went wrong."""
+    held = {"life", "browser", "github", "notes", "tasks"}
+    more = held_back.with_message(asked, held, "")
+    assert f"\n{brings}(" in more and len(more) < 3000
+    assert f"\n{brings}(" not in held_back.with_message(asked, held, more)  # once is enough
+    assert held_back.with_message(asked, set(), "") == ""
+
+
+def test_an_ordinary_message_brings_none():
+    for asked in ("Hey", "Why is the sky blue?", "Create a file with three chores"):
+        assert held_back.with_message(asked, set(TOOL_GROUPS), "") == ""
+
+
+def test_what_comes_with_a_message_is_not_shown_as_the_persons_words(tmp_path):
+    from cagentic.permissions import fetch_is_novel
+
+    engine = _engine(tmp_path, groups=set(TOOL_GROUPS))
+    asked = []
+
+    def answer(model, messages, **_how):
+        asked.append(messages)
+        return {"role": "assistant", "content": "Two tabs."}
+
+    engine.client = SimpleNamespace(host="http://127.0.0.1:9", chat=answer)
+    list(engine.submit_message("Which tabs are open in Chrome?"))
+    said = next(m for m in engine.messages if m["role"] == "user")
+    assert said["_display_content"] == "Which tabs are open in Chrome?"
+    assert "\nbrowser_tabs(" in asked[-1][-1]["content"]
+    assert not [key for key in asked[-1][-1] if key.startswith("_")]
+    # Nor is it something read, after which an address the model makes up asks first.
+    assert not fetch_is_novel({"url": "https://example.com/x"}, engine.messages)
+
+
+@pytest.mark.parametrize(
     "arguments",
     [
         {"name": "goal_update", "arguments": {"title": "Run"}},

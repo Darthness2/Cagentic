@@ -276,7 +276,9 @@ def fetch_is_novel(args: dict, messages: list | None) -> bool:
             if shown.search(text):
                 return False
             # A file or a page that came with it is something read as well.
-            read_something = read_something or "_display_content" in message
+            # Our own list of tools behind it is not.
+            came_with = "_display_content" in message and not message.get("_nothing_read")
+            read_something = read_something or came_with
     # Nothing has been read yet, so nothing in the context came from anyone but
     # the user and the system prompt: there is nothing for a URL to smuggle.
     return read_something

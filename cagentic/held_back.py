@@ -19,6 +19,7 @@ A model in the cloud gets all of them as before. Its servers read them in a seco
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from .tool_labels import GROUP_LABELS
@@ -70,6 +71,57 @@ def in_the_prompt(held: set[str]) -> str:
         "  or with the word in front for all of its tools. Then call the one that fits with\n"
         "  use_tool. Do that on your own, and never say you can't do one of these:\n"
         f"{lines}"
+    )
+
+
+# The words by which a message asks for one of them. Small models don't look for a tool they only read
+# about: Qwen3 4B added a second appointment to move one, and said that it can't see Chrome's tabs.
+# So the tools come with such a message, at its end, where nothing else has to be read again. In
+# other languages, or said in another way, there is still tool_search.
+_ASKS_FOR = {
+    group: re.compile(rf"\b(?:{words})\b", re.IGNORECASE)
+    for group, words in {
+        "life": r"calendars?|appointments?|meetings?|events?|schedules?|agenda|goals?|deadlines?"
+        r"|routines?|inbox|mailbox|e-?mails?|briefing|every (?:day|morning|evening|week|month)",
+        "browser": r"chrome|browsers?|tabs?",
+        "github": r"github|repos?|repository|repositories|pull requests?",
+        "notes": r"notes?|(?:last|earlier|previous|other) (?:chats?|conversations?)"
+        r"|we (?:talked|spoke|discussed)",
+        "coding": r"notebooks?|ipynb|syntax",
+        "workspace": r"worktrees?|copy of (?:the|this|my) project",
+        "subagent": r"helpers?|sub-?agents?|in the background",
+        "teams": r"teammates?|teams?",
+        "tasks": r"tasks?",
+        "planning": r"checklists?|plan mode|plan first|plan before",
+    }.items()
+}
+_AT_ONCE = 8
+
+
+def with_message(text: str, held: set[str], seen: str) -> str:
+    """The tools that *text* asks for, to go behind it; "" for none. *seen* is what the model has of
+    the chat, where they may be already."""
+    from .tools import TOOL_GROUPS, best_tools, in_full
+
+    lines: list[str] = []
+    for group in TOOL_GROUPS:
+        asks = _ASKS_FOR.get(group)
+        if group not in held or asks is None or not asks.search(text):
+            continue
+        names = [name for name in TOOL_GROUPS[group] if name not in _IN_FULL]
+        if len(names) > _AT_ONCE:
+            names = best_tools(text, names, _AT_ONCE) or names[:_AT_ONCE]
+            # To change or delete one of something takes its id, and that is in the list of them.
+            lists = [f"{name.rpartition('_')[0]}_list" for name in names]
+            names += [n for n in TOOL_GROUPS[group] if n in lists and n not in {*names, *_IN_FULL}]
+        lines += [in_full(name) for name in names if f"\n{name}(" not in seen]
+    if not lines:
+        return ""
+    return (
+        "\n\n[Added by Cagentic, not by the user. You have these tools as well. If one fits, call it "
+        "with use_tool, its name and its arguments (? can be left out):\n"
+        + "\n".join(lines)
+        + "\n]"
     )
 
 
