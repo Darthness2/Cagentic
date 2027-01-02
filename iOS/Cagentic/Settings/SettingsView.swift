@@ -46,6 +46,7 @@ struct SettingsView: View {
                     }
                 }
             }
+            .scrollContentBackground(.hidden).background(Look.quiet)
             .navigationTitle("Settings").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close", systemImage: "xmark") { dismiss() } } }
             .sheet(isPresented: $connects) { ConnectView() }

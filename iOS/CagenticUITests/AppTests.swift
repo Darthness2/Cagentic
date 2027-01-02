@@ -58,6 +58,11 @@ final class AppTests: XCTestCase {
         app.navigationBars.buttons.firstMatch.tap()
         see(app.buttons["New chat"])
         shot("5-store-chats")
+        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Dinner for six")).firstMatch.tap()
+        see(text(containing: "the bag from last week"))
+        shot("9-store-saved-chat")
+        app.navigationBars.buttons.firstMatch.tap()
+        see(app.buttons["New chat"])
         app.buttons["New chat"].tap()
         see(app.buttons["Compare my last four weeks of running"])
         app.buttons["Compare my last four weeks of running"].tap()
@@ -138,6 +143,7 @@ final class AppTests: XCTestCase {
         app.navigationBars.buttons.firstMatch.tap()
         let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Greeting the fake model")).firstMatch
         see(row, 30)
+        sleep(1)  // the bar is still turning from the chat's buttons into the list's
         shot("14-real-chats")
         row.tap()
         see(text(containing: "Hello from the fake model."), 30)

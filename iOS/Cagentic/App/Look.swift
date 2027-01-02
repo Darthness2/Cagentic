@@ -5,7 +5,8 @@ import SwiftUI
 nonisolated enum Look {
     static let ink = Color("AccentColor")
     static let paper = Color(.systemBackground)
-    static let quiet = Color(.secondarySystemBackground)
+    /// Behind a card, a table or a sheet. The system's own grey is bluish, which shows beside ours.
+    static let quiet = Color("Quiet")
     static let line = Color(.separator)
     static let good = Color("Good")
     static let careful = Color("Careful")

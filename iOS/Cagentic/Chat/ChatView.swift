@@ -223,6 +223,7 @@ private struct NewChat: View {
                                     Spacer()
                                     Image(systemName: "arrow.up").foregroundStyle(.secondary)
                                 }
+                                .padding(.vertical, Look.Space.small)
                                 .frame(minHeight: 52).contentShape(.rect)
                             }
                             .buttonStyle(.plain)
