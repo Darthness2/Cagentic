@@ -18,6 +18,12 @@ PHONE = {"viewport": {"width": 390, "height": 844}, "is_mobile": True, "has_touc
 AGENT = "Mozilla/5.0 (iPhone; CPU iPhone OS 20_0 like Mac OS X) AppleWebKit/605.1.15 Mobile"
 
 
+def enter(phone, code):
+    """The page first tries without one, and shows the field after that."""
+    phone.wait_for_selector("#code:visible")
+    phone.locator("#code").press_sequentially(code)
+
+
 def write(phone, text):
     """Return is a new line on a phone, so it is the button that sends."""
     phone.fill("#input", text)
@@ -45,7 +51,7 @@ def test_a_phone_pairs_chats_and_is_removed(gw, pg, monkeypatch):  # noqa: F811
     phone.goto(address)
     phone.fill("#code", "000 000" if code != "000 000" else "111 111")
     phone.wait_for_selector("#said:has-text('isn’t right')")
-    phone.locator("#code").press_sequentially(code)  # sent with the last digit
+    enter(phone, code)  # sent with the last digit
     phone.wait_for_selector("#input:enabled")
     until(lambda: phone.evaluate("state.bootReady"))
 
@@ -129,7 +135,7 @@ def test_switching_to_another_computer(gw, pg, monkeypatch):  # noqa: F811
     phone = context.new_page()
     phone.route(f"{other}/", lambda route: route.fulfill(body="the other one"))
     phone.goto(f"http://{HERE}:{gw.port}")
-    phone.locator("#code").press_sequentially(gw.begin_pairing()["code"])
+    enter(phone, gw.begin_pairing()["code"])
     phone.wait_for_selector("#input:enabled")
     phone.click("#logsBtn")
     phone.wait_for_selector("#computerBtn:has-text('Mete-PC')")
@@ -172,7 +178,7 @@ def test_a_phone_says_what_the_computer_is_and_not_what_it_is(gw, pg, monkeypatc
         'localStorage.setItem(\'cagentic_computers\',\'{"name":"Old","others":[]}\')'
     )
     phone.goto(f"http://{HERE}:{gw.port}")
-    phone.locator("#code").press_sequentially(gw.begin_pairing()["code"])
+    enter(phone, gw.begin_pairing()["code"])
     phone.wait_for_selector("#input:enabled")
     until(lambda: phone.evaluate("state.bootReady"))
     phone.evaluate("openModels()")
@@ -326,7 +332,7 @@ def test_the_code_is_asked_for_once(gw, pg, monkeypatch):  # noqa: F811
     context = pg.context.browser.new_context(**PHONE, user_agent=AGENT)
     phone = context.new_page()
     phone.goto(address)
-    phone.locator("#code").press_sequentially(gw.begin_pairing()["code"])
+    enter(phone, gw.begin_pairing()["code"])
     phone.wait_for_selector("#input:enabled")
     context.clear_cookies()  # the key that the page keeps is enough
     phone.goto(address)
@@ -340,7 +346,7 @@ def test_the_code_is_asked_for_once(gw, pg, monkeypatch):  # noqa: F811
         phone = context.new_page()
         phone.goto(address)
         if code:
-            phone.locator("#code").press_sequentially(gw.begin_pairing()["code"])
+            enter(phone, gw.begin_pairing()["code"])
         phone.wait_for_selector("#input:enabled")
         if code:
             context.close()
@@ -376,7 +382,7 @@ def test_a_phone_behind_tailscale_serve_comes_back_too(gw, pg, monkeypatch):  # 
             phone = context.new_page()
             phone.goto(f"http://{HERE}:{gw.port}")
             if code:
-                phone.locator("#code").press_sequentially(gw.begin_pairing()["code"])
+                enter(phone, gw.begin_pairing()["code"])
             phone.wait_for_selector("#input:enabled")
             context.close()
         serve.shutdown()
