@@ -93,7 +93,7 @@ private struct StepRow: View {
         case .running: Mark(size: 18, turning: true)
         case .done: Image(systemName: "checkmark").imageScale(.small).foregroundStyle(.secondary)
         case .failed: Image(systemName: "xmark").imageScale(.small).foregroundStyle(Look.bad)
-        case .stopped: Image(systemName: "stop").imageScale(.small).foregroundStyle(.secondary)
+        case .stopped: Image(systemName: "minus").imageScale(.small).foregroundStyle(.secondary)
         }
     }
 }
@@ -130,5 +130,7 @@ private struct StepView: View {
             }
         }
         .presentationDetents([.medium, .large])
+        // Glass lets the chat shine through at half height, right behind the words.
+        .presentationBackground(Look.paper)
     }
 }

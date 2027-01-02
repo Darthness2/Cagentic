@@ -6,6 +6,7 @@ struct ApprovalView: View {
     let approval: Approval
     /// A thumb that was on its way to the message box must not approve anything.
     @State private var isReady = false
+    @Environment(\.dynamicTypeSize) private var largeType
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -22,7 +23,9 @@ struct ApprovalView: View {
                 Label(text, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(Look.careful)
             }
             ForEach(approval.facts, id: \.self) { Text($0).font(.footnote).foregroundStyle(.secondary) }
-            HStack(spacing: Look.Space.small) {
+            // One above the other where large letters leave no room, never "Don’t all…".
+            let answers = largeType.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: Look.Space.small)) : AnyLayout(HStackLayout(spacing: Look.Space.small))
+            answers {
                 Button(approval.plan.isEmpty ? "Don’t allow" : "Keep planning") { chat.decide(approval, "no") }.buttonStyle(.side)
                 Button(approval.plan.isEmpty ? "Allow" : "Start") { chat.decide(approval, "yes") }.buttonStyle(.main)
                     .accessibilityIdentifier("allow")

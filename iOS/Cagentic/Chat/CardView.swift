@@ -168,6 +168,7 @@ struct CardView: View {
             .chartForegroundStyleScale(domain: series, range: shades)
             .chartLegend(series.count > 1 ? .visible : .hidden)
             .chartXScale(domain: labels)
+            .chartXAxis { AxisMarks { AxisValueLabel() } }
             .chartYAxis(series.count == 1 && points.count <= 8 ? .hidden : .automatic)
             .frame(height: 200)
         case .line:

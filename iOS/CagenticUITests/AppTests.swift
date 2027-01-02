@@ -79,9 +79,7 @@ final class AppTests: XCTestCase {
 
     /// Dark, and with the letters of somebody who needs them large.
     @MainActor func testDarkAndLarge() {
-        XCUIDevice.shared.appearance = .dark
-        defer { XCUIDevice.shared.appearance = .light }
-        app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL"]
+        app.launchArguments += ["-look", "dark", "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL"]
         app.launch()
         see(app.buttons["Try the demo"])
         shot("21-large-welcome")
@@ -128,6 +126,8 @@ final class AppTests: XCTestCase {
         app.buttons["Don’t allow"].tap()
         see(text(containing: "2 of 2"), 30)
         shot("13-versions")
+        app.buttons["Earlier version"].tap()
+        see(text(containing: "Wrote hello.txt."))
 
         // Put away and opened again, it is still paired and has the chat.
         app.terminate()

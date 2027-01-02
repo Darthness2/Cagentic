@@ -254,7 +254,7 @@ nonisolated struct Turn: Identifiable, Equatable, Sendable {
 
     mutating func setVersions(_ json: JSON) {
         questionVersions = Versions(json["question"])
-        answerVersions = Versions(json["answer"])
+        answerVersions = Versions(json["reply"])
     }
 }
 

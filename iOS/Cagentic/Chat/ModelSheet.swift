@@ -40,6 +40,8 @@ struct ModelSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+        // Glass lets the chat shine through at half height, right behind the words.
+        .presentationBackground(Color(.systemGroupedBackground))
         .problem($problem)
     }
 
