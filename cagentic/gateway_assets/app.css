@@ -2014,6 +2014,26 @@ kbd {
 .mb-installed:last-child { border-bottom-color: transparent; }
 .mb-installed:hover, .mb-installed.active { background: transparent; }
 .mb-installed .mb-row-title { font-size: 14px; }
+.mb-installed { flex-wrap: wrap; }
+.mb-installed .mb-row-main { cursor: pointer; }
+.mb-unfold {
+  display: flex; align-items: center; gap: var(--s-2); max-width: 100%; align-self: flex-start; padding: 0;
+  background: none; border: 0; border-radius: var(--r-control); color: inherit; text-align: left; cursor: pointer;
+}
+.mb-unfold .ico { flex: none; color: var(--text-dim); transition: transform var(--t-fast) var(--ease); }
+.mb-unfold[aria-expanded="true"] .ico { transform: rotate(90deg); }
+.mb-unfold:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.mb-unfold .mb-row-title { min-width: 0; }
+.mb-row-quant { flex: none; font-size: var(--fs-xs); color: var(--text-2); }
+.mb-about { flex: 1 0 100%; min-width: 0; margin: 0 0 var(--s-2); padding: var(--s-2) 0; border-top: 1px solid var(--border); font: var(--fs-sm)/1.5 var(--ui); }
+.mb-about > div { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: var(--s-3); padding: 4px 0; }
+.mb-about dt { color: var(--text-dim); }
+.mb-about dd { margin: 0; color: var(--text); overflow-wrap: anywhere; }
+.mb-about code { font: var(--fs-sm)/1.5 var(--code); }
+.mb-about a { color: inherit; }
+.mb-about dd:has(.mb-copy) { display: flex; align-items: flex-start; gap: var(--s-1); }
+.mb-about code { min-width: 0; }
+.mb-about .mb-copy { flex: none; width: 32px; height: 32px; min-width: 0; min-height: 0; margin: -6px 0; }
 .mb-row-size { flex: none; min-width: 72px; text-align: right; font: var(--fs-sm) var(--ui); color: var(--text-2); font-variant-numeric: tabular-nums; }
 .mb-row-actions { flex: none; display: flex; align-items: center; justify-content: flex-end; gap: var(--s-1); min-width: 140px; }
 .mb-dots { color: var(--text-dim); }
@@ -2229,10 +2249,14 @@ kbd {
   /* "Ge…" was left of the name beside all the buttons. Unload is behind the dots as well. */
   .mb-installed > .mb-btn.quiet { display: none; }
   .mb-row-size { min-width: 0; }
+  /* "Muse Glimmer ..." was left beside the quant. The name has the room, and the quant goes under it. */
+  .mb-unfold { flex-wrap: wrap; row-gap: 2px; }
+  .mb-installed .mb-row-title { white-space: normal; overflow-wrap: anywhere; }
+  .mb-about > div { grid-template-columns: 92px minmax(0, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) {
   .mb-skel-lines i, .mb-bar.indeterminate i { animation: none; }
-  .mb-toast, .mb-bar i, .mb-inline-progress i, .mb-fold .ico { transition: none; }
+  .mb-toast, .mb-bar i, .mb-inline-progress i, .mb-fold .ico, .mb-unfold .ico { transition: none; }
 }
 
 /* ===== One language with AnyGear ==============================================
@@ -2245,7 +2269,7 @@ kbd {
    block. Prose and labels never are, and that includes a model's readable name, sizes and speeds:
    set in mono, choosing a model looked like reading a log. The slashed zero is what tells 0 from O
    in a tag such as qwen3:8b-q4_K_M. */
-.gateway-version, .cb-lang, .mb-quant-name {
+.gateway-version, .cb-lang, .mb-quant-name, .mb-row-quant, .mb-about code {
   font-family: var(--code); font-feature-settings: "zero" 1;
 }
 /* Sentence case everywhere. The language label was the page's one all-caps string. */

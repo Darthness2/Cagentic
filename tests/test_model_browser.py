@@ -2986,6 +2986,29 @@ def test_installed_models_are_labelled_by_source(gateway, monkeypatch):
     assert sources == {"hf.co/a/b:Q4_K_M": "huggingface", "llama3.2:3b": "ollama"}
 
 
+def test_an_installed_file_is_named_as_its_maker_names_it(gateway, monkeypatch):
+    """Ollama says "unknown" for a quantization it has no number for, or the nearest it has."""
+    glimmer, qwen = "hf.co/a/Glimmer-GGUF:IQ3_S", "hf.co/unsloth/Qwen3-8B-GGUF:UD-Q4_K_XL"
+    said = {
+        glimmer: {"quantization_level": "unknown", "context_length": 262144},
+        qwen: {"quantization_level": "Q4_K_M", "context_length": 8192},
+        "hf.co/a/b:latest": {"quantization_level": "Q4_K_M"},
+        "mine:q8_0": {"quantization_level": "Q4_K_M"},  # only a name that somebody typed
+        "other": {"quantization_level": "unknown"},
+    }
+    rows = [{"name": n, "size": 16, "details": d, "digest": "a" * 64} for n, d in said.items()]
+    rows[0]["loads_size"] = 12
+    monkeypatch.setattr(OllamaClient, "list_models_detailed", lambda self: rows)
+    gateway.config["ollama"] = {"num_ctx": 65536}
+    here = {m["name"]: m for m in gateway.installed_models()["models"]}
+    quants = [here[name]["quant"] for name in said]
+    assert quants == ["IQ3_S", "UD-Q4_K_XL", "Q4_K_M", "Q4_K_M", ""]
+    first = here[glimmer]
+    assert (first["longest"], first["context"], first["pictures"]) == (262144, 65536, 4)
+    assert first["digest"] == "a" * 12
+    assert here[qwen]["context"] == 8192  # it takes no more than that
+
+
 @pytest.fixture()
 def installed(monkeypatch):
     """An Ollama that holds these models, some of them in memory, and lets them be deleted."""

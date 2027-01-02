@@ -2210,6 +2210,38 @@ def test_the_installed_models_are_reached_with_the_keys(dialog: Dialog) -> None:
     sync_api.expect(page.locator("#mbSearch")).to_be_focused()
 
 
+def test_an_installed_model_says_exactly_which_file_it_is(dialog: Dialog) -> None:
+    """ "Muse Glimmer 1.5 30B, 16.4 GB" was all there was to see: which quantization it is, whose
+    upload and how long a context it takes stood nowhere (Mete, Jan 2027, on a phone)."""
+    name = "hf.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF:IQ3_S"
+    more = {"quant": "IQ3_S", "longest": 262144, "context": 65536, "pictures": 38 * GB // 10}
+    glimmer = model(name, 164 * GB // 10, params="30B", digest="0123456789ab", **more)
+    dialog.says[INSTALLED] = {"available": True, "models": [glimmer, model("llama3.2:3b", quant="")]}
+    page, expect = dialog.page, sync_api.expect
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.evaluate("openModels('installed')")
+    row = page.locator("#mbList .mb-row").first
+    expect(row.locator(".mb-row-quant")).to_have_text("IQ3_S")
+    unfold = row.locator(".mb-unfold")
+    unfold.click()
+    about = row.locator(".mb-about")
+    said = "256K tokens at most, set to 64K"
+    for text in (name, "3.8 GB of it for seeing pictures", said, "0123456789ab", "30B"):
+        expect(about).to_contain_text(text)
+    link = about.locator("a")
+    page_of_it = "https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF"
+    expect(link).to_have_attribute("href", page_of_it)
+    assert page.evaluate("$('#mbList').scrollWidth <= $('#mbList').clientWidth")
+    # The list is drawn again whenever something changes, and that closed nothing.
+    page.evaluate("mbRerender()")
+    expect(about).to_be_visible()
+    unfold.click()
+    expect(about).to_have_count(0)
+    # Where nobody says it, that is what it says.
+    page.locator("#mbList .mb-unfold").last.click()
+    expect(page.locator("#mbList .mb-about")).to_contain_text("The file doesn’t say")
+
+
 def test_the_sizes_that_do_not_suit_this_computer_are_folded_away(dialog: Dialog) -> None:
     """A repository opened on two dozen names like Q5_K_S, the worst of them on top."""
     labels = ["Q2_K", "Q3_K_M", "Q4_K_S", "Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0"]

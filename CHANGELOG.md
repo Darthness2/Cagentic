@@ -12,6 +12,10 @@ publishes a release.
   Magnitude were never told the effort at all.
 - **Low answers short, High in full**: with reasons, exceptions and a second look at numbers.
 
+- **Models > Installed says exactly which file you have.** The quant stands beside each name, as its
+  maker calls it (IQ3_S, UD-Q4_K_XL), and a tap on a model opens the rest: exact name, where it is from,
+  size, parameters, context length, format and which engine runs it. On a phone the whole name is shown.
+
 ## 0.8.5 — 2027-01-02
 
 **Cagentic makes pictures, on your own computer.** Ask for one in any chat.
