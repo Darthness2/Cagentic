@@ -10,12 +10,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from cagentic import held_back, ollama_client, ollama_log
+from cagentic import ollama_client, ollama_log
 from cagentic.engine import QueryEngine
 from cagentic.ollama_client import OllamaClient
 from cagentic.ollama_log import Placement, Reading
 from cagentic.state import AppState
-from cagentic.tools import TOOL_GROUPS, t_tool_search, t_use_tool
+from cagentic.tools import TOOL_GROUPS, t_tool_search
 
 LOAD = """\
 time=2027-01-02T00:50:14 level=INFO msg="starting llama-server" cmd="llama-server -c 64000 -b 1024 -ub 1024 --flash-attn auto"
@@ -80,32 +80,33 @@ def _names(engine) -> set[str]:
 def test_a_local_model_starts_with_few_tools_and_hears_of_the_rest(tmp_path):
     engine = _engine(tmp_path, groups=set(TOOL_GROUPS))
     names = _names(engine)
-    assert {"read_file", "web_search", "reminder_add", "tool_search", "use_tool"} <= names
-    assert not names & {"calendar_event_delete", "browser_open", "task_create", "github_api"}
+    assert {"read_file", "web_search", "reminder_add", "tool_search"} <= names
+    assert not names & {"inbox_list", "browser_open", "task_create", "github_api"}
     prompt = engine._system_content()
-    assert "More tools" in prompt and "\n  life: " in prompt
+    assert "More tools" in prompt and "\n  browser: " in prompt
     assert "Not possible with this model" not in prompt and "Switched off right now" not in prompt
 
 
 def test_what_has_a_look_alike_is_given_in_full(tmp_path):
-    """With only reminder_add in sight, an appointment became a reminder."""
+    """With only reminder_add in sight, an appointment became a reminder. With only the tool that
+    adds one, moving it added a second."""
     names = _names(_engine(tmp_path, groups=set(TOOL_GROUPS)))
-    assert {"calendar_event_add", "goal_create", "note_write"} <= names
+    assert {"calendar_event_add", "calendar_event_update", "goal_create", "note_write"} <= names
     assert "calendar_event_add" not in _names(_engine(tmp_path))
 
 
-def test_what_the_person_switched_off_is_not_offered(tmp_path):
+def test_what_the_person_switched_off_stays_off(tmp_path):
     engine = _engine(tmp_path)
-    assert "life" not in engine.held_back() and "\n  life: " not in engine._system_content()
-    found = t_tool_search({"query": "life"}, SimpleNamespace(state=engine.state, engine=engine))
-    assert "use_tool" not in found
+    engine.messages.append({"role": "user", "content": "Which tabs are open in Chrome?"})
+    assert "browser" not in engine.held_back() and "\n  browser: " not in engine._system_content()
+    assert "browser_tabs" not in _names(engine)
 
 
 @pytest.mark.parametrize("spec", ["openai:gpt-5", "gpt-oss:120b-cloud"])
 def test_a_cloud_model_gets_all_of_them(tmp_path, spec):
     engine = _engine(tmp_path, spec, groups=set(TOOL_GROUPS))
-    assert not engine.held_back()
-    assert "calendar_event_add" in _names(engine) and "use_tool" not in _names(engine)
+    assert not engine.held_back() and "task_create" in _names(engine)
+    assert "More tools" not in engine._system_content()
 
 
 def test_helpers_and_routines_are_left_alone(tmp_path):
@@ -129,104 +130,62 @@ def test_plan_mode_can_be_left_and_a_command_looked_after(tmp_path):
     assert "exit_plan_mode" in _names(_engine(tmp_path, plan_mode=True))
 
 
-def test_tool_search_says_how_to_call_what_is_held_back(tmp_path):
-    engine = _engine(tmp_path, groups=set(TOOL_GROUPS))
-    ctx = SimpleNamespace(state=engine.state, engine=engine)
-    found = t_tool_search({"query": "add a calendar event"}, ctx)
-    assert "use_tool" in found and "calendar_event_update(id: string, title?: string" in found
-    assert "goal_update(" in t_tool_search({"query": "life"}, ctx)
-    mixed = t_tool_search({"query": "reminder"}, ctx)
-    assert "You have these, call them directly:" in mixed
-
-
 @pytest.mark.parametrize(
     "asked, brings",
     [
-        ("My appointment moved to 16:30, please change it in my calendar", "calendar_event_update"),
-        ("Delete my running goal", "goal_list"),
         ("Which tabs do I have open in Chrome?", "browser_tabs"),
         ("List the open issues of my GitHub repository", "gh_list_issues"),
         ("What did we talk about in the last chat?", "chat_search"),
+        ("What is in my inbox?", "inbox_list"),
     ],
 )
-def test_the_tools_come_with_a_message_that_asks_for_them(asked, brings):
-    """Qwen3 4B didn't look for a tool it only read about: 3 of 3 such requests went wrong."""
-    held = {"life", "browser", "github", "notes", "tasks"}
-    more = held_back.with_message(asked, held, "")
-    assert f"\n{brings}(" in more and len(more) < 3000
-    assert f"\n{brings}(" not in held_back.with_message(asked, held, more)  # once is enough
-    assert held_back.with_message(asked, set(), "") == ""
-
-
-def test_an_ordinary_message_brings_none():
-    for asked in ("Hey", "Why is the sky blue?", "Create a file with three chores"):
-        assert held_back.with_message(asked, set(TOOL_GROUPS), "") == ""
-
-
-def test_what_comes_with_a_message_is_not_shown_as_the_persons_words(tmp_path):
-    from cagentic.permissions import fetch_is_novel
-
+def test_a_message_brings_in_what_it_asks_for(tmp_path, asked, brings):
+    """Qwen3 4B doesn't look for a tool it only read about, and used the wrong one it had."""
     engine = _engine(tmp_path, groups=set(TOOL_GROUPS))
+    assert brings not in _names(engine)
+    engine.messages.append({"role": "user", "content": asked})
+    assert brings in _names(engine)
+    engine.messages.append({"role": "assistant", "content": "Done."})
+    engine.messages.append({"role": "user", "content": "Thanks"})
+    assert brings in _names(engine)  # for the rest of the chat, or it is all read again
+
+
+def test_ordinary_talk_and_attached_files_bring_in_none(tmp_path):
+    engine = _engine(tmp_path, groups=set(TOOL_GROUPS))
+    before = engine.held_back()
+    for asked in ("Hey", "What is a good goal for a runner?", "Put the dentist in my calendar"):
+        engine.messages.append({"role": "user", "content": asked})
+    engine.messages.append(
+        {"role": "user", "content": "Sum this up\nChrome", "_display_content": "Sum this up"}
+    )
+    engine.messages.append({"role": "tool", "name": "web_fetch", "content": "browser_open(url)"})
+    assert engine.held_back() == before
+
+
+def test_tool_search_brings_in_what_it_finds(tmp_path):
     asked = []
 
-    def answer(model, messages, **_how):
-        asked.append(messages)
-        return {"role": "assistant", "content": "Two tabs."}
+    def answer(model, messages, tools, **_how):
+        asked.append((messages[0]["content"], {t["function"]["name"] for t in tools}))
+        call = {"name": "tool_search", "arguments": {"query": "browser"}}
+        calls = [{"id": "1", "function": call}] if len(asked) == 1 else []
+        return {"role": "assistant", "content": "" if calls else "Hm.", "tool_calls": calls}
 
-    engine.client = SimpleNamespace(host="http://127.0.0.1:9", chat=answer)
-    list(engine.submit_message("Which tabs are open in Chrome?"))
-    said = next(m for m in engine.messages if m["role"] == "user")
-    assert said["_display_content"] == "Which tabs are open in Chrome?"
-    assert "\nbrowser_tabs(" in asked[-1][-1]["content"]
-    assert not [key for key in asked[-1][-1] if key.startswith("_")]
-    # Nor is it something read, after which an address the model makes up asks first.
-    assert not fetch_is_novel({"url": "https://example.com/x"}, engine.messages)
-
-
-@pytest.mark.parametrize(
-    "arguments",
-    [
-        {"name": "goal_update", "arguments": {"title": "Run"}},
-        {"name": "goal_update", "arguments": '{"title": "Run"}'},
-        {"name": "goal_update", "title": "Run"},
-    ],
-)
-def test_a_call_through_use_tool_is_the_call_it_stands_for(tmp_path, arguments):
     engine = _engine(tmp_path, groups=set(TOOL_GROUPS))
-    msg = {"tool_calls": [{"id": "1", "function": {"name": "use_tool", "arguments": arguments}}]}
-    calls, _ = engine._extract_calls(msg, "")
-    assert calls == [("goal_update", {"title": "Run"}, "tool")]
-    # The rules and the saved chat see that one, and the model what it wrote.
-    assert msg["tool_calls"][0]["function"]["name"] == "goal_update"
-    chat = [
-        {"role": "user", "content": "x"},
-        {"role": "assistant", "content": "", **msg},
-        {"role": "tool", "name": "goal_update", "content": "OK", "tool_call_id": "1"},
-    ]
-    sent = engine._as_sent(chat)
-    function = sent[1]["tool_calls"][0]["function"]
-    assert function["name"] == "use_tool"
-    assert function["arguments"] == {"name": "goal_update", "arguments": {"title": "Run"}}
-    assert sent[2]["name"] == "use_tool"
-    assert chat[2]["name"] == "goal_update"
+    engine.client = SimpleNamespace(host="http://127.0.0.1:9", chat=answer)
+    list(engine.submit_message("Look at what I am reading"))
+    (first, few), (second, more) = asked
+    assert "browser_read" in more - few and not more & {"task_create", "github_api"}
+    # Its instructions change in the same step, not with the next message.
+    assert "\n  browser: " in first and "\n  browser: " not in second
 
 
-def test_use_tool_cannot_reach_what_is_switched_off(tmp_path):
-    from cagentic.permissions import can_use_tool
-
-    engine = _engine(tmp_path)
-    function = {"name": "use_tool", "arguments": {"name": "goal_create", "arguments": {}}}
-    engine._by_its_server(function)
-    allowed, _ = can_use_tool(function["name"], {}, engine.state, lambda *_: "yes")
-    assert function["name"] == "goal_create" and not allowed
-
-
-def test_use_tool_without_a_name_says_how_it_is_meant():
-    for args in ({}, {"name": "use_tool", "arguments": {}}, {"name": 3}):
-        function = {"name": "use_tool", "arguments": dict(args)}
-        held_back.meant(function)
-        assert function["name"] == "use_tool"
-    assert t_use_tool({}, None).startswith("ERROR:")
+def test_tool_search_by_words_brings_it_in_too(tmp_path):
+    engine = _engine(tmp_path, groups=set(TOOL_GROUPS))
+    ctx = SimpleNamespace(state=engine.state, engine=engine)
+    found = t_tool_search({"query": "list the issues of a repo"}, ctx)
+    engine.messages.append({"role": "tool", "name": "tool_search", "content": found})
+    assert "github" not in engine.held_back()
 
 
 # -- the batch ------------------------------------------------------------------------------------

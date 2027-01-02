@@ -276,11 +276,11 @@ has the same duty: a view must never hold a call without its result.
 
 **A model on this computer isn't given every tool.** It reads all definitions before its first word, so
 `held_back.py` gives it what ordinary chats take (in a repository also what code takes) and one line for each
-other group that is on. `tool_search` shows those tools and `use_tool` calls them. The list never grows during a
-chat, or the model reads everything again. `held_back.meant` turns such a call into the one it stands for before
-the rules see it, and `held_back.through` turns it back for the model. A held tool that a given one could be mistaken for (the calendar for a
-reminder) belongs in `_IN_FULL`. Small models don't look for a tool they only read about, so a message with one of the words in `_ASKS_FOR`
-brings the tools along at its own end (`with_message`): a new group needs its words there. Cloud models, helpers and routines get what they always got.
+other group that is on. Such a group comes in for the rest of the chat when a message has one of its words
+(`_ASKS_FOR`) or `tool_search` found it, which costs a second reading. That follows from the messages alone
+(`asked_for`), so nothing is stored. A new group needs its words there, and a tool that a given one could be
+mistaken for (the calendar for a reminder) belongs in `_IN_FULL`, with all that goes with it: a small model takes
+what it has and doesn't look for more. Cloud models, helpers and routines get what they always got.
 
 ### Providers
 

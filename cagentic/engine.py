@@ -2342,8 +2342,7 @@ class QueryEngine:
         held = self.held_back_names()
         schemas = [s for s in schemas if s["function"]["name"] not in held]
         connected = self._connected()
-        unused = set() if held else {held_back.NAME}
-        unused |= idle_tools(self.state, self.config)
+        unused = idle_tools(self.state, self.config)
         if not getattr(self.state, "panels_enabled", True):
             unused |= _PANEL_TOOLS
         if connected.complete:
@@ -2371,7 +2370,8 @@ class QueryEngine:
             return set()
         idle = idle_tools(state, self.config)
         project = not idle.issuperset(TOOL_GROUPS["git"])
-        return held_back.groups(self.tool_groups(), idle, project, state.plan_mode)
+        held = held_back.groups(self.tool_groups(), idle, project, state.plan_mode)
+        return held - held_back.asked_for(list(getattr(self, "messages", ())))
 
     def held_back_names(self) -> set[str]:
         return held_back.tools(self.held_back())
@@ -2697,6 +2697,7 @@ class QueryEngine:
 
     def _system_content(self) -> str:
         self._prompt_made_for = self._prompt_facts()
+        self._held_told = self.held_back()
         window = self.context_window(ask=False)
         if self.sent_from is not None:
             prompt = helper_prompt(
@@ -3164,13 +3165,6 @@ class QueryEngine:
             self._turn_started = time.monotonic()
             self.executor.waited = 0.0
 
-        if held := self.held_back():  # only now it is settled which model answers
-            seen = "\n".join(str(m.get("content") or "") for m in view(self.messages))
-            if more := held_back.with_message(visible_prompt[:4000], held, seen):
-                if "_display_content" not in user_msg:
-                    user_msg["_display_content"] = visible_prompt
-                    user_msg["_nothing_read"] = True  # see `permissions.fetch_is_novel`
-                user_msg["content"] += more
         self._look_at_the_prompt()
         yield from self._warn_if_hopeless()
         yield from self._warn_if_cut()
@@ -3189,6 +3183,10 @@ class QueryEngine:
             if self.stopping():
                 return
         for step in range(max_steps):
+            # With the definitions, not with the next message: each of them has a local model read
+            # everything again.
+            if step and self.held_back() != self._held_told:
+                self.refresh_system_prompt()
             for note in self.background.drain_notifications(self.session_id or "", self.messages):
                 self.messages.append(ended := background_message(note))
                 row = reported(ended)
@@ -3728,8 +3726,6 @@ class QueryEngine:
         old = insists is not None and insists(self.model)
         messages = normalize_messages_for_api(messages, self.model, old_thoughts=old)
         messages = connected_tools.as_called(messages, self._connected().names)
-        if names := self.held_back_names():
-            messages = connected_tools.renamed(messages, lambda fn: held_back.through(fn, names))
         if any(m.get("images") for m in messages) and self.sees_pictures() is False:
             # Ollama drops the picture without a word, and the model describes one it never saw.
             for m in messages:
@@ -3864,7 +3860,6 @@ class QueryEngine:
         changed in the message itself: the rules, the question, the chat when it is opened again
         and the model all see one and the same call.
         """
-        held_back.meant(function)
         name, args = function["name"], function["arguments"]
         find = getattr(self.state.mcp, "find_tool", None)
         if find is None or is_builtin(name):

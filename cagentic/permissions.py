@@ -59,7 +59,6 @@ READ_ONLY: set[str] = {
     "grep",
     "glob",
     "tool_search",
-    "use_tool",  # only ever an explanation: a call through it is the call it stands for
     # asking the user is interactive but not destructive — skip the
     # extra approval prompt so it just shows the question.
     "ask_user_question",
@@ -276,9 +275,7 @@ def fetch_is_novel(args: dict, messages: list | None) -> bool:
             if shown.search(text):
                 return False
             # A file or a page that came with it is something read as well.
-            # Our own list of tools behind it is not.
-            came_with = "_display_content" in message and not message.get("_nothing_read")
-            read_something = read_something or came_with
+            read_something = read_something or "_display_content" in message
     # Nothing has been read yet, so nothing in the context came from anyone but
     # the user and the system prompt: there is nothing for a URL to smuggle.
     return read_something
@@ -313,7 +310,6 @@ PLAN_MODE_EXTRAS = {
     # Remembering what the user just said changes nothing they are planning.
     "memory",
     "tool_search",
-    "use_tool",
     "task_get",
     "task_list",
     "task_output",
